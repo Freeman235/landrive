@@ -1,0 +1,106 @@
+name: Build LanDrive Windows Installers
+
+on:
+  push:
+    branches: [ "main", "master" ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Server (Go 1.22) + Win7 Client (Go 1.20) + Inno Setup 6
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.20.14 (Strict Windows 7 Client Toolchain)
+        id: go120
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.20.14'
+          cache: false
+
+      - name: Record Go 1.20 binary path
+        shell: pwsh
+        run: |
+          $go120Path = (Get-Command go).Source
+          Write-Host "Recorded Go 1.20 path: $go120Path"
+          "GO120_EXE=$go120Path" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Setup Go 1.22.x (Windows 10 Server Toolchain)
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22.x'
+          cache: false
+
+      - name: Install goversioninfo (PE Resource & Manifest Generator)
+        shell: pwsh
+        run: |
+          go install github.com/josephspurrier/goversioninfo/cmd/goversioninfo@v1.4.0
+          $gopathBin = Join-Path (go env GOPATH) "bin\goversioninfo.exe"
+          if (-not (Test-Path $gopathBin)) { throw "goversioninfo.exe not found at $gopathBin" }
+          "GOVERSIONINFO_EXE=$gopathBin" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Ensure Inno Setup 6 is installed
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+          }
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe still missing" }
+          Write-Host "Inno Setup 6 ready: $iscc"
+
+      - name: Run Unit Tests (Shared Protocol & Server NTFS Path Guard)
+        shell: pwsh
+        run: |
+          Push-Location shared
+          & $env:GO120_EXE test -v ./...
+          if ($LASTEXITCODE -ne 0) { throw "shared tests failed on Go 1.20" }
+          Pop-Location
+
+          Push-Location server
+          go mod tidy
+          go test -v ./internal/winfs/...
+          if ($LASTEXITCODE -ne 0) { throw "server winfs tests failed" }
+          Pop-Location
+
+      - name: Build Binaries & Dual Installers (No UPX, Full PE Metadata)
+        shell: pwsh
+        run: |
+          $go122Path = (Get-Command go).Source
+          & .\packaging\build.ps1 `
+            -ServerGoExe $go122Path `
+            -ClientGoExe $env:GO120_EXE `
+            -GoversioninfoExe $env:GOVERSIONINFO_EXE
+
+      - name: Upload LanDrive Installers & Binaries Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LanDrive-Windows-Packages
+          path: |
+            dist/LanDrive-Server-Setup.exe
+            dist/LanDrive-Client-Setup.exe
+            dist/landrive-server.exe
+            dist/landrive-client.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/LanDrive-Server-Setup.exe
+            dist/LanDrive-Client-Setup.exe
+            dist/landrive-server.exe
+            dist/landrive-client.exe
+            dist/SHA256SUMS.txt

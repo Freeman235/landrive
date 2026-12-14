@@ -1,0 +1,5 @@
+dist/
+build_cache/
+*.syso
+*.log
+server/data/

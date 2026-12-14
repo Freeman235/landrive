@@ -1,0 +1,170 @@
+; LanDrive Server Inno Setup 6 Script (Windows 10/11 x64 Host)
+; Compliant with SPEC Section 9.1 & 9.3 (No UPX, No hidden PowerShell Defender tampering)
+
+#define MyAppName "LanDrive Server"
+#define MyAppVersion "1.0.0"
+#define MyAppPublisher "LanDrive Project"
+#define MyAppExeName "landrive-server.exe"
+
+[Setup]
+AppId={{8F6D31B0-9D4A-4A5E-9A2B-51D2C3A4E901}
+AppName={#MyAppName}
+AppVersion={#MyAppVersion}
+AppPublisher={#MyAppPublisher}
+DefaultDirName={autopf}\{#MyAppName}
+DefaultGroupName={#MyAppName}
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0
+PrivilegesRequired=admin
+SetupIconFile=landrive.ico
+UninstallDisplayIcon={app}\{#MyAppExeName}
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+OutputDir=..\dist
+OutputBaseFilename=LanDrive-Server-Setup
+InfoAfterFile=server_notice.txt
+
+[Languages]
+Name: "default"; MessagesFile: "compiler:Default.isl"
+
+[Files]
+Source: "..\dist\landrive-server.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "config.template.yaml"; DestDir: "{app}"; Flags: ignoreversion
+Source: "landrive.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\build_cache\pgsql\*"; DestDir: "{app}\pgsql"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Icons]
+Name: "{group}\LanDrive Web Admin"; Filename: "http://127.0.0.1:8443"; IconFilename: "{app}\landrive.ico"
+Name: "{autodesktop}\LanDrive 管理后台"; Filename: "http://127.0.0.1:8443"; IconFilename: "{app}\landrive.ico"
+Name: "{group}\Uninstall LanDrive Server"; Filename: "{uninstallexe}"
+
+[UninstallRun]
+Filename: "{sys}\sc.exe"; Parameters: "stop LanDrive-Server"; Flags: runminimized waituntilterminated; RunOnceId: "StopLDServer"
+Filename: "{sys}\sc.exe"; Parameters: "delete LanDrive-Server"; Flags: runminimized waituntilterminated; RunOnceId: "DelLDServer"
+Filename: "{sys}\sc.exe"; Parameters: "stop LanDrive-PG"; Flags: runminimized waituntilterminated; RunOnceId: "StopLDPG"
+Filename: "{sys}\sc.exe"; Parameters: "delete LanDrive-PG"; Flags: runminimized waituntilterminated; RunOnceId: "DelLDPG"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanDrive TLS File Server"""; Flags: runminimized waituntilterminated; RunOnceId: "DelLDFirewall"
+
+[Code]
+var
+  DBModePage: TInputOptionWizardPage;
+  ExtDBPage: TInputQueryWizardPage;
+
+procedure InitializeWizard;
+begin
+  DBModePage := CreateInputOptionPage(wpSelectDir,
+    '数据库部署模式选择',
+    '请选择 LanDrive 账号、权限与审计日志数据库的部署方式',
+    '内置模式会自动初始化仅监听 127.0.0.1:5432 的便携版 PostgreSQL 16 并生成随机高强度密码：',
+    True, False);
+  DBModePage.Add('内置便携 PostgreSQL 16（默认一键部署，推荐）');
+  DBModePage.Add('连接已有 PostgreSQL 16 数据库');
+  DBModePage.SelectedValueIndex := 0;
+
+  ExtDBPage := CreateInputQueryPage(DBModePage.ID,
+    '连接已有 PostgreSQL',
+    '请输入现有 PostgreSQL 16 连接 URL',
+    '请确保目标数据库已预先创建（例如 landrive）：');
+  ExtDBPage.Add('Database URL:', False);
+  ExtDBPage.Values[0] := 'postgres://postgres:postgres@127.0.0.1:5432/landrive?sslmode=disable';
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := False;
+  if (PageID = ExtDBPage.ID) and (DBModePage.SelectedValueIndex = 0) then
+    Result := True;
+end;
+
+function GenerateRandomPassword(Len: Integer): String;
+const
+  Chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+var
+  I: Integer;
+begin
+  Result := '';
+  for I := 1 to Len do
+    Result := Result + Chars[Random(Length(Chars)) + 1];
+end;
+
+procedure WriteServerConfig(DbUrl: String);
+var
+  Content: String;
+begin
+  Content :=
+    'rpc_listen: "0.0.0.0:9443"' + #13#10 +
+    'admin_listen: "127.0.0.1:8443"' + #13#10 +
+    'admin_tls: false' + #13#10 +
+    'data_dir: "./data"' + #13#10 +
+    'database_url: "' + DbUrl + '"' + #13#10 +
+    'heartbeat_timeout_sec: 30' + #13#10;
+  SaveStringToFile(ExpandConstant('{app}\config.yaml'), Content, False);
+end;
+
+procedure SetupServicesAndFirewall(UseBundledPG: Boolean);
+var
+  ResultCode: Integer;
+  AppDir, PgBin, PgData, PwFile, RandomPwd, DbUrl, SqlCmd: String;
+begin
+  AppDir := ExpandConstant('{app}');
+  PgBin := AppDir + '\pgsql\bin';
+  PgData := AppDir + '\pgdata';
+
+  Exec(ExpandConstant('{sys}\sc.exe'), 'stop LanDrive-Server', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+
+  if UseBundledPG then
+  begin
+    RandomPwd := GenerateRandomPassword(24);
+    if not FileExists(PgData + '\PG_VERSION') then
+    begin
+      PwFile := ExpandConstant('{tmp}\ld_pg_pw.txt');
+      SaveStringToFile(PwFile, RandomPwd, False);
+      Exec(PgBin + '\initdb.exe',
+        '-D "' + PgData + '" -U postgres -E UTF8 --locale=C -A scram-sha-256 --pwfile="' + PwFile + '"',
+        PgBin, SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+      DeleteFile(PwFile);
+
+      SaveStringToFile(PgData + '\postgresql.conf',
+        #13#10 + 'listen_addresses = ''127.0.0.1''' + #13#10 + 'port = 5432' + #13#10, True);
+      DbUrl := 'postgres://postgres:' + RandomPwd + '@127.0.0.1:5432/landrive?sslmode=disable';
+      WriteServerConfig(DbUrl);
+    end;
+
+    Exec(PgBin + '\pg_ctl.exe', 'register -N "LanDrive-PG" -D "' + PgData + '" -S auto', PgBin, SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+    Exec(ExpandConstant('{sys}\sc.exe'), 'failure LanDrive-PG reset= 86400 actions= restart/5000/restart/10000/restart/30000', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+    Exec(ExpandConstant('{sys}\net.exe'), 'start LanDrive-PG', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+    Sleep(2500);
+
+    if RandomPwd <> '' then
+    begin
+      SqlCmd := '/C "set "PGPASSWORD=' + RandomPwd + '" && "' + PgBin + '\createdb.exe" -h 127.0.0.1 -p 5432 -U postgres landrive"';
+      Exec(ExpandConstant('{cmd}'), SqlCmd, PgBin, SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+    end;
+
+    Exec(ExpandConstant('{sys}\sc.exe'),
+      'create LanDrive-Server binPath= "\"' + AppDir + '\landrive-server.exe\" -config \"' + AppDir + '\config.yaml\"" start= auto depend= LanDrive-PG DisplayName= "LanDrive Secure LAN Storage Server"',
+      '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+  end
+  else
+  begin
+    WriteServerConfig(ExtDBPage.Values[0]);
+    Exec(ExpandConstant('{sys}\sc.exe'),
+      'create LanDrive-Server binPath= "\"' + AppDir + '\landrive-server.exe\" -config \"' + AppDir + '\config.yaml\"" start= auto DisplayName= "LanDrive Secure LAN Storage Server"',
+      '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+  end;
+
+  Exec(ExpandConstant('{sys}\sc.exe'), 'failure LanDrive-Server reset= 86400 actions= restart/5000/restart/10000/restart/30000', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\netsh.exe'), 'advfirewall firewall delete rule name="LanDrive TLS File Server"', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\netsh.exe'), 'advfirewall firewall add rule name="LanDrive TLS File Server" dir=in action=allow protocol=TCP localport=9443', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\net.exe'), 'start LanDrive-Server', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+  begin
+    SetupServicesAndFirewall(DBModePage.SelectedValueIndex = 0);
+  end;
+end;

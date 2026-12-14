@@ -1,0 +1,722 @@
+//go:build windows
+
+package rpc
+
+import (
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/hashicorp/yamux"
+	"landrive/server/internal/acl"
+	"landrive/server/internal/cert"
+	"landrive/server/internal/db"
+	"landrive/server/internal/handle"
+	"landrive/server/internal/winfs"
+	"landrive/shared/protocol"
+)
+
+// Server accepts TLS 1.3 connections and multiplexes concurrent file I/O streams over yamux.
+type Server struct {
+	listenAddr  string
+	certBundle  *cert.Bundle
+	store       *db.Store
+	aclCache    *acl.Cache
+	handleTable *handle.Table
+
+	ln       net.Listener
+	stopOnce sync.Once
+}
+
+type authSession struct {
+	sessionID      string
+	userID         int64
+	username       string
+	shareID        int64
+	shareName      string
+	clientIP       string
+	clientHostname string
+}
+
+type connContext struct {
+	yamuxSess *yamux.Session
+	remoteIP  string
+	authed    atomic.Pointer[authSession]
+}
+
+func NewServer(listenAddr string, bundle *cert.Bundle, store *db.Store, aclCache *acl.Cache, ht *handle.Table) *Server {
+	return &Server{
+		listenAddr:  listenAddr,
+		certBundle:  bundle,
+		store:       store,
+		aclCache:    aclCache,
+		handleTable: ht,
+	}
+}
+
+func (s *Server) Start() error {
+	ln, err := tls.Listen("tcp", s.listenAddr, s.certBundle.ServerTLSConfig())
+	if err != nil {
+		return err
+	}
+	s.ln = ln
+	log.Printf("[INFO] LanDrive TLS 1.3 RPC listening on %s (SHA-256 Fingerprint: %s)",
+		s.listenAddr, s.certBundle.FingerprintPretty)
+
+	go s.acceptLoop()
+	return nil
+}
+
+func (s *Server) Stop() {
+	s.stopOnce.Do(func() {
+		if s.ln != nil {
+			_ = s.ln.Close()
+		}
+	})
+}
+
+func (s *Server) acceptLoop() {
+	for {
+		conn, err := s.ln.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			continue
+		}
+		go s.handleConn(conn)
+	}
+}
+
+func (s *Server) handleConn(rawConn net.Conn) {
+	defer rawConn.Close()
+
+	tlsConn, ok := rawConn.(*tls.Conn)
+	if ok {
+		_ = tlsConn.SetDeadline(time.Now().Add(15 * time.Second))
+		if err := tlsConn.Handshake(); err != nil {
+			return
+		}
+		_ = tlsConn.SetDeadline(time.Time{})
+	}
+
+	ymCfg := yamux.DefaultConfig()
+	ymCfg.MaxStreamWindowSize = 4 * 1024 * 1024
+	ymCfg.EnableKeepAlive = true
+	ymCfg.KeepAliveInterval = 15 * time.Second
+	ymCfg.LogOutput = io.Discard
+
+	ymSess, err := yamux.Server(rawConn, ymCfg)
+	if err != nil {
+		return
+	}
+	defer ymSess.Close()
+
+	cc := &connContext{
+		yamuxSess: ymSess,
+		remoteIP:  rawConn.RemoteAddr().String(),
+	}
+	defer func() {
+		if a := cc.authed.Load(); a != nil {
+			closed := s.handleTable.UnregisterSession(a.sessionID)
+			if closed > 0 {
+				log.Printf("[INFO] session disconnected session=%s user=%s cleaned_handles=%d",
+					a.sessionID, a.username, closed)
+			}
+		}
+	}()
+
+	for {
+		stream, err := ymSess.AcceptStream()
+		if err != nil {
+			return
+		}
+		go s.handleStream(cc, stream)
+	}
+}
+
+func (s *Server) pushRevoke(ymSess *yamux.Session, handleID uint64, relPath, reason string) {
+	stream, err := ymSess.OpenStream()
+	if err != nil {
+		return
+	}
+	defer stream.Close()
+	_ = stream.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_ = protocol.WriteJSONFrame(stream, protocol.OpHandleRevoked, 0, protocol.HandleRevokedPush{
+		HandleID: handleID,
+		RelPath:  relPath,
+		Reason:   reason,
+	})
+}
+
+func (s *Server) handleStream(cc *connContext, stream net.Conn) {
+	defer stream.Close()
+	for {
+		frame, err := protocol.ReadFrame(stream)
+		if err != nil {
+			return
+		}
+		if err := s.dispatchFrame(cc, stream, frame); err != nil {
+			return
+		}
+	}
+}
+
+func (s *Server) dispatchFrame(cc *connContext, stream net.Conn, f *protocol.Frame) error {
+	if f.OpCode == protocol.OpAuth {
+		return s.handleAuth(cc, stream, f)
+	}
+
+	sess := cc.authed.Load()
+	if sess == nil {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.BaseResp{
+			Code:    protocol.ErrAuthFailed,
+			Message: "unauthenticated session",
+		})
+	}
+	s.handleTable.TouchSession(sess.sessionID)
+
+	switch f.OpCode {
+	case protocol.OpHeartbeat:
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.HeartbeatResp{
+			BaseResp:         protocol.BaseResp{Code: protocol.ErrOK},
+			ServerTimeUnixMs: time.Now().UnixMilli(),
+		})
+	case protocol.OpStatFS:
+		return s.handleStatFS(sess, stream, f)
+	case protocol.OpGetAttr:
+		return s.handleGetAttr(sess, stream, f)
+	case protocol.OpReadDir:
+		return s.handleReadDir(sess, stream, f)
+	case protocol.OpMkdirRmdir:
+		return s.handleMkdirRmdir(sess, stream, f)
+	case protocol.OpOpenCreate:
+		return s.handleOpenCreate(cc, sess, stream, f)
+	case protocol.OpClose:
+		return s.handleClose(sess, stream, f)
+	case protocol.OpRead:
+		return s.handleRead(sess, stream, f)
+	case protocol.OpWrite:
+		return s.handleWrite(sess, stream, f)
+	case protocol.OpFlush:
+		return s.handleFlush(sess, stream, f)
+	case protocol.OpTruncate:
+		return s.handleTruncate(sess, stream, f)
+	case protocol.OpRename:
+		return s.handleRename(sess, stream, f)
+	case protocol.OpUnlink:
+		return s.handleUnlink(sess, stream, f)
+	case protocol.OpSetTimes:
+		return s.handleSetTimes(sess, stream, f)
+	default:
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.BaseResp{
+			Code:    protocol.ErrNotSupported,
+			Message: "unknown opcode",
+		})
+	}
+}
+
+func (s *Server) handleAuth(cc *connContext, stream net.Conn, f *protocol.Frame) error {
+	var req protocol.AuthReq
+	if err := json.Unmarshal(f.Payload, &req); err != nil {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.AuthResp{
+			BaseResp: protocol.BaseResp{Code: protocol.ErrInvalidArg, Message: "invalid auth payload"},
+		})
+	}
+
+	u, sh, level, code := s.aclCache.AuthenticateShare(req.Username, req.Password, req.ShareName)
+	if code != protocol.ErrOK {
+		s.store.EnqueueAudit(db.AuditEvent{
+			Username:   req.Username,
+			ClientIP:   cc.remoteIP,
+			Action:     "LOGIN",
+			TargetPath: req.ShareName,
+			Detail: map[string]interface{}{
+				"success":         false,
+				"client_hostname": req.ClientHostname,
+				"err_code":        code,
+			},
+		})
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.AuthResp{
+			BaseResp: protocol.BaseResp{Code: code, Message: "authentication or permission check failed"},
+		})
+	}
+
+	sessID := newSessionID()
+	as := &authSession{
+		sessionID:      sessID,
+		userID:         u.ID,
+		username:       u.Username,
+		shareID:        sh.ID,
+		shareName:      sh.Name,
+		clientIP:       cc.remoteIP,
+		clientHostname: req.ClientHostname,
+	}
+	cc.authed.Store(as)
+	s.handleTable.RegisterSession(sessID, u.ID, u.Username, cc.remoteIP, req.ClientHostname, sh.Name, func() {
+		_ = cc.yamuxSess.Close()
+	})
+
+	uid := u.ID
+	s.store.EnqueueAudit(db.AuditEvent{
+		UserID:     &uid,
+		Username:   u.Username,
+		ClientIP:   cc.remoteIP,
+		Action:     "LOGIN",
+		TargetPath: sh.Name,
+		Detail: map[string]interface{}{
+			"success":         true,
+			"access_level":    level,
+			"client_hostname": req.ClientHostname,
+		},
+	})
+
+	return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.AuthResp{
+		BaseResp:    protocol.BaseResp{Code: protocol.ErrOK},
+		SessionID:   sessID,
+		UserID:      u.ID,
+		ShareID:     sh.ID,
+		AccessLevel: level,
+		QuotaBytes:  sh.QuotaBytes,
+	})
+}
+
+func (s *Server) handleStatFS(sess *authSession, stream net.Conn, f *protocol.Frame) error {
+	sh, _, code := s.aclCache.CheckAccess(sess.userID, sess.shareID, false)
+	if code != protocol.ErrOK {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.StatFSResp{
+			BaseResp: protocol.BaseResp{Code: code},
+		})
+	}
+	total, free, avail, fsCode := winfs.StatFS(sh.HostPath, sh.QuotaBytes)
+	return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.StatFSResp{
+		BaseResp:   protocol.BaseResp{Code: fsCode},
+		TotalBytes: total,
+		FreeBytes:  free,
+		AvailBytes: avail,
+	})
+}
+
+func (s *Server) handleGetAttr(sess *authSession, stream net.Conn, f *protocol.Frame) error {
+	var req protocol.GetAttrReq
+	if err := json.Unmarshal(f.Payload, &req); err != nil {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.GetAttrResp{
+			BaseResp: protocol.BaseResp{Code: protocol.ErrInvalidArg},
+		})
+	}
+	sh, _, code := s.aclCache.CheckAccess(sess.userID, sess.shareID, false)
+	if code != protocol.ErrOK {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.GetAttrResp{
+			BaseResp: protocol.BaseResp{Code: code},
+		})
+	}
+
+	if req.HandleID != 0 {
+		if entry, ok := s.handleTable.Get(req.HandleID); ok && entry.SessionID == sess.sessionID {
+			attr, aCode := winfs.GetAttrByHandle(entry.OSHandle, entry.RelPath)
+			return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.GetAttrResp{
+				BaseResp: protocol.BaseResp{Code: aCode},
+				Attr:     attr,
+			})
+		}
+	}
+
+	fullPath, pCode := winfs.ResolveSafePath(sh.HostPath, req.RelPath)
+	if pCode != protocol.ErrOK {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.GetAttrResp{
+			BaseResp: protocol.BaseResp{Code: pCode},
+		})
+	}
+	attr, aCode := winfs.GetAttr(fullPath)
+	return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.GetAttrResp{
+		BaseResp: protocol.BaseResp{Code: aCode},
+		Attr:     attr,
+	})
+}
+
+func (s *Server) handleReadDir(sess *authSession, stream net.Conn, f *protocol.Frame) error {
+	var req protocol.ReadDirReq
+	if err := json.Unmarshal(f.Payload, &req); err != nil {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.ReadDirResp{
+			BaseResp: protocol.BaseResp{Code: protocol.ErrInvalidArg},
+		})
+	}
+	sh, _, code := s.aclCache.CheckAccess(sess.userID, sess.shareID, false)
+	if code != protocol.ErrOK {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.ReadDirResp{
+			BaseResp: protocol.BaseResp{Code: code},
+		})
+	}
+	fullPath, pCode := winfs.ResolveSafePath(sh.HostPath, req.RelPath)
+	if pCode != protocol.ErrOK {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.ReadDirResp{
+			BaseResp: protocol.BaseResp{Code: pCode},
+		})
+	}
+	entries, hasMore, nextOffset, rCode := winfs.ReadDirPaged(fullPath, req.Offset, req.Limit)
+	return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.ReadDirResp{
+		BaseResp:   protocol.BaseResp{Code: rCode},
+		Entries:    entries,
+		HasMore:    hasMore,
+		NextOffset: nextOffset,
+	})
+}
+
+func (s *Server) handleMkdirRmdir(sess *authSession, stream net.Conn, f *protocol.Frame) error {
+	var req protocol.MkdirRmdirReq
+	if err := json.Unmarshal(f.Payload, &req); err != nil {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.MkdirRmdirResp{
+			BaseResp: protocol.BaseResp{Code: protocol.ErrInvalidArg},
+		})
+	}
+	sh, _, code := s.aclCache.CheckAccess(sess.userID, sess.shareID, true)
+	if code != protocol.ErrOK {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.MkdirRmdirResp{
+			BaseResp: protocol.BaseResp{Code: code},
+		})
+	}
+	fullPath, pCode := winfs.ResolveSafePath(sh.HostPath, req.RelPath)
+	if pCode != protocol.ErrOK || fullPath == sh.HostPath {
+		if pCode == protocol.ErrOK {
+			pCode = protocol.ErrPermissionDenied
+		}
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.MkdirRmdirResp{
+			BaseResp: protocol.BaseResp{Code: pCode},
+		})
+	}
+	var opCode protocol.ErrCode
+	if req.IsRmdir {
+		opCode = winfs.Rmdir(fullPath)
+		if opCode == protocol.ErrOK {
+			uid := sess.userID
+			s.store.EnqueueAudit(db.AuditEvent{
+				UserID:     &uid,
+				Username:   sess.username,
+				ClientIP:   sess.clientIP,
+				Action:     "DELETE",
+				TargetPath: sess.shareName + ":" + req.RelPath,
+				Detail:     map[string]interface{}{"type": "directory"},
+			})
+		}
+	} else {
+		opCode = winfs.Mkdir(fullPath)
+	}
+	return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.MkdirRmdirResp{
+		BaseResp: protocol.BaseResp{Code: opCode},
+	})
+}
+
+func (s *Server) handleOpenCreate(cc *connContext, sess *authSession, stream net.Conn, f *protocol.Frame) error {
+	var req protocol.OpenCreateReq
+	if err := json.Unmarshal(f.Payload, &req); err != nil {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.OpenCreateResp{
+			BaseResp: protocol.BaseResp{Code: protocol.ErrInvalidArg},
+		})
+	}
+
+	wantsWrite := (req.DesiredAccess&(protocol.AccessGenericWrite|protocol.AccessDelete)) != 0 ||
+		req.CreationDisposition != protocol.OpenExisting
+
+	sh, _, code := s.aclCache.CheckAccess(sess.userID, sess.shareID, wantsWrite)
+	if code != protocol.ErrOK {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.OpenCreateResp{
+			BaseResp: protocol.BaseResp{Code: code},
+		})
+	}
+
+	fullPath, pCode := winfs.ResolveSafePath(sh.HostPath, req.RelPath)
+	if pCode != protocol.ErrOK {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.OpenCreateResp{
+			BaseResp: protocol.BaseResp{Code: pCode},
+		})
+	}
+
+	osHandle, attr, oCode := winfs.OpenFilePassthrough(
+		fullPath,
+		req.DesiredAccess,
+		req.ShareMode,
+		req.CreationDisposition,
+		req.Attributes,
+	)
+	if oCode != protocol.ErrOK {
+		var msg string
+		// SPEC 5.2 Layer 2: when ERROR_SHARING_VIOLATION occurs and path is not in HandleTable, query Restart Manager.
+		if oCode == protocol.ErrSharingViolation && !s.handleTable.HasPath(fullPath) {
+			if procs, qErr := winfs.QueryLockingProcesses(fullPath); qErr == nil && len(procs) > 0 {
+				names := make([]string, 0, len(procs))
+				for _, p := range procs {
+					names = append(names, fmt.Sprintf("%s(PID:%d)", p.AppName, p.PID))
+				}
+				msg = "locked by host process: " + strings.Join(names, ", ")
+			}
+		}
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.OpenCreateResp{
+			BaseResp: protocol.BaseResp{Code: oCode, Message: msg},
+		})
+	}
+
+	ymSess := cc.yamuxSess
+	hid := s.handleTable.Put(&handle.Entry{
+		SessionID:      sess.sessionID,
+		UserID:         sess.userID,
+		Username:       sess.username,
+		ClientIP:       sess.clientIP,
+		ClientHostname: sess.clientHostname,
+		ShareID:        sess.shareID,
+		ShareName:      sess.shareName,
+		RelPath:        req.RelPath,
+		FullPath:       fullPath,
+		AccessMode:     req.DesiredAccess,
+		ShareMode:      req.ShareMode,
+		OpenedAt:       time.Now(),
+		OSHandle:       osHandle,
+		RevokePush: func(handleID uint64, relPath, reason string) {
+			s.pushRevoke(ymSess, handleID, relPath, reason)
+		},
+	})
+
+	return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.OpenCreateResp{
+		BaseResp: protocol.BaseResp{Code: protocol.ErrOK},
+		HandleID: hid,
+		Attr:     attr,
+	})
+}
+
+func (s *Server) handleClose(sess *authSession, stream net.Conn, f *protocol.Frame) error {
+	var req protocol.CloseReq
+	if err := json.Unmarshal(f.Payload, &req); err != nil {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.CloseResp{
+			BaseResp: protocol.BaseResp{Code: protocol.ErrInvalidArg},
+		})
+	}
+	s.handleTable.CloseAndDelete(req.HandleID, sess.sessionID)
+	return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.CloseResp{
+		BaseResp: protocol.BaseResp{Code: protocol.ErrOK},
+	})
+}
+
+func (s *Server) handleRead(sess *authSession, stream net.Conn, f *protocol.Frame) error {
+	hid, offset, length, err := protocol.DecodeReadReq(f.Payload)
+	if err != nil {
+		return protocol.WriteFrame(stream, f.OpCode, f.ReqID, protocol.EncodeReadResp(protocol.ErrInvalidArg, nil, err.Error()))
+	}
+	if length > protocol.MaxPayloadSize-64 {
+		length = protocol.MaxPayloadSize - 64
+	}
+	entry, ok := s.handleTable.Get(hid)
+	if !ok || entry.SessionID != sess.sessionID {
+		return protocol.WriteFrame(stream, f.OpCode, f.ReqID, protocol.EncodeReadResp(protocol.ErrHandleRevoked, nil, "handle closed or revoked"))
+	}
+
+	buf := make([]byte, length)
+	n, rCode := winfs.ReadAt(entry.OSHandle, buf, offset)
+	if rCode != protocol.ErrOK {
+		return protocol.WriteFrame(stream, f.OpCode, f.ReqID, protocol.EncodeReadResp(rCode, nil, "read failed"))
+	}
+	return protocol.WriteFrame(stream, f.OpCode, f.ReqID, protocol.EncodeReadResp(protocol.ErrOK, buf[:n], ""))
+}
+
+func (s *Server) handleWrite(sess *authSession, stream net.Conn, f *protocol.Frame) error {
+	hid, offset, data, err := protocol.DecodeWriteReq(f.Payload)
+	if err != nil {
+		return protocol.WriteFrame(stream, f.OpCode, f.ReqID, protocol.EncodeWriteResp(protocol.ErrInvalidArg, 0, err.Error()))
+	}
+	entry, ok := s.handleTable.Get(hid)
+	if !ok || entry.SessionID != sess.sessionID {
+		return protocol.WriteFrame(stream, f.OpCode, f.ReqID, protocol.EncodeWriteResp(protocol.ErrHandleRevoked, 0, "handle closed or revoked"))
+	}
+	if _, _, aCode := s.aclCache.CheckAccess(sess.userID, sess.shareID, true); aCode != protocol.ErrOK {
+		return protocol.WriteFrame(stream, f.OpCode, f.ReqID, protocol.EncodeWriteResp(aCode, 0, "write access denied"))
+	}
+
+	written, wCode := winfs.WriteAt(entry.OSHandle, data, offset)
+	return protocol.WriteFrame(stream, f.OpCode, f.ReqID, protocol.EncodeWriteResp(wCode, written, ""))
+}
+
+func (s *Server) handleFlush(sess *authSession, stream net.Conn, f *protocol.Frame) error {
+	var req protocol.FlushReq
+	if err := json.Unmarshal(f.Payload, &req); err != nil {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.FlushResp{
+			BaseResp: protocol.BaseResp{Code: protocol.ErrInvalidArg},
+		})
+	}
+	entry, ok := s.handleTable.Get(req.HandleID)
+	if !ok || entry.SessionID != sess.sessionID {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.FlushResp{
+			BaseResp: protocol.BaseResp{Code: protocol.ErrHandleRevoked},
+		})
+	}
+	code := winfs.Flush(entry.OSHandle)
+	return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.FlushResp{
+		BaseResp: protocol.BaseResp{Code: code},
+	})
+}
+
+func (s *Server) handleTruncate(sess *authSession, stream net.Conn, f *protocol.Frame) error {
+	var req protocol.TruncateReq
+	if err := json.Unmarshal(f.Payload, &req); err != nil {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.TruncateResp{
+			BaseResp: protocol.BaseResp{Code: protocol.ErrInvalidArg},
+		})
+	}
+	sh, _, code := s.aclCache.CheckAccess(sess.userID, sess.shareID, true)
+	if code != protocol.ErrOK {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.TruncateResp{
+			BaseResp: protocol.BaseResp{Code: code},
+		})
+	}
+
+	if req.HandleID != 0 {
+		if entry, ok := s.handleTable.Get(req.HandleID); ok && entry.SessionID == sess.sessionID {
+			tCode := winfs.TruncateHandle(entry.OSHandle, req.Size)
+			return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.TruncateResp{
+				BaseResp: protocol.BaseResp{Code: tCode},
+			})
+		}
+	}
+
+	fullPath, pCode := winfs.ResolveSafePath(sh.HostPath, req.RelPath)
+	if pCode != protocol.ErrOK {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.TruncateResp{
+			BaseResp: protocol.BaseResp{Code: pCode},
+		})
+	}
+	tCode := winfs.TruncatePath(fullPath, req.Size)
+	return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.TruncateResp{
+		BaseResp: protocol.BaseResp{Code: tCode},
+	})
+}
+
+func (s *Server) handleRename(sess *authSession, stream net.Conn, f *protocol.Frame) error {
+	var req protocol.RenameReq
+	if err := json.Unmarshal(f.Payload, &req); err != nil {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.RenameResp{
+			BaseResp: protocol.BaseResp{Code: protocol.ErrInvalidArg},
+		})
+	}
+	sh, _, code := s.aclCache.CheckAccess(sess.userID, sess.shareID, true)
+	if code != protocol.ErrOK {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.RenameResp{
+			BaseResp: protocol.BaseResp{Code: code},
+		})
+	}
+	oldFull, c1 := winfs.ResolveSafePath(sh.HostPath, req.OldPath)
+	newFull, c2 := winfs.ResolveSafePath(sh.HostPath, req.NewPath)
+	if c1 != protocol.ErrOK || c2 != protocol.ErrOK || oldFull == sh.HostPath || newFull == sh.HostPath {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.RenameResp{
+			BaseResp: protocol.BaseResp{Code: protocol.ErrPermissionDenied},
+		})
+	}
+
+	rCode := winfs.RenameAtomic(oldFull, newFull, req.ReplaceExisting)
+	if rCode == protocol.ErrOK {
+		uid := sess.userID
+		s.store.EnqueueAudit(db.AuditEvent{
+			UserID:     &uid,
+			Username:   sess.username,
+			ClientIP:   sess.clientIP,
+			Action:     "RENAME",
+			TargetPath: sess.shareName + ":" + req.OldPath,
+			Detail:     map[string]interface{}{"new_path": req.NewPath},
+		})
+	}
+	return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.RenameResp{
+		BaseResp: protocol.BaseResp{Code: rCode},
+	})
+}
+
+func (s *Server) handleUnlink(sess *authSession, stream net.Conn, f *protocol.Frame) error {
+	var req protocol.UnlinkReq
+	if err := json.Unmarshal(f.Payload, &req); err != nil {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.UnlinkResp{
+			BaseResp: protocol.BaseResp{Code: protocol.ErrInvalidArg},
+		})
+	}
+	sh, _, code := s.aclCache.CheckAccess(sess.userID, sess.shareID, true)
+	if code != protocol.ErrOK {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.UnlinkResp{
+			BaseResp: protocol.BaseResp{Code: code},
+		})
+	}
+	fullPath, pCode := winfs.ResolveSafePath(sh.HostPath, req.RelPath)
+	if pCode != protocol.ErrOK || fullPath == sh.HostPath {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.UnlinkResp{
+			BaseResp: protocol.BaseResp{Code: protocol.ErrPermissionDenied},
+		})
+	}
+
+	uCode := winfs.Unlink(fullPath)
+	if uCode == protocol.ErrOK {
+		uid := sess.userID
+		s.store.EnqueueAudit(db.AuditEvent{
+			UserID:     &uid,
+			Username:   sess.username,
+			ClientIP:   sess.clientIP,
+			Action:     "DELETE",
+			TargetPath: sess.shareName + ":" + req.RelPath,
+			Detail:     map[string]interface{}{"type": "file"},
+		})
+	}
+	return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.UnlinkResp{
+		BaseResp: protocol.BaseResp{Code: uCode},
+	})
+}
+
+func (s *Server) handleSetTimes(sess *authSession, stream net.Conn, f *protocol.Frame) error {
+	var req protocol.SetTimesReq
+	if err := json.Unmarshal(f.Payload, &req); err != nil {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.SetTimesResp{
+			BaseResp: protocol.BaseResp{Code: protocol.ErrInvalidArg},
+		})
+	}
+	sh, _, code := s.aclCache.CheckAccess(sess.userID, sess.shareID, true)
+	if code != protocol.ErrOK {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.SetTimesResp{
+			BaseResp: protocol.BaseResp{Code: code},
+		})
+	}
+
+	var fullPath string
+	if req.RelPath != "" {
+		var pCode protocol.ErrCode
+		fullPath, pCode = winfs.ResolveSafePath(sh.HostPath, req.RelPath)
+		if pCode != protocol.ErrOK {
+			return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.SetTimesResp{
+				BaseResp: protocol.BaseResp{Code: pCode},
+			})
+		}
+	}
+
+	if req.HandleID != 0 {
+		if entry, ok := s.handleTable.Get(req.HandleID); ok && entry.SessionID == sess.sessionID {
+			if fullPath == "" {
+				fullPath = entry.FullPath
+			}
+			stCode := winfs.SetTimesAndAttrs(fullPath, entry.OSHandle, req.CreationTimeNs, req.AccessTimeNs, req.ModifyTimeNs, req.Attributes, req.SetAttributes)
+			return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.SetTimesResp{
+				BaseResp: protocol.BaseResp{Code: stCode},
+			})
+		}
+	}
+
+	stCode := winfs.SetTimesAndAttrs(fullPath, 0, req.CreationTimeNs, req.AccessTimeNs, req.ModifyTimeNs, req.Attributes, req.SetAttributes)
+	return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.SetTimesResp{
+		BaseResp: protocol.BaseResp{Code: stCode},
+	})
+}
+
+func newSessionID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
