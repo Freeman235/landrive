@@ -79,11 +79,11 @@ begin
 end;
 
 function GenerateRandomPassword(Len: Integer): String;
-const
-  Chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
 var
   I: Integer;
+  Chars: String;
 begin
+  Chars := 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
   Result := '';
   for I := 1 to Len do
     Result := Result + Chars[Random(Length(Chars)) + 1];
