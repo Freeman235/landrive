@@ -50,13 +50,23 @@ func startRuntime(cfgPath string) (*appRuntime, error) {
 	log.Printf("[INFO] Server TLS Certificate ready (Valid until %s)", bundle.NotAfter.Format("2006-01-02"))
 	log.Printf("[INFO] Server SHA-256 Fingerprint: %s", bundle.FingerprintPretty)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-
-	store, err := db.NewStore(ctx, cfg.DatabaseURL)
+	var store *db.Store
+	for attempt := 1; attempt <= 8; attempt++ {
+		attemptCtx, attemptCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		store, err = db.NewStore(attemptCtx, cfg.DatabaseURL)
+		attemptCancel()
+		if err == nil {
+			break
+		}
+		log.Printf("[WARN] waiting for PostgreSQL (%d/8): %v", attempt, err)
+		time.Sleep(1500 * time.Millisecond)
+	}
 	if err != nil {
 		return nil, err
 	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
 
 	aclCache := acl.NewCache(store)
 	if err := aclCache.Reload(ctx); err != nil {

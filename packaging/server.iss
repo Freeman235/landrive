@@ -35,6 +35,9 @@ Source: "config.template.yaml"; DestDir: "{app}"; Flags: ignoreversion
 Source: "landrive.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\build_cache\pgsql\*"; DestDir: "{app}\pgsql"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+[Dirs]
+Name: "{commonappdata}\LanDrive Server"; Permissions: users-modify
+
 [Icons]
 Name: "{group}\LanDrive Web Admin"; Filename: "http://127.0.0.1:8443"; IconFilename: "{app}\landrive.ico"
 Name: "{autodesktop}\LanDrive 管理后台"; Filename: "http://127.0.0.1:8443"; IconFilename: "{app}\landrive.ico"
@@ -50,7 +53,7 @@ begin
   DBModePage := CreateInputOptionPage(wpSelectDir,
     '数据库部署模式选择',
     '请选择 LanDrive 账号、权限与审计日志数据库的部署方式',
-    '内置模式会自动初始化仅监听 127.0.0.1:5432 的便携版 PostgreSQL 16 并生成随机高强度密码：',
+    '内置模式会自动在 ProgramData\LanDrive Server 初始化仅监听 127.0.0.1:5432 的便携版 PostgreSQL 16：',
     True, False);
   DBModePage.Add('内置便携 PostgreSQL 16（默认一键部署，推荐）');
   DBModePage.Add('连接已有 PostgreSQL 16 数据库');
@@ -82,7 +85,7 @@ begin
     Result := Result + Chars[Random(Length(Chars)) + 1];
 end;
 
-procedure WriteServerConfig(DbUrl: String);
+procedure WriteServerConfig(CfgPath, DbUrl: String);
 var
   Content, CRLF: String;
 begin
@@ -94,22 +97,31 @@ begin
     'data_dir: "./data"' + CRLF +
     'database_url: "' + DbUrl + '"' + CRLF +
     'heartbeat_timeout_sec: 30' + CRLF;
-  SaveStringToFile(ExpandConstant('{app}\config.yaml'), Content, False);
+  SaveStringToFile(CfgPath, Content, False);
 end;
 
 procedure SetupServicesAndFirewall(UseBundledPG: Boolean);
 var
   ResultCode: Integer;
-  AppDir, PgBin, PgData, PwFile, RandomPwd, DbUrl, SqlCmd: String;
+  AppDir, DataRoot, CfgPath, PgBin, PgData, PwFile, CmdFile, RandomPwd, DbUrl, BatContent, CRLF: String;
 begin
+  CRLF := Chr(13) + Chr(10);
   AppDir := ExpandConstant('{app}');
+  DataRoot := ExpandConstant('{commonappdata}\LanDrive Server');
+  ForceDirectories(DataRoot);
+  CfgPath := DataRoot + '\config.yaml';
   PgBin := AppDir + '\pgsql\bin';
-  PgData := AppDir + '\pgdata';
+  PgData := DataRoot + '\pgdata';
 
-  Exec(ExpandConstant('{sys}\sc.exe'), 'stop LanDrive-Server', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\net.exe'), 'stop LanDrive-Server', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\sc.exe'), 'delete LanDrive-Server', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
 
   if UseBundledPG then
   begin
+    Exec(ExpandConstant('{sys}\net.exe'), 'stop LanDrive-PG', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+    Exec(ExpandConstant('{sys}\sc.exe'), 'delete LanDrive-PG', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+    Sleep(500);
+
     RandomPwd := GenerateRandomPassword(24);
     if not FileExists(PgData + '\PG_VERSION') then
     begin
@@ -120,32 +132,44 @@ begin
         PgBin, SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
       DeleteFile(PwFile);
 
+      if not FileExists(PgData + '\PG_VERSION') then
+      begin
+        MsgBox('PostgreSQL 16 数据目录初始化失败 (initdb 退出码: ' + IntToStr(ResultCode) + ')，请检查杀毒软件是否拦截或磁盘空间是否充足。', mbError, MB_OK);
+        Exit;
+      end;
+
       SaveStringToFile(PgData + '\postgresql.conf',
-        Chr(13) + Chr(10) + 'listen_addresses = ''127.0.0.1''' + Chr(13) + Chr(10) + 'port = 5432' + Chr(13) + Chr(10), True);
+        CRLF + 'listen_addresses = ''127.0.0.1''' + CRLF + 'port = 5432' + CRLF, True);
       DbUrl := 'postgres://postgres:' + RandomPwd + '@127.0.0.1:5432/landrive?sslmode=disable';
-      WriteServerConfig(DbUrl);
+      WriteServerConfig(CfgPath, DbUrl);
     end;
 
     Exec(PgBin + '\pg_ctl.exe', 'register -N "LanDrive-PG" -D "' + PgData + '" -S auto', PgBin, SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
     Exec(ExpandConstant('{sys}\sc.exe'), 'failure LanDrive-PG reset= 86400 actions= restart/5000/restart/10000/restart/30000', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
     Exec(ExpandConstant('{sys}\net.exe'), 'start LanDrive-PG', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
-    Sleep(2500);
+    Sleep(2000);
 
     if RandomPwd <> '' then
     begin
-      SqlCmd := '/C "set "PGPASSWORD=' + RandomPwd + '" && "' + PgBin + '\createdb.exe" -h 127.0.0.1 -p 5432 -U postgres landrive"';
-      Exec(ExpandConstant('{cmd}'), SqlCmd, PgBin, SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+      CmdFile := ExpandConstant('{tmp}\ld_createdb.cmd');
+      BatContent :=
+        '@echo off' + CRLF +
+        'set PGPASSWORD=' + RandomPwd + CRLF +
+        '"' + PgBin + '\createdb.exe" -h 127.0.0.1 -p 5432 -U postgres landrive' + CRLF;
+      SaveStringToFile(CmdFile, BatContent, False);
+      Exec(ExpandConstant('{cmd}'), '/C "' + CmdFile + '"', PgBin, SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+      DeleteFile(CmdFile);
     end;
 
     Exec(ExpandConstant('{sys}\sc.exe'),
-      'create LanDrive-Server binPath= "\"' + AppDir + '\landrive-server.exe\" -config \"' + AppDir + '\config.yaml\"" start= auto depend= LanDrive-PG DisplayName= "LanDrive Secure LAN Storage Server"',
+      'create LanDrive-Server binPath= "\"' + AppDir + '\landrive-server.exe\" -config \"' + CfgPath + '\"" start= auto depend= LanDrive-PG DisplayName= "LanDrive Secure LAN Storage Server"',
       '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
   end
   else
   begin
-    WriteServerConfig(ExtDBPage.Values[0]);
+    WriteServerConfig(CfgPath, ExtDBPage.Values[0]);
     Exec(ExpandConstant('{sys}\sc.exe'),
-      'create LanDrive-Server binPath= "\"' + AppDir + '\landrive-server.exe\" -config \"' + AppDir + '\config.yaml\"" start= auto DisplayName= "LanDrive Secure LAN Storage Server"',
+      'create LanDrive-Server binPath= "\"' + AppDir + '\landrive-server.exe\" -config \"' + CfgPath + '\"" start= auto DisplayName= "LanDrive Secure LAN Storage Server"',
       '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
   end;
 
@@ -180,9 +204,10 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   ResultCode: Integer;
-  AppDir, PromptText: String;
+  AppDir, DataRoot, PromptText: String;
 begin
   AppDir := ExpandConstant('{app}');
+  DataRoot := ExpandConstant('{commonappdata}\LanDrive Server');
   if CurUninstallStep = usUninstall then
   begin
     { Synchronously stop and delete Windows services & firewall rules BEFORE file deletion }
@@ -199,15 +224,17 @@ begin
   else if CurUninstallStep = usPostUninstall then
   begin
     DeleteFile(AppDir + '\landrive-server.log');
+    DeleteFile(AppDir + '\config.yaml');
+    DeleteFile(DataRoot + '\landrive-server.log');
     if not UninstallSilent then
     begin
       PromptText :=
         '服务端程序、系统服务及防火墙规则已卸载清理完毕。' + Chr(13) + Chr(10) + Chr(13) + Chr(10) +
-        '是否同时彻底删除配置文件（config.yaml）、100年自签 TLS 证书（data）及内置账号权限数据库（pgdata）？' + Chr(13) + Chr(10) +
+        '是否同时彻底删除配置、100年自签 TLS 证书及内置账号权限数据库（' + DataRoot + '）？' + Chr(13) + Chr(10) +
         '（注：宿主机原共享目录中的真实业务文件绝不会被删除）';
       if MsgBox(PromptText, mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
       begin
-        DeleteFile(AppDir + '\config.yaml');
+        DelTree(DataRoot, True, True, True);
         DelTree(AppDir + '\data', True, True, True);
         DelTree(AppDir + '\pgdata', True, True, True);
         RemoveDir(AppDir);
