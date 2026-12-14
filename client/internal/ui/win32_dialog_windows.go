@@ -47,24 +47,24 @@ const (
 	mbTopMost         = 0x00040000
 	idYes             = 6
 
-	wsOverlapped  = 0x00000000
-	wsCaption     = 0x00C00000
-	wsSysMenu     = 0x00080000
-	wsVisible     = 0x10000000
-	wsChild       = 0x40000000
-	wsTabStop     = 0x00010000
-	wsBorder      = 0x00800000
-	esAutoHScroll = 0x0080
-	esPassword    = 0x0020
+	wsOverlapped    = 0x00000000
+	wsCaption       = 0x00C00000
+	wsSysMenu       = 0x00080000
+	wsVisible       = 0x10000000
+	wsChild         = 0x40000000
+	wsTabStop       = 0x00010000
+	wsBorder        = 0x00800000
+	esAutoHScroll   = 0x0080
+	esPassword      = 0x0020
 	cbsDropDownList = 0x0003
-	wsVScroll     = 0x00200000
-	bsAutoCheckBox = 0x0003
+	wsVScroll       = 0x00200000
+	bsAutoCheckBox  = 0x0003
 	bsDefPushButton = 0x0001
 
-	wmDestroy  = 0x0002
-	wmClose    = 0x0010
-	wmCommand  = 0x0111
-	wmSetFont  = 0x0030
+	wmDestroy = 0x0002
+	wmClose   = 0x0010
+	wmCommand = 0x0111
+	wmSetFont = 0x0030
 
 	cbAddString = 0x0143
 	cbSetCurSel = 0x014E
@@ -73,12 +73,12 @@ const (
 	bmSetCheck  = 0x00F1
 	bstChecked  = 1
 
-	swShow          = 5
-	idcArrow        = 32512
-	colorBtnFace    = 15
-	defaultGuiFont  = 17
+	swShow         = 5
+	idcArrow       = 32512
+	colorBtnFace   = 15
+	defaultGuiFont = 17
 
-	ctrlSaveBtn  = 1001
+	ctrlSaveBtn   = 1001
 	ctrlCancelBtn = 1002
 )
 
@@ -111,7 +111,7 @@ type winMsg struct {
 }
 
 // ConfirmTOFUFingerprint displays a native Win32 confirmation dialog for first-time certificate pinning (Win7/10/11 compatible).
-func ConfirmTOFUFingerprint(serverAddr, prettyFP string) bool {
+func ConfirmTOFUFingerprint(serverAddr, prettyFP, _ string) bool {
 	title, _ := windows.UTF16PtrFromString("LanDrive 首次连接安全证书校验 (TOFU)")
 	body := fmt.Sprintf(
 		"首次连接服务器：%s\r\n\r\n服务端 100 年自签 TLS 证书 SHA-256 指纹：\r\n%s\r\n\r\n请与宿主机 Web 管理后台首页显示的指纹核对一致。\r\n点击「是(Y)」信任并永久绑定该服务器公钥指纹；点击「否(N)」取消连接。",
