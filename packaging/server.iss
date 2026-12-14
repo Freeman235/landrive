@@ -40,13 +40,6 @@ Name: "{group}\LanDrive Web Admin"; Filename: "http://127.0.0.1:8443"; IconFilen
 Name: "{autodesktop}\LanDrive 管理后台"; Filename: "http://127.0.0.1:8443"; IconFilename: "{app}\landrive.ico"
 Name: "{group}\Uninstall LanDrive Server"; Filename: "{uninstallexe}"
 
-[UninstallRun]
-Filename: "{sys}\sc.exe"; Parameters: "stop LanDrive-Server"; Flags: runminimized waituntilterminated; RunOnceId: "StopLDServer"
-Filename: "{sys}\sc.exe"; Parameters: "delete LanDrive-Server"; Flags: runminimized waituntilterminated; RunOnceId: "DelLDServer"
-Filename: "{sys}\sc.exe"; Parameters: "stop LanDrive-PG"; Flags: runminimized waituntilterminated; RunOnceId: "StopLDPG"
-Filename: "{sys}\sc.exe"; Parameters: "delete LanDrive-PG"; Flags: runminimized waituntilterminated; RunOnceId: "DelLDPG"
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanDrive TLS File Server"""; Flags: runminimized waituntilterminated; RunOnceId: "DelLDFirewall"
-
 [Code]
 var
   DBModePage: TInputOptionWizardPage;
@@ -162,10 +155,63 @@ begin
   Exec(ExpandConstant('{sys}\net.exe'), 'start LanDrive-Server', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
 end;
 
+procedure StopExistingServices();
+var
+  ResultCode: Integer;
+begin
+  Exec(ExpandConstant('{sys}\net.exe'), 'stop LanDrive-Server', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+  Sleep(600);
+  Exec(ExpandConstant('{sys}\net.exe'), 'stop LanDrive-PG', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+  Sleep(1000);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if CurStep = ssPostInstall then
+  if CurStep = ssInstall then
+  begin
+    StopExistingServices();
+  end
+  else if CurStep = ssPostInstall then
   begin
     SetupServicesAndFirewall(DBModePage.SelectedValueIndex = 0);
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ResultCode: Integer;
+  AppDir, PromptText: String;
+begin
+  AppDir := ExpandConstant('{app}');
+  if CurUninstallStep = usUninstall then
+  begin
+    { Synchronously stop and delete Windows services & firewall rules BEFORE file deletion }
+    Exec(ExpandConstant('{sys}\net.exe'), 'stop LanDrive-Server', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+    Sleep(500);
+    Exec(ExpandConstant('{sys}\sc.exe'), 'delete LanDrive-Server', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+
+    Exec(ExpandConstant('{sys}\net.exe'), 'stop LanDrive-PG', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+    Sleep(1000);
+    Exec(ExpandConstant('{sys}\sc.exe'), 'delete LanDrive-PG', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+
+    Exec(ExpandConstant('{sys}\netsh.exe'), 'advfirewall firewall delete rule name="LanDrive TLS File Server"', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+  end
+  else if CurUninstallStep = usPostUninstall then
+  begin
+    DeleteFile(AppDir + '\landrive-server.log');
+    if not UninstallSilent then
+    begin
+      PromptText :=
+        '服务端程序、系统服务及防火墙规则已卸载清理完毕。' + Chr(13) + Chr(10) + Chr(13) + Chr(10) +
+        '是否同时彻底删除配置文件（config.yaml）、100年自签 TLS 证书（data）及内置账号权限数据库（pgdata）？' + Chr(13) + Chr(10) +
+        '（注：宿主机原共享目录中的真实业务文件绝不会被删除）';
+      if MsgBox(PromptText, mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+      begin
+        DeleteFile(AppDir + '\config.yaml');
+        DelTree(AppDir + '\data', True, True, True);
+        DelTree(AppDir + '\pgdata', True, True, True);
+        RemoveDir(AppDir);
+      end;
+    end;
   end;
 end;
