@@ -91,15 +91,16 @@ end;
 
 procedure WriteServerConfig(DbUrl: String);
 var
-  Content: String;
+  Content, CRLF: String;
 begin
+  CRLF := Chr(13) + Chr(10);
   Content :=
-    'rpc_listen: "0.0.0.0:9443"' + #13#10 +
-    'admin_listen: "127.0.0.1:8443"' + #13#10 +
-    'admin_tls: false' + #13#10 +
-    'data_dir: "./data"' + #13#10 +
-    'database_url: "' + DbUrl + '"' + #13#10 +
-    'heartbeat_timeout_sec: 30' + #13#10;
+    'rpc_listen: "0.0.0.0:9443"' + CRLF +
+    'admin_listen: "127.0.0.1:8443"' + CRLF +
+    'admin_tls: false' + CRLF +
+    'data_dir: "./data"' + CRLF +
+    'database_url: "' + DbUrl + '"' + CRLF +
+    'heartbeat_timeout_sec: 30' + CRLF;
   SaveStringToFile(ExpandConstant('{app}\config.yaml'), Content, False);
 end;
 
@@ -127,7 +128,7 @@ begin
       DeleteFile(PwFile);
 
       SaveStringToFile(PgData + '\postgresql.conf',
-        #13#10 + 'listen_addresses = ''127.0.0.1''' + #13#10 + 'port = 5432' + #13#10, True);
+        Chr(13) + Chr(10) + 'listen_addresses = ''127.0.0.1''' + Chr(13) + Chr(10) + 'port = 5432' + Chr(13) + Chr(10), True);
       DbUrl := 'postgres://postgres:' + RandomPwd + '@127.0.0.1:5432/landrive?sslmode=disable';
       WriteServerConfig(DbUrl);
     end;

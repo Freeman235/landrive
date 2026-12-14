@@ -17,6 +17,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=6.1sp1
 PrivilegesRequired=admin
+UsedUserAreasWarning=no
 SetupIconFile=landrive.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 CloseApplications=yes
