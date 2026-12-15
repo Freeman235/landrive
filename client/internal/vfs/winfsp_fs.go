@@ -5,6 +5,8 @@ package vfs
 import (
 	"fmt"
 	"log"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -468,6 +470,39 @@ func (fs *LanDriveFS) Chflags(path string, flags uint32) int {
 	return mapProtoErr(resp.Code)
 }
 
+func (fs *LanDriveFS) Access(path string, mask uint32) int {
+	sess := fs.getSession()
+	if sess == nil || sess.IsClosed() {
+		return -fuse.EIO
+	}
+	if sess.AccessLevel == protocol.AccessLevelReadOnly && (mask&02) != 0 {
+		return -fuse.EROFS
+	}
+	return 0
+}
+
+func (fs *LanDriveFS) Chmod(path string, mode uint32) int {
+	sess := fs.getSession()
+	if sess == nil || sess.IsClosed() {
+		return -fuse.EIO
+	}
+	if sess.AccessLevel == protocol.AccessLevelReadOnly {
+		return -fuse.EROFS
+	}
+	return 0
+}
+
+func (fs *LanDriveFS) Chown(path string, uid uint32, gid uint32) int {
+	sess := fs.getSession()
+	if sess == nil || sess.IsClosed() {
+		return -fuse.EIO
+	}
+	if sess.AccessLevel == protocol.AccessLevelReadOnly {
+		return -fuse.EROFS
+	}
+	return 0
+}
+
 func (fs *LanDriveFS) lookupFH(fh uint64) (*localHandle, int) {
 	fs.hMu.RLock()
 	lh, ok := fs.byFH[fh]
@@ -485,11 +520,11 @@ func translateOpenFlags(flags int) (desiredAccess, shareMode, creationDispositio
 	switch flags & fuse.O_ACCMODE {
 	case fuse.O_WRONLY:
 		desiredAccess = protocol.AccessGenericWrite
-		// Write open prevents concurrent write corruption while allowing shared reads.
-		shareMode = protocol.ShareRead
+		// Block concurrent writes while permitting shared reads and atomic rename/delete.
+		shareMode = protocol.ShareRead | protocol.ShareDelete
 	case fuse.O_RDWR:
 		desiredAccess = protocol.AccessGenericRead | protocol.AccessGenericWrite
-		shareMode = protocol.ShareRead
+		shareMode = protocol.ShareRead | protocol.ShareDelete
 	default:
 		desiredAccess = protocol.AccessGenericRead
 		shareMode = protocol.ShareRead | protocol.ShareWrite | protocol.ShareDelete
@@ -527,13 +562,14 @@ func fillStat(st *fuse.Stat_t, attr *protocol.AttrEntry, forceReadOnly bool) {
 		if isRO {
 			st.Mode = fuse.S_IFREG | 0444
 		} else {
-			st.Mode = fuse.S_IFREG | 0666
+			st.Mode = fuse.S_IFREG | 0777
 		}
 		st.Nlink = 1
 		st.Size = attr.Size
 	}
 
-	if (attr.Attributes & protocol.FileAttrReadonly) != 0 {
+	// Never propagate FILE_ATTRIBUTE_READONLY onto directories (Windows uses it cosmetically for desktop.ini).
+	if !attr.IsDir && (attr.Attributes&protocol.FileAttrReadonly) != 0 {
 		st.Flags |= fuse.UF_READONLY
 	}
 	if (attr.Attributes & protocol.FileAttrHidden) != 0 {
@@ -604,9 +640,10 @@ type MountManager struct {
 	reconnecting bool
 	stopReconnCh chan struct{}
 
-	OnTOFU       transport.TOFUConfirmFunc
-	OnFPMismatch transport.FingerprintMismatchFunc
-	OnState      func(statusText string, mounted bool)
+	OnTOFU         transport.TOFUConfirmFunc
+	OnFPMismatch   transport.FingerprintMismatchFunc
+	OnLockConflict transport.LockConflictHandler
+	OnState        func(statusText string, mounted bool)
 }
 
 func NewMountManager(cfg *config.ClientConfig) *MountManager {
@@ -625,6 +662,62 @@ func (m *MountManager) StatusSnapshot() (mounted bool, drive, server, share, acc
 		fp = m.sess.FingerprintPretty
 	}
 	return
+}
+
+func (m *MountManager) CurrentRole() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.sess == nil {
+		return ""
+	}
+	return m.sess.Role
+}
+
+func (m *MountManager) CurrentUsername() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cfg.Username
+}
+
+func (m *MountManager) ListLocks(relPath string) (*protocol.ListLocksResp, error) {
+	m.mu.Lock()
+	sess := m.sess
+	m.mu.Unlock()
+	if sess == nil || sess.IsClosed() {
+		return nil, fmt.Errorf("客户端未连接服务器")
+	}
+	return sess.ListLocks(relPath)
+}
+
+func (m *MountManager) ForceUnlock(handleID uint64) (*protocol.ForceUnlockResp, error) {
+	m.mu.Lock()
+	sess := m.sess
+	m.mu.Unlock()
+	if sess == nil || sess.IsClosed() {
+		return nil, fmt.Errorf("客户端未连接服务器")
+	}
+	return sess.ForceUnlock(handleID)
+}
+
+// ResolveRelPath maps a local Windows path (e.g. V:\docs\a.xlsx) to a share relative path (/docs/a.xlsx).
+func (m *MountManager) ResolveRelPath(localPath string) (string, bool) {
+	m.mu.Lock()
+	mounted := m.mounted
+	drive := config.NormalizeDriveLetter(m.cfg.DriveLetter)
+	m.mu.Unlock()
+	if !mounted {
+		return "", false
+	}
+	clean := filepath.Clean(localPath)
+	if len(clean) < 2 || !strings.EqualFold(clean[:2], drive) {
+		return "", false
+	}
+	rest := strings.TrimPrefix(clean[2:], `\`)
+	rest = strings.ReplaceAll(rest, `\`, "/")
+	if rest == "" {
+		return "/", true
+	}
+	return "/" + rest, true
 }
 
 func (m *MountManager) Mount(overridePassword string) error {
@@ -662,6 +755,7 @@ func (m *MountManager) Mount(overridePassword string) error {
 				ldFS.MarkHandleRevoked(handleID, relPath, reason)
 			}
 		},
+		OnLockConflict: m.OnLockConflict,
 		OnDisconnected: func(err error) {
 			log.Printf("[WARN] session disconnected (%v), starting exponential backoff reconnect...", err)
 			go m.startReconnectLoop(overridePassword)
@@ -678,7 +772,10 @@ func (m *MountManager) Mount(overridePassword string) error {
 	host.SetCapCaseInsensitive(true)
 
 	// SPEC 5.1.1: FileInfoTimeout=0 disables dirty metadata/write caching on WinFsp.
+	// -o uid=-1,gid=-1 ensures the mounting Windows user owns files with full NTFS RW DACL instead of S-1-5-0.
 	mountOpts := []string{
+		"-o", "uid=-1",
+		"-o", "gid=-1",
 		"-o", "FileInfoTimeout=0",
 		"-o", "DirInfoTimeout=0",
 		"-o", "VolumeInfoTimeout=1000",
@@ -798,6 +895,7 @@ func (m *MountManager) startReconnectLoop(overridePassword string) {
 					ldFS.MarkHandleRevoked(handleID, relPath, reason)
 				}
 			},
+			OnLockConflict: m.OnLockConflict,
 			OnDisconnected: func(err error) {
 				go m.startReconnectLoop(overridePassword)
 			},

@@ -9,12 +9,16 @@ import (
 	"time"
 
 	"golang.org/x/sys/windows"
+	"landrive/shared/protocol"
 )
 
 const numShards = 32
 
 // RevokeCallback pushes OP_HANDLE_REVOKED (0xF0) to the owning client session.
 type RevokeCallback func(handleID uint64, relPath, reason string)
+
+// ConflictCallback pushes OP_LOCK_CONFLICT_NOTIFY (0xF1) to a connected client session.
+type ConflictCallback func(ev protocol.LockConflictNotifyPush)
 
 // Entry mirrors the exact HandleTable schema in SPEC section 5.2.
 type Entry struct {
@@ -82,6 +86,7 @@ type sessionState struct {
 	ConnectedAt    time.Time
 	lastSeenUnix   atomic.Int64
 	CloseConn      func()
+	NotifyConflict ConflictCallback
 }
 
 // Table is a sharded in-memory HandleTable with 30-second zombie session reaping and force-unlock support.
@@ -125,7 +130,7 @@ func (t *Table) Stop() {
 	})
 }
 
-func (t *Table) RegisterSession(sessionID string, userID int64, username, clientIP, hostname, shareName string, closeFn func()) {
+func (t *Table) RegisterSession(sessionID string, userID int64, username, clientIP, hostname, shareName string, closeFn func(), notifyFn ConflictCallback) {
 	now := time.Now()
 	st := &sessionState{
 		SessionID:      sessionID,
@@ -136,6 +141,7 @@ func (t *Table) RegisterSession(sessionID string, userID int64, username, client
 		ShareName:      shareName,
 		ConnectedAt:    now,
 		CloseConn:      closeFn,
+		NotifyConflict: notifyFn,
 	}
 	st.lastSeenUnix.Store(now.UnixNano())
 	t.sessMu.Lock()
@@ -279,6 +285,82 @@ func (t *Table) HasPath(fullPath string) bool {
 		sh.mu.RUnlock()
 	}
 	return false
+}
+
+// FindConflictingHandle locates an active handle matching (shareID, relPath), preferring write locks held by another session.
+func (t *Table) FindConflictingHandle(shareID int64, relPath, excludeSessionID string) (*EntryView, ConflictCallback) {
+	normRel := normalizeRelForMatch(relPath)
+	var fallback *Entry
+	var best *Entry
+
+	for i := 0; i < numShards; i++ {
+		sh := &t.shards[i]
+		sh.mu.RLock()
+		for _, e := range sh.items {
+			if e.ShareID != shareID || normalizeRelForMatch(e.RelPath) != normRel {
+				continue
+			}
+			isWrite := (e.AccessMode & 0x40010000) != 0
+			if e.SessionID != excludeSessionID {
+				if isWrite {
+					best = e
+					break
+				}
+				if fallback == nil {
+					fallback = e
+				}
+			} else if fallback == nil {
+				fallback = e
+			}
+		}
+		sh.mu.RUnlock()
+		if best != nil {
+			break
+		}
+	}
+
+	chosen := best
+	if chosen == nil {
+		chosen = fallback
+	}
+	if chosen == nil {
+		return nil, nil
+	}
+
+	view := toView(chosen, time.Now())
+	var notifyFn ConflictCallback
+	t.sessMu.RLock()
+	if st, ok := t.sessions[chosen.SessionID]; ok {
+		notifyFn = st.NotifyConflict
+	}
+	t.sessMu.RUnlock()
+	return &view, notifyFn
+}
+
+// ListByShareAndPath returns active handles filtered by optional shareID and relative path prefix.
+func (t *Table) ListByShareAndPath(shareID int64, relPath string) []EntryView {
+	normRel := normalizeRelForMatch(relPath)
+	all := t.List("")
+	if normRel == "" {
+		return all
+	}
+	out := make([]EntryView, 0, len(all))
+	for _, h := range all {
+		if shareID != 0 && h.ShareID != shareID {
+			continue
+		}
+		hr := normalizeRelForMatch(h.RelPath)
+		if hr == normRel || strings.HasPrefix(hr, normRel+"/") {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+func normalizeRelForMatch(p string) string {
+	p = strings.ReplaceAll(strings.TrimSpace(p), `\`, "/")
+	p = strings.Trim(p, "/")
+	return strings.ToLower(p)
 }
 
 // List snapshots all open handles with optional search query filtering on filename or username.

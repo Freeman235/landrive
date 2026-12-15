@@ -19,6 +19,7 @@ import (
 	"landrive/server/internal/config"
 	"landrive/server/internal/db"
 	"landrive/server/internal/handle"
+	"landrive/server/internal/notify"
 	"landrive/server/internal/rpc"
 )
 
@@ -75,14 +76,15 @@ func startRuntime(cfgPath string) (*appRuntime, error) {
 	}
 
 	ht := handle.NewTable(time.Duration(cfg.HeartbeatTimeoutSec) * time.Second)
-	rpcSrv := rpc.NewServer(cfg.RPCListen, bundle, store, aclCache, ht)
+	hub := notify.NewHub()
+	rpcSrv := rpc.NewServer(cfg.RPCListen, bundle, store, aclCache, ht, hub)
 	if err := rpcSrv.Start(); err != nil {
 		ht.Stop()
 		store.Close()
 		return nil, err
 	}
 
-	adminSrv := admin.NewServer(cfg, bundle, store, aclCache, ht)
+	adminSrv := admin.NewServer(cfg, bundle, store, aclCache, ht, hub)
 	if err := adminSrv.Start(); err != nil {
 		rpcSrv.Stop()
 		ht.Stop()

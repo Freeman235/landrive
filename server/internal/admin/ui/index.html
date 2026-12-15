@@ -408,7 +408,7 @@
 <div id="toast" class="toast hidden"></div>
 
 <script>
-let currentTab = 'dashboard';
+let currentTab = location.hash === '#handles' ? 'handles' : 'dashboard';
 let auditPage = 1;
 let cachedUsers = [];
 let cachedShares = [];
@@ -780,7 +780,32 @@ async function loadAudit() {
   } catch (e) { toast(e.message); }
 }
 
+function connectNotificationWS() {
+  if (window.__ldWS) return;
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  try {
+    const ws = new WebSocket(`${proto}//${location.host}/ws/notifications`);
+    window.__ldWS = ws;
+    ws.onmessage = (evt) => {
+      try {
+        const ev = JSON.parse(evt.data);
+        const target = `${ev.share_name}:${ev.rel_path}`;
+        const holder = ev.conflict_type === 'NETWORK'
+          ? `${ev.holder_user} (${ev.holder_host || ev.holder_ip})`
+          : `宿主机进程 ${ev.local_process_name} (PID:${ev.local_pid})`;
+        toast(`占用冲突：${target} 正被 ${holder} 占用（请求方 ${ev.requester_user}）`);
+        if (currentTab === 'handles') loadHandles();
+      } catch (_) {}
+    };
+    ws.onclose = () => {
+      window.__ldWS = null;
+      setTimeout(connectNotificationWS, 5000);
+    };
+  } catch (_) {}
+}
+
 initApp();
+connectNotificationWS();
 </script>
 </body>
 </html>

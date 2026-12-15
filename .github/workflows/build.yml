@@ -58,7 +58,7 @@ jobs:
           if (-not (Test-Path $iscc)) { throw "ISCC.exe still missing" }
           Write-Host "Inno Setup 6 ready: $iscc"
 
-      - name: Run Unit Tests (Shared Protocol & Server NTFS Path Guard)
+      - name: Run Unit Tests (Shared Protocol, Notify Debouncer & Server NTFS Path Guard)
         shell: pwsh
         run: |
           Push-Location shared
@@ -68,8 +68,8 @@ jobs:
 
           Push-Location server
           go mod tidy
-          go test -v ./internal/winfs/...
-          if ($LASTEXITCODE -ne 0) { throw "server winfs tests failed" }
+          go test -v ./internal/winfs/... ./internal/notify/...
+          if ($LASTEXITCODE -ne 0) { throw "server tests failed" }
           Pop-Location
 
       - name: Build Binaries & Dual Installers (No UPX, Full PE Metadata)
@@ -89,6 +89,7 @@ jobs:
             dist/LanDrive-Server-Setup.exe
             dist/LanDrive-Client-Setup.exe
             dist/landrive-server.exe
+            dist/landrive-server-tray.exe
             dist/landrive-client.exe
             dist/SHA256SUMS.txt
           if-no-files-found: error
@@ -102,5 +103,6 @@ jobs:
             dist/LanDrive-Server-Setup.exe
             dist/LanDrive-Client-Setup.exe
             dist/landrive-server.exe
+            dist/landrive-server-tray.exe
             dist/landrive-client.exe
             dist/SHA256SUMS.txt

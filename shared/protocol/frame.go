@@ -38,9 +38,12 @@ const (
 	OpFlush         OpCode = 0x24
 	OpTruncate      OpCode = 0x25
 	OpRename        OpCode = 0x26
-	OpUnlink        OpCode = 0x27
-	OpSetTimes      OpCode = 0x28
-	OpHandleRevoked OpCode = 0xF0
+	OpUnlink             OpCode = 0x27
+	OpSetTimes           OpCode = 0x28
+	OpListLocks          OpCode = 0x30
+	OpForceUnlock        OpCode = 0x31
+	OpHandleRevoked      OpCode = 0xF0
+	OpLockConflictNotify OpCode = 0xF1
 )
 
 var (

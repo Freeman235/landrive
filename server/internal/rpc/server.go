@@ -22,6 +22,7 @@ import (
 	"landrive/server/internal/cert"
 	"landrive/server/internal/db"
 	"landrive/server/internal/handle"
+	"landrive/server/internal/notify"
 	"landrive/server/internal/winfs"
 	"landrive/shared/protocol"
 )
@@ -33,6 +34,7 @@ type Server struct {
 	store       *db.Store
 	aclCache    *acl.Cache
 	handleTable *handle.Table
+	notifyHub   *notify.Hub
 
 	ln       net.Listener
 	stopOnce sync.Once
@@ -42,10 +44,12 @@ type authSession struct {
 	sessionID      string
 	userID         int64
 	username       string
+	role           string
 	shareID        int64
 	shareName      string
 	clientIP       string
 	clientHostname string
+	notifyPush     handle.ConflictCallback
 }
 
 type connContext struct {
@@ -54,13 +58,14 @@ type connContext struct {
 	authed    atomic.Pointer[authSession]
 }
 
-func NewServer(listenAddr string, bundle *cert.Bundle, store *db.Store, aclCache *acl.Cache, ht *handle.Table) *Server {
+func NewServer(listenAddr string, bundle *cert.Bundle, store *db.Store, aclCache *acl.Cache, ht *handle.Table, hub *notify.Hub) *Server {
 	return &Server{
 		listenAddr:  listenAddr,
 		certBundle:  bundle,
 		store:       store,
 		aclCache:    aclCache,
 		handleTable: ht,
+		notifyHub:   hub,
 	}
 }
 
@@ -159,6 +164,16 @@ func (s *Server) pushRevoke(ymSess *yamux.Session, handleID uint64, relPath, rea
 	})
 }
 
+func (s *Server) pushLockConflict(ymSess *yamux.Session, ev protocol.LockConflictNotifyPush) {
+	stream, err := ymSess.OpenStream()
+	if err != nil {
+		return
+	}
+	defer stream.Close()
+	_ = stream.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_ = protocol.WriteJSONFrame(stream, protocol.OpLockConflictNotify, 0, ev)
+}
+
 func (s *Server) handleStream(cc *connContext, stream net.Conn) {
 	defer stream.Close()
 	for {
@@ -218,6 +233,10 @@ func (s *Server) dispatchFrame(cc *connContext, stream net.Conn, f *protocol.Fra
 		return s.handleUnlink(sess, stream, f)
 	case protocol.OpSetTimes:
 		return s.handleSetTimes(sess, stream, f)
+	case protocol.OpListLocks:
+		return s.handleListLocks(sess, stream, f)
+	case protocol.OpForceUnlock:
+		return s.handleForceUnlock(sess, stream, f)
 	default:
 		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.BaseResp{
 			Code:    protocol.ErrNotSupported,
@@ -253,19 +272,27 @@ func (s *Server) handleAuth(cc *connContext, stream net.Conn, f *protocol.Frame)
 	}
 
 	sessID := newSessionID()
+	ymSess := cc.yamuxSess
+	displayIP := formatClientIPForDisplay(cc.remoteIP)
+	displayHost := formatClientHostForDisplay(req.ClientHostname, cc.remoteIP)
+	notifyFn := func(ev protocol.LockConflictNotifyPush) {
+		go s.pushLockConflict(ymSess, ev)
+	}
 	as := &authSession{
 		sessionID:      sessID,
 		userID:         u.ID,
 		username:       u.Username,
+		role:           u.Role,
 		shareID:        sh.ID,
 		shareName:      sh.Name,
-		clientIP:       cc.remoteIP,
-		clientHostname: req.ClientHostname,
+		clientIP:       displayIP,
+		clientHostname: displayHost,
+		notifyPush:     notifyFn,
 	}
 	cc.authed.Store(as)
-	s.handleTable.RegisterSession(sessID, u.ID, u.Username, cc.remoteIP, req.ClientHostname, sh.Name, func() {
+	s.handleTable.RegisterSession(sessID, u.ID, u.Username, displayIP, displayHost, sh.Name, func() {
 		_ = cc.yamuxSess.Close()
-	})
+	}, notifyFn)
 
 	uid := u.ID
 	s.store.EnqueueAudit(db.AuditEvent{
@@ -276,8 +303,9 @@ func (s *Server) handleAuth(cc *connContext, stream net.Conn, f *protocol.Frame)
 		TargetPath: sh.Name,
 		Detail: map[string]interface{}{
 			"success":         true,
+			"role":            u.Role,
 			"access_level":    level,
-			"client_hostname": req.ClientHostname,
+			"client_hostname": displayHost,
 		},
 	})
 
@@ -286,6 +314,7 @@ func (s *Server) handleAuth(cc *connContext, stream net.Conn, f *protocol.Frame)
 		SessionID:   sessID,
 		UserID:      u.ID,
 		ShareID:     sh.ID,
+		Role:        u.Role,
 		AccessLevel: level,
 		QuotaBytes:  sh.QuotaBytes,
 	})
@@ -450,15 +479,8 @@ func (s *Server) handleOpenCreate(cc *connContext, sess *authSession, stream net
 	)
 	if oCode != protocol.ErrOK {
 		var msg string
-		// SPEC 5.2 Layer 2: when ERROR_SHARING_VIOLATION occurs and path is not in HandleTable, query Restart Manager.
-		if oCode == protocol.ErrSharingViolation && !s.handleTable.HasPath(fullPath) {
-			if procs, qErr := winfs.QueryLockingProcesses(fullPath); qErr == nil && len(procs) > 0 {
-				names := make([]string, 0, len(procs))
-				for _, p := range procs {
-					names = append(names, fmt.Sprintf("%s(PID:%d)", p.AppName, p.PID))
-				}
-				msg = "locked by host process: " + strings.Join(names, ", ")
-			}
+		if oCode == protocol.ErrSharingViolation {
+			msg = s.emitLockConflict(sess, sh.ID, sh.Name, req.RelPath, fullPath)
 		}
 		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.OpenCreateResp{
 			BaseResp: protocol.BaseResp{Code: oCode, Message: msg},
@@ -619,6 +641,9 @@ func (s *Server) handleRename(sess *authSession, stream net.Conn, f *protocol.Fr
 	}
 
 	rCode := winfs.RenameAtomic(oldFull, newFull, req.ReplaceExisting)
+	if rCode == protocol.ErrSharingViolation {
+		_ = s.emitLockConflict(sess, sh.ID, sh.Name, req.OldPath, oldFull)
+	}
 	if rCode == protocol.ErrOK {
 		uid := sess.userID
 		s.store.EnqueueAudit(db.AuditEvent{
@@ -656,6 +681,9 @@ func (s *Server) handleUnlink(sess *authSession, stream net.Conn, f *protocol.Fr
 	}
 
 	uCode := winfs.Unlink(fullPath)
+	if uCode == protocol.ErrSharingViolation {
+		_ = s.emitLockConflict(sess, sh.ID, sh.Name, req.RelPath, fullPath)
+	}
 	if uCode == protocol.ErrOK {
 		uid := sess.userID
 		s.store.EnqueueAudit(db.AuditEvent{
@@ -713,6 +741,187 @@ func (s *Server) handleSetTimes(sess *authSession, stream net.Conn, f *protocol.
 	return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.SetTimesResp{
 		BaseResp: protocol.BaseResp{Code: stCode},
 	})
+}
+
+// emitLockConflict resolves holder/local process and pushes debounced 0xF1 notifications to requester, holder, and local WS hub.
+func (s *Server) emitLockConflict(sess *authSession, shareID int64, shareName, relPath, fullPath string) string {
+	holderView, holderNotify := s.handleTable.FindConflictingHandle(shareID, relPath, sess.sessionID)
+	var ev protocol.LockConflictNotifyPush
+	ev.ShareName = shareName
+	ev.RelPath = relPath
+	ev.RequesterUser = sess.username
+	ev.RequesterIP = sess.clientIP
+	ev.RequesterHost = sess.clientHostname
+	ev.Timestamp = time.Now().UnixMilli()
+
+	var msg string
+	if holderView != nil {
+		ev.ConflictType = "NETWORK"
+		ev.HandleID = holderView.HandleID
+		ev.HolderUser = holderView.Username
+		ev.HolderIP = holderView.ClientIP
+		ev.HolderHost = holderView.ClientHostname
+		msg = fmt.Sprintf("locked by %s (%s)", holderView.Username, holderView.ClientHostname)
+	} else {
+		ev.ConflictType = "LOCAL_HOST"
+		if procs, qErr := winfs.QueryLockingProcesses(fullPath); qErr == nil && len(procs) > 0 {
+			ev.LocalProcessName = procs[0].AppName
+			ev.LocalPID = procs[0].PID
+			names := make([]string, 0, len(procs))
+			for _, p := range procs {
+				names = append(names, fmt.Sprintf("%s(PID:%d)", p.AppName, p.PID))
+			}
+			msg = "locked by host process: " + strings.Join(names, ", ")
+		} else {
+			ev.LocalProcessName = "Host Process"
+		}
+	}
+
+	if s.notifyHub != nil && !s.notifyHub.ShouldNotify(shareID, relPath, sess.sessionID) {
+		return msg
+	}
+
+	// Push concurrently to requester B, holder A (if network lock on another session), and server WS hub.
+	if sess.notifyPush != nil {
+		sess.notifyPush(ev)
+	}
+	if holderNotify != nil && holderView != nil && holderView.SessionID != sess.sessionID {
+		holderNotify(ev)
+	}
+	if s.notifyHub != nil {
+		go s.notifyHub.Broadcast(ev)
+	}
+	return msg
+}
+
+func (s *Server) handleListLocks(sess *authSession, stream net.Conn, f *protocol.Frame) error {
+	if sess.role != "admin" {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.ListLocksResp{
+			BaseResp: protocol.BaseResp{Code: protocol.ErrPermissionDenied, Message: "admin role required"},
+		})
+	}
+	var req protocol.ListLocksReq
+	if len(f.Payload) > 0 {
+		_ = json.Unmarshal(f.Payload, &req)
+	}
+
+	var views []handle.EntryView
+	if strings.TrimSpace(req.RelPath) == "" {
+		views = s.handleTable.List("")
+	} else {
+		views = s.handleTable.ListByShareAndPath(sess.shareID, req.RelPath)
+	}
+
+	handles := make([]protocol.LockHandleInfo, 0, len(views))
+	for _, v := range views {
+		handles = append(handles, protocol.LockHandleInfo{
+			HandleID:       v.HandleID,
+			SessionID:      v.SessionID,
+			Username:       v.Username,
+			ClientIP:       v.ClientIP,
+			ClientHostname: v.ClientHostname,
+			ShareName:      v.ShareName,
+			RelPath:        v.RelPath,
+			AccessMode:     v.AccessMode,
+			OpenedAtUnix:   v.OpenedAt.Unix(),
+			DurationSec:    v.DurationSec,
+		})
+	}
+
+	var hostLocks []protocol.HostLockInfo
+	if strings.TrimSpace(req.RelPath) != "" {
+		if sh, _, code := s.aclCache.CheckAccess(sess.userID, sess.shareID, false); code == protocol.ErrOK {
+			if fullPath, pCode := winfs.ResolveSafePath(sh.HostPath, req.RelPath); pCode == protocol.ErrOK {
+				if procs, qErr := winfs.QueryLockingProcesses(fullPath); qErr == nil {
+					for _, p := range procs {
+						hostLocks = append(hostLocks, protocol.HostLockInfo{
+							PID:         p.PID,
+							AppName:     p.AppName,
+							ServiceName: p.ServiceName,
+							AppType:     p.AppType,
+						})
+					}
+				}
+			}
+		}
+	}
+
+	return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.ListLocksResp{
+		BaseResp:  protocol.BaseResp{Code: protocol.ErrOK},
+		Handles:   handles,
+		HostLocks: hostLocks,
+	})
+}
+
+func (s *Server) handleForceUnlock(sess *authSession, stream net.Conn, f *protocol.Frame) error {
+	if sess.role != "admin" {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.ForceUnlockResp{
+			BaseResp: protocol.BaseResp{Code: protocol.ErrPermissionDenied, Message: "admin role required"},
+		})
+	}
+	var req protocol.ForceUnlockReq
+	if err := json.Unmarshal(f.Payload, &req); err != nil || req.HandleID == 0 {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.ForceUnlockResp{
+			BaseResp: protocol.BaseResp{Code: protocol.ErrInvalidArg, Message: "invalid handle_id"},
+		})
+	}
+
+	evicted, ok := s.handleTable.ForceUnlock(req.HandleID)
+	if !ok {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.ForceUnlockResp{
+			BaseResp: protocol.BaseResp{Code: protocol.ErrNotFound, Message: "handle already closed"},
+		})
+	}
+
+	uid := sess.userID
+	s.store.EnqueueAudit(db.AuditEvent{
+		UserID:     &uid,
+		Username:   sess.username,
+		ClientIP:   sess.clientIP,
+		Action:     "FORCE_UNLOCK",
+		TargetPath: evicted.ShareName + ":" + evicted.RelPath,
+		Detail: map[string]interface{}{
+			"source":          "client_admin_rpc",
+			"handle_id":       evicted.HandleID,
+			"target_user":     evicted.Username,
+			"target_ip":       evicted.ClientIP,
+			"target_hostname": evicted.ClientHostname,
+		},
+	})
+
+	return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.ForceUnlockResp{
+		BaseResp:   protocol.BaseResp{Code: protocol.ErrOK},
+		RelPath:    evicted.RelPath,
+		TargetUser: evicted.Username,
+	})
+}
+
+func formatClientIPForDisplay(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(strings.TrimSpace(host))
+	if ip != nil && ip.IsLoopback() {
+		return "127.0.0.1"
+	}
+	return remoteAddr
+}
+
+func formatClientHostForDisplay(hostname, remoteAddr string) string {
+	hostname = strings.TrimSpace(hostname)
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(strings.TrimSpace(host))
+	if ip != nil && ip.IsLoopback() {
+		if hostname == "" {
+			return "宿主机"
+		}
+		return hostname + " (宿主机)"
+	}
+	return hostname
 }
 
 func newSessionID() string {

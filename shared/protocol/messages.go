@@ -20,6 +20,7 @@ type AuthResp struct {
 	SessionID   string `json:"session_id,omitempty"`
 	UserID      int64  `json:"user_id,omitempty"`
 	ShareID     int64  `json:"share_id,omitempty"`
+	Role        string `json:"role,omitempty"`
 	AccessLevel string `json:"access_level,omitempty"`
 	QuotaBytes  int64  `json:"quota_bytes,omitempty"`
 }
@@ -186,4 +187,67 @@ type HandleRevokedPush struct {
 	HandleID uint64 `json:"handle_id"`
 	RelPath  string `json:"rel_path"`
 	Reason   string `json:"reason"`
+}
+
+// LockConflictNotifyPush is pushed on OpLockConflictNotify (0xF1) to both holder and requester + host tray.
+type LockConflictNotifyPush struct {
+	ShareName        string `json:"share_name"`
+	RelPath          string `json:"rel_path"`
+	ConflictType     string `json:"conflict_type"` // "NETWORK" | "LOCAL_HOST"
+	HandleID         uint64 `json:"handle_id,omitempty"`
+	HolderUser       string `json:"holder_user,omitempty"`
+	HolderIP         string `json:"holder_ip,omitempty"`
+	HolderHost       string `json:"holder_host,omitempty"`
+	RequesterUser    string `json:"requester_user"`
+	RequesterIP      string `json:"requester_ip"`
+	RequesterHost    string `json:"requester_host"`
+	LocalProcessName string `json:"local_process_name,omitempty"`
+	LocalPID         uint32 `json:"local_pid,omitempty"`
+	Timestamp        int64  `json:"timestamp"`
+}
+
+// ListLocksReq is sent on OpListLocks (0x30) by an admin client.
+type ListLocksReq struct {
+	RelPath string `json:"rel_path,omitempty"`
+}
+
+// LockHandleInfo describes a currently open network file handle.
+type LockHandleInfo struct {
+	HandleID       uint64 `json:"handle_id"`
+	SessionID      string `json:"session_id"`
+	Username       string `json:"username"`
+	ClientIP       string `json:"client_ip"`
+	ClientHostname string `json:"client_hostname"`
+	ShareName      string `json:"share_name"`
+	RelPath        string `json:"rel_path"`
+	AccessMode     string `json:"access_mode"`
+	OpenedAtUnix   int64  `json:"opened_at_unix"`
+	DurationSec    int64  `json:"duration_sec"`
+}
+
+// HostLockInfo describes a local host process locking a file (read-only Restart Manager result).
+type HostLockInfo struct {
+	PID         uint32 `json:"pid"`
+	AppName     string `json:"app_name"`
+	ServiceName string `json:"service_name,omitempty"`
+	AppType     string `json:"app_type"`
+}
+
+// ListLocksResp is returned on OpListLocks (0x30).
+type ListLocksResp struct {
+	BaseResp
+	Handles   []LockHandleInfo `json:"handles"`
+	HostLocks []HostLockInfo   `json:"host_locks,omitempty"`
+}
+
+// ForceUnlockReq is sent on OpForceUnlock (0x31) by an admin client.
+type ForceUnlockReq struct {
+	HandleID uint64 `json:"handle_id"`
+}
+
+// ForceUnlockResp is returned on OpForceUnlock (0x31).
+type ForceUnlockResp struct {
+	BaseResp
+	RelPath    string `json:"rel_path,omitempty"`
+	TargetUser string `json:"target_user,omitempty"`
 }

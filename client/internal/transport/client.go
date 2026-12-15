@@ -29,6 +29,9 @@ type FingerprintMismatchFunc func(serverAddr, expectedHex, actualPretty string)
 // RevokeHandler notifies VFS that an administrator forcibly unlocked HandleID.
 type RevokeHandler func(handleID uint64, relPath, reason string)
 
+// LockConflictHandler notifies UI when a file lock conflict occurs (0xF1).
+type LockConflictHandler func(ev protocol.LockConflictNotifyPush)
+
 // DisconnectHandler notifies MountManager when the underlying TLS/yamux session drops.
 type DisconnectHandler func(err error)
 
@@ -42,6 +45,7 @@ type DialOptions struct {
 	OnFPMismatch      FingerprintMismatchFunc
 	OnSaveTrustedFP   func(rawHex string) error
 	OnHandleRevoked   RevokeHandler
+	OnLockConflict    LockConflictHandler
 	OnDisconnected    DisconnectHandler
 }
 
@@ -57,6 +61,7 @@ type Session struct {
 	stopCh            chan struct{}
 
 	SessionID         string
+	Role              string
 	AccessLevel       string
 	FingerprintPretty string
 	FingerprintHex    string
@@ -152,6 +157,7 @@ func Dial(opts DialOptions) (*Session, error) {
 	}
 
 	s.SessionID = authResp.SessionID
+	s.Role = authResp.Role
 	s.AccessLevel = authResp.AccessLevel
 
 	go s.acceptPushLoop()
@@ -323,7 +329,25 @@ func (s *Session) heartbeatLoop() {
 	}
 }
 
-// acceptPushLoop receives server-pushed OP_HANDLE_REVOKED (0xF0) streams.
+// ListLocks queries open network handles and local host locks (admin role only, OpCode 0x30).
+func (s *Session) ListLocks(relPath string) (*protocol.ListLocksResp, error) {
+	var resp protocol.ListLocksResp
+	if err := s.CallJSON(protocol.OpListLocks, protocol.ListLocksReq{RelPath: relPath}, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// ForceUnlock revokes an active network handle on the server (admin role only, OpCode 0x31).
+func (s *Session) ForceUnlock(handleID uint64) (*protocol.ForceUnlockResp, error) {
+	var resp protocol.ForceUnlockResp
+	if err := s.CallJSON(protocol.OpForceUnlock, protocol.ForceUnlockReq{HandleID: handleID}, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// acceptPushLoop receives server-pushed OP_HANDLE_REVOKED (0xF0) and OP_LOCK_CONFLICT_NOTIFY (0xF1) streams.
 func (s *Session) acceptPushLoop() {
 	for {
 		stream, err := s.ymSess.AcceptStream()
@@ -341,10 +365,20 @@ func (s *Session) acceptPushLoop() {
 			if err != nil {
 				return
 			}
-			if frame.OpCode == protocol.OpHandleRevoked && s.opts.OnHandleRevoked != nil {
-				var push protocol.HandleRevokedPush
-				if json.Unmarshal(frame.Payload, &push) == nil {
-					s.opts.OnHandleRevoked(push.HandleID, push.RelPath, push.Reason)
+			switch frame.OpCode {
+			case protocol.OpHandleRevoked:
+				if s.opts.OnHandleRevoked != nil {
+					var push protocol.HandleRevokedPush
+					if json.Unmarshal(frame.Payload, &push) == nil {
+						s.opts.OnHandleRevoked(push.HandleID, push.RelPath, push.Reason)
+					}
+				}
+			case protocol.OpLockConflictNotify:
+				if s.opts.OnLockConflict != nil {
+					var push protocol.LockConflictNotifyPush
+					if json.Unmarshal(frame.Payload, &push) == nil {
+						s.opts.OnLockConflict(push)
+					}
 				}
 			}
 		}(stream)

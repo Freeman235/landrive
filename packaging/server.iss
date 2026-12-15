@@ -1,10 +1,11 @@
 ; LanDrive Server Inno Setup 6 Script (Windows 10/11 x64 Host)
-; Compliant with SPEC Section 9.1 & 9.3 (No UPX, No hidden PowerShell Defender tampering)
+; Compliant with SPEC Section 9.1, 9.3 & CR-01 (No UPX, No hidden PowerShell Defender tampering)
 
 #define MyAppName "LanDrive Server"
 #define MyAppVersion "1.0.0"
 #define MyAppPublisher "LanDrive Project"
 #define MyAppExeName "landrive-server.exe"
+#define MyTrayExeName "landrive-server-tray.exe"
 
 [Setup]
 AppId={{8F6D31B0-9D4A-4A5E-9A2B-51D2C3A4E901}
@@ -17,6 +18,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 PrivilegesRequired=admin
+DisablePrecompiledFileVerifications=setupldr setupcustomstyle
 SetupIconFile=landrive.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2
@@ -31,8 +33,11 @@ Name: "default"; MessagesFile: "compiler:Default.isl"
 
 [Files]
 Source: "..\dist\landrive-server.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\landrive-server-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "config.template.yaml"; DestDir: "{app}"; Flags: ignoreversion
 Source: "landrive.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "tools\lock_share_acl.ps1"; DestDir: "{app}\tools"; Flags: ignoreversion
+Source: "tools\restore_share_acl.ps1"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "..\build_cache\pgsql\*"; DestDir: "{app}\pgsql"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Dirs]
@@ -40,8 +45,15 @@ Name: "{commonappdata}\LanDrive Server"; Permissions: users-modify
 
 [Icons]
 Name: "{group}\LanDrive Web Admin"; Filename: "http://127.0.0.1:8443"; IconFilename: "{app}\landrive.ico"
+Name: "{group}\LanDrive Server Tray"; Filename: "{app}\{#MyTrayExeName}"
 Name: "{autodesktop}\LanDrive 管理后台"; Filename: "http://127.0.0.1:8443"; IconFilename: "{app}\landrive.ico"
 Name: "{group}\Uninstall LanDrive Server"; Filename: "{uninstallexe}"
+
+[Registry]
+Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "LanDriveServerTray"; ValueData: """{app}\{#MyTrayExeName}"""; Flags: uninsdeletevalue
+
+[Run]
+Filename: "{app}\{#MyTrayExeName}"; Description: "启动 LanDrive 服务端桌面通知伴侣"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]
 var
@@ -183,6 +195,7 @@ procedure StopExistingServices();
 var
   ResultCode: Integer;
 begin
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM landrive-server-tray.exe', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\net.exe'), 'stop LanDrive-Server', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
   Sleep(600);
   Exec(ExpandConstant('{sys}\net.exe'), 'stop LanDrive-PG', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
@@ -210,7 +223,7 @@ begin
   DataRoot := ExpandConstant('{commonappdata}\LanDrive Server');
   if CurUninstallStep = usUninstall then
   begin
-    { Synchronously stop and delete Windows services & firewall rules BEFORE file deletion }
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM landrive-server-tray.exe', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
     Exec(ExpandConstant('{sys}\net.exe'), 'stop LanDrive-Server', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
     Sleep(500);
     Exec(ExpandConstant('{sys}\sc.exe'), 'delete LanDrive-Server', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
@@ -220,6 +233,7 @@ begin
     Exec(ExpandConstant('{sys}\sc.exe'), 'delete LanDrive-PG', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
 
     Exec(ExpandConstant('{sys}\netsh.exe'), 'advfirewall firewall delete rule name="LanDrive TLS File Server"', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+    RegDeleteValue(HKLM, 'Software\Microsoft\Windows\CurrentVersion\Run', 'LanDriveServerTray');
   end
   else if CurUninstallStep = usPostUninstall then
   begin

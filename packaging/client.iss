@@ -1,5 +1,5 @@
 ; LanDrive Client Inno Setup 6 Script (Windows 7 SP1 / Windows 10 / Windows 11 x64)
-; Compliant with SPEC Section 9.2 & 9.3 (Go 1.20 binary + signed winfsp.msi via standard /qb UI)
+; Compliant with SPEC Section 9.2, 9.3 & CR-01 (Go 1.20 binary + signed winfsp.msi + Explorer right-click menu)
 
 #define MyAppName "LanDrive Client"
 #define MyAppVersion "1.0.0"
@@ -17,6 +17,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=6.1sp1
 PrivilegesRequired=admin
+DisablePrecompiledFileVerifications=setupldr setupcustomstyle
 UsedUserAreasWarning=no
 SetupIconFile=landrive.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
@@ -33,6 +34,7 @@ Name: "default"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式 (&D)"; GroupDescription: "附加选项:"
 Name: "autostart"; Description: "开机自动启动 LanDrive 客户端 (&A)"; GroupDescription: "附加选项:"
+Name: "ctxmenu"; Description: "添加资源管理器右键菜单「LanDrive：查看/解除占用」 (&M)"; GroupDescription: "附加选项:"
 
 [Files]
 Source: "..\dist\landrive-client.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -46,9 +48,12 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "LanDriveClient"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Classes\*\shell\LanDriveInspectLock"; ValueType: string; ValueData: "LanDrive：查看/解除占用"; Flags: uninsdeletekey; Tasks: ctxmenu
+Root: HKCU; Subkey: "Software\Classes\*\shell\LanDriveInspectLock"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#MyAppExeName}"",0"; Tasks: ctxmenu
+Root: HKCU; Subkey: "Software\Classes\*\shell\LanDriveInspectLock\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" --inspect-lock ""%1"""; Tasks: ctxmenu
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "立即启动 LanDrive 客户端"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "立即启动 LanDrive 客户端"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{userappdata}\LanDrive"
@@ -88,5 +93,6 @@ begin
     Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM landrive-client.exe', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
     Sleep(800);
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'LanDriveClient');
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\*\shell\LanDriveInspectLock');
   end;
 end;

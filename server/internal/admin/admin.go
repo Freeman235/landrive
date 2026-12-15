@@ -23,6 +23,7 @@ import (
 	"landrive/server/internal/config"
 	"landrive/server/internal/db"
 	"landrive/server/internal/handle"
+	"landrive/server/internal/notify"
 	"landrive/server/internal/winfs"
 )
 
@@ -42,19 +43,21 @@ type Server struct {
 	store       *db.Store
 	aclCache    *acl.Cache
 	handleTable *handle.Table
+	notifyHub   *notify.Hub
 
 	httpSrv  *http.Server
 	sessMu   sync.RWMutex
 	sessions map[string]adminSession
 }
 
-func NewServer(cfg *config.Config, bundle *cert.Bundle, store *db.Store, aclCache *acl.Cache, ht *handle.Table) *Server {
+func NewServer(cfg *config.Config, bundle *cert.Bundle, store *db.Store, aclCache *acl.Cache, ht *handle.Table, hub *notify.Hub) *Server {
 	return &Server{
 		cfg:         cfg,
 		certBundle:  bundle,
 		store:       store,
 		aclCache:    aclCache,
 		handleTable: ht,
+		notifyHub:   hub,
 		sessions:    make(map[string]adminSession),
 	}
 }
@@ -77,6 +80,7 @@ func (s *Server) Start() error {
 	mux.HandleFunc("/api/handles/unlock", s.requireAdmin(s.handleForceUnlock))
 	mux.HandleFunc("/api/host-locks", s.requireAdmin(s.handleHostLocks))
 	mux.HandleFunc("/api/audit-logs", s.requireAdmin(s.handleAuditLogs))
+	mux.HandleFunc("/ws/notifications", s.handleWSNotifications)
 
 	uiSub, err := fs.Sub(embeddedUI, "ui")
 	if err != nil {
@@ -603,4 +607,16 @@ func writeJSON(w http.ResponseWriter, status int, v interface{}) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (s *Server) handleWSNotifications(w http.ResponseWriter, r *http.Request) {
+	if s.notifyHub == nil {
+		http.Error(w, "notifications disabled", http.StatusServiceUnavailable)
+		return
+	}
+	if _, authed := s.currentSession(r); !authed && !notify.IsLoopbackAddr(r.RemoteAddr) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	s.notifyHub.ServeWS(w, r)
 }
