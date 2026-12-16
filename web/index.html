@@ -853,10 +853,10 @@ async function loadNtfsTab() {
       const ops = st.protected_dangerous
         ? `<span style="color:var(--muted);font-size:12px;">${esc(st.danger_reason || '系统目录禁止修改')}</span>`
         : `<div style="display:flex;gap:6px;flex-wrap:wrap;">
-            <button class="btn btn-sm" onclick="setShareACL(${s.id}, 'strict', '${esc(s.name)}', '${esc(s.host_path)}')">严格隔离(仅SYSTEM)</button>
-            <button class="btn btn-ghost btn-sm" onclick="setShareACL(${s.id}, 'host_readonly', '${esc(s.name)}', '${esc(s.host_path)}')">宿主机只读</button>
-            <button class="btn btn-ghost btn-sm" onclick="setShareACL(${s.id}, 'admin_only', '${esc(s.name)}', '${esc(s.host_path)}')">仅管理员</button>
-            <button class="btn btn-ghost btn-sm" onclick="setShareACL(${s.id}, 'restore', '${esc(s.name)}', '${esc(s.host_path)}')">恢复标准权限</button>
+            <button class="btn btn-sm" onclick="setShareACL(${s.id}, 'strict')">严格隔离(仅SYSTEM)</button>
+            <button class="btn btn-ghost btn-sm" onclick="setShareACL(${s.id}, 'host_readonly')">宿主机只读</button>
+            <button class="btn btn-ghost btn-sm" onclick="setShareACL(${s.id}, 'admin_only')">仅管理员</button>
+            <button class="btn btn-ghost btn-sm" onclick="setShareACL(${s.id}, 'restore')">恢复标准权限</button>
             <button class="btn btn-ghost btn-sm" onclick="inspectShareACL(${s.id})">查看ACL</button>
           </div>`;
       return `<tr>
@@ -876,7 +876,10 @@ function showNtfsOutput(st, rawOut) {
   document.getElementById('ntfsOutputPre').textContent = rawOut || st.raw_output || '(无输出)';
 }
 
-async function setShareACL(shareID, action, name, hostPath) {
+async function setShareACL(shareID, action) {
+  const sh = cachedShares.find(x => x.id === shareID) || {};
+  const name = sh.name || ('#' + shareID);
+  const hostPath = sh.host_path || '';
   const descMap = {
     strict: `将「${name}」(${hostPath}) 设为严格隔离：仅保留 SYSTEM（LanDrive 服务）完全控制，禁止本机直接修改原目录（宿主机可通过客户端挂载 127.0.0.1 访问，随时可一键恢复）。`,
     admin_only: `将「${name}」(${hostPath}) 设为管理员隔离：仅 SYSTEM 与 Administrators 可读写，移除普通 Users 权限。`,
