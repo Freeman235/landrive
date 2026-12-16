@@ -1,0 +1,1661 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>LanDrive</title>
+<style>
+  :root {
+    --side-bg: #1e242b;
+    --side-hover: #28303a;
+    --side-active: #2b3440;
+    --header-bg: #232a32;
+    --canvas-bg: #f4f6f9;
+    --card-bg: #ffffff;
+    --border: #e5e9f0;
+    --dark-border: #343e4a;
+    --text: #1f2937;
+    --text-muted: #6b7280;
+    --side-text: #cbd5e1;
+    --side-text-active: #ffffff;
+    --primary: #2583f5;
+    --primary-hover: #1a71db;
+    --danger: #ef4444;
+    --danger-hover: #dc2626;
+    --success: #16a34a;
+    --warn: #d97706;
+    --radius: 10px;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100%;
+    overflow: hidden;
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", -apple-system, sans-serif;
+    background: var(--canvas-bg);
+    color: var(--text);
+    font-size: 13px;
+    user-select: none;
+  }
+  .app { display: flex; height: 100vh; width: 100vw; }
+
+  /* Left dark sidebar (AirLiveDrive style) */
+  .sidebar {
+    width: 196px;
+    background: var(--side-bg);
+    color: var(--side-text);
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+    transition: width 0.18s ease;
+    border-right: 1px solid #161b21;
+  }
+  .sidebar.collapsed { width: 60px; }
+  .sidebar.collapsed .nav-label,
+  .sidebar.collapsed .badge-pill { display: none; }
+  .side-top {
+    height: 56px;
+    display: flex;
+    align-items: center;
+    padding: 0 16px;
+    gap: 10px;
+  }
+  .hamburger {
+    width: 30px; height: 30px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    color: #94a3b8;
+    cursor: pointer;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .hamburger:hover { background: var(--side-hover); color: #fff; }
+  .brand-text {
+    font-size: 15px;
+    font-weight: 700;
+    color: #f8fafc;
+    letter-spacing: 0.3px;
+    white-space: nowrap;
+  }
+  .sidebar.collapsed .brand-text { display: none; }
+
+  .nav-group { padding: 4px 8px; display: flex; flex-direction: column; gap: 3px; }
+  .nav-bottom { margin-top: auto; padding: 10px 8px 14px; border-top: 1px solid #2a323c; display: flex; flex-direction: column; gap: 3px; }
+  .nav-item {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    padding: 10px 12px;
+    border-radius: 7px;
+    border: none;
+    background: transparent;
+    color: var(--side-text);
+    cursor: pointer;
+    font-size: 13.5px;
+    font-family: inherit;
+    text-align: left;
+    transition: background 0.14s, color 0.14s;
+  }
+  .nav-item:hover { background: var(--side-hover); color: #fff; }
+  .nav-item.active {
+    background: var(--side-active);
+    color: var(--side-text-active);
+    font-weight: 600;
+  }
+  .nav-item.active::before {
+    content: "";
+    position: absolute;
+    left: 0; top: 8px; bottom: 8px;
+    width: 3px;
+    border-radius: 0 3px 3px 0;
+    background: var(--primary);
+  }
+  .nav-item svg { width: 18px; height: 18px; flex-shrink: 0; opacity: 0.9; }
+  .badge-pill {
+    margin-left: auto;
+    background: var(--primary);
+    color: #fff;
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: 99px;
+    font-weight: 600;
+  }
+
+  /* Right workspace */
+  .workspace { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  .topbar {
+    height: 56px;
+    background: var(--header-bg);
+    color: #fff;
+    display: flex;
+    align-items: center;
+    padding: 0 22px;
+    gap: 10px;
+    flex-shrink: 0;
+    border-bottom: 1px solid #191f26;
+  }
+  .topbar-title { font-size: 17px; font-weight: 700; margin-right: auto; letter-spacing: 0.2px; }
+  .dark-input {
+    background: #1a2027;
+    border: 1px solid var(--dark-border);
+    color: #e2e8f0;
+    border-radius: 6px;
+    padding: 6px 11px;
+    font-size: 13px;
+    outline: none;
+    font-family: inherit;
+  }
+  .dark-input:focus { border-color: var(--primary); }
+  .dark-select {
+    background: #1a2027;
+    border: 1px solid var(--dark-border);
+    color: #e2e8f0;
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 13px;
+    outline: none;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .btn {
+    border: none;
+    border-radius: 6px;
+    padding: 7px 14px;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    font-family: inherit;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    transition: all 0.14s;
+  }
+  .btn-primary { background: var(--primary); color: #fff; }
+  .btn-primary:hover { background: var(--primary-hover); }
+  .btn-dark { background: #2c3540; color: #e2e8f0; border: 1px solid var(--dark-border); }
+  .btn-dark:hover { background: #36414f; }
+  .btn-outline { background: #fff; color: #374151; border: 1px solid #d1d5db; }
+  .btn-outline:hover { background: #f9fafb; border-color: #9ca3af; }
+  .btn-connect { background: #eff6ff; color: var(--primary); border: 1px solid #93c5fd; font-weight: 600; }
+  .btn-connect:hover { background: #dbeafe; }
+  .btn-danger { background: #fee2e2; color: #b91c1c; border: 1px solid #fecaca; }
+  .btn-danger:hover { background: #fecaca; }
+  .btn-danger-solid { background: var(--danger); color: #fff; }
+  .btn-danger-solid:hover { background: var(--danger-hover); }
+  .btn-sm { padding: 5px 10px; font-size: 12px; }
+  .btn-icon {
+    width: 30px; height: 30px;
+    padding: 0;
+    border-radius: 6px;
+    background: transparent;
+    border: 1px solid transparent;
+    color: #4b5563;
+    cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .btn-icon:hover { background: #f1f5f9; border-color: #e2e8f0; color: #111827; }
+  .btn-icon.del:hover { background: #fef2f2; color: #dc2626; border-color: #fecaca; }
+  .btn-icon svg { width: 16px; height: 16px; }
+
+  .content {
+    flex: 1;
+    overflow-y: auto;
+    padding: 18px 22px 24px;
+  }
+
+  /* Drive cards */
+  .drive-list { display: flex; flex-direction: column; gap: 12px; }
+  .drive-card {
+    background: var(--card-bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 18px;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    transition: border-color 0.15s, box-shadow 0.15s;
+  }
+  .drive-card:hover {
+    border-color: #cbd5e1;
+    box-shadow: 0 3px 10px rgba(15, 23, 42, 0.06);
+  }
+  .proto-badge {
+    width: 44px; height: 44px;
+    border-radius: 10px;
+    display: flex; align-items: center; justify-content: center;
+    flex-shrink: 0;
+    color: #fff;
+    font-weight: 700;
+    font-size: 11px;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.25);
+  }
+  .proto-landrive { background: linear-gradient(135deg, #1d74f5, #06b6d4); }
+  .proto-smb { background: linear-gradient(135deg, #0d9488, #14b8a6); }
+  .proto-sftp { background: linear-gradient(135deg, #ea580c, #f59e0b); }
+  .proto-webdav { background: linear-gradient(135deg, #7c3aed, #a855f7); }
+
+  .drive-main { flex: 1; min-width: 0; }
+  .drive-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
+  }
+  .drive-proto-tag {
+    font-weight: 700;
+    font-size: 13.5px;
+    color: #111827;
+  }
+  .drive-name { font-size: 13.5px; color: #374151; }
+  .drive-sub { font-size: 12px; color: var(--text-muted); }
+  .smb-pill {
+    font-size: 11px;
+    background: #ecfeff;
+    color: #0e7490;
+    border: 1px solid #a5f3fc;
+    padding: 1px 8px;
+    border-radius: 99px;
+    font-weight: 500;
+  }
+  .drive-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .drive-actions .btn-toggle { min-width: 78px; height: 30px; padding: 0 12px; }
+  .letter-select {
+    height: 30px;
+    border: 1px solid #d1d5db;
+    border-radius: 6px;
+    padding: 0 8px;
+    background: #fff;
+    color: #111827;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    outline: none;
+  }
+  .letter-select:focus { border-color: var(--primary); }
+
+  .drive-right {
+    width: 225px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    align-items: flex-end;
+  }
+  .status-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    color: #374151;
+    white-space: nowrap;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+  .dot-on { background: #16a34a; box-shadow: 0 0 0 3px rgba(22,163,74,0.16); }
+  .dot-off { background: #9ca3af; }
+  .dot-busy { background: #f59e0b; }
+  .dot-err { background: #ef4444; }
+  .bar-track {
+    width: 100%;
+    height: 6px;
+    background: #e5e7eb;
+    border-radius: 99px;
+    overflow: hidden;
+  }
+  .bar-fill { height: 100%; background: var(--primary); border-radius: 99px; transition: width 0.3s; }
+  .err-hint { font-size: 11.5px; color: #dc2626; max-width: 225px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* Generic card & table */
+  .card {
+    background: var(--card-bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px 18px;
+    margin-bottom: 14px;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+  }
+  .card-title { font-size: 14px; font-weight: 700; margin-bottom: 12px; color: #111827; display: flex; align-items: center; justify-content: space-between; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { padding: 9px 10px; border-bottom: 1px solid #edf0f5; text-align: left; }
+  th { color: #6b7280; font-weight: 600; font-size: 12px; background: #fafbfd; }
+  tr:last-child td { border-bottom: none; }
+  .tag { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; }
+  .tag-blue { background: #dbeafe; color: #1d4ed8; }
+  .tag-green { background: #dcfce7; color: #15803d; }
+  .tag-amber { background: #fef3c7; color: #b45309; }
+  .tag-red { background: #fee2e2; color: #b91c1c; }
+  .tag-gray { background: #f3f4f6; color: #4b5563; }
+
+  /* Upload dropzone */
+  .dropzone {
+    border: 2px dashed #cbd5e1;
+    border-radius: var(--radius);
+    background: #f8fafc;
+    padding: 26px 20px;
+    text-align: center;
+    transition: all 0.15s;
+    cursor: pointer;
+  }
+  .dropzone.dragover {
+    border-color: var(--primary);
+    background: #eff6ff;
+  }
+  .dropzone h3 { font-size: 14.5px; margin: 8px 0 4px; color: #1f2937; }
+  .dropzone p { font-size: 12px; color: #6b7280; }
+
+  /* Log viewer */
+  .log-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 7px 10px;
+    border-bottom: 1px solid #f1f5f9;
+    font-family: Consolas, "Microsoft YaHei UI", monospace;
+    font-size: 12px;
+    user-select: text;
+  }
+  .log-time { color: #64748b; width: 64px; flex-shrink: 0; }
+  .log-src { color: #475569; width: 78px; flex-shrink: 0; font-weight: 600; }
+  .log-msg { flex: 1; color: #1e293b; word-break: break-all; }
+
+  /* Bottom status bar */
+  .statusbar {
+    height: 30px;
+    background: #ffffff;
+    border-top: 1px solid var(--border);
+    padding: 0 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    color: #64748b;
+    flex-shrink: 0;
+  }
+  .status-drv-ok { color: #15803d; font-weight: 500; }
+  .status-drv-warn { color: #b45309; font-weight: 600; cursor: pointer; text-decoration: underline; }
+
+  /* Modal */
+  .modal-mask {
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.52);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 900;
+  }
+  .modal {
+    width: 590px;
+    max-width: 94vw;
+    max-height: 90vh;
+    background: #fff;
+    border-radius: 12px;
+    box-shadow: 0 22px 50px rgba(0,0,0,0.28);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .modal-head {
+    padding: 15px 20px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 15px;
+    font-weight: 700;
+  }
+  .modal-body { padding: 16px 20px; overflow-y: auto; flex: 1; }
+  .modal-foot {
+    padding: 12px 20px;
+    border-top: 1px solid var(--border);
+    background: #f9fafb;
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+  .proto-tabs {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+    margin-bottom: 16px;
+  }
+  .proto-tab {
+    border: 1.5px solid #e2e8f0;
+    border-radius: 8px;
+    padding: 9px 6px;
+    background: #fff;
+    cursor: pointer;
+    text-align: center;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: #475569;
+    transition: all 0.14s;
+  }
+  .proto-tab:hover { border-color: #93c5fd; }
+  .proto-tab.active {
+    border-color: var(--primary);
+    background: #eff6ff;
+    color: #1d4ed8;
+  }
+  .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 11px 14px; }
+  .form-full { grid-column: 1 / -1; }
+  .field label { display: block; font-size: 12px; color: #4b5563; margin-bottom: 4px; font-weight: 500; }
+  .field input[type="text"],
+  .field input[type="password"],
+  .field input[type="number"],
+  .field select {
+    width: 100%;
+    padding: 7px 10px;
+    border: 1px solid #d1d5db;
+    border-radius: 6px;
+    font-size: 13px;
+    font-family: inherit;
+    outline: none;
+    background: #fff;
+  }
+  .field input:focus, .field select:focus { border-color: var(--primary); box-shadow: 0 0 0 2px rgba(37,131,245,0.12); }
+  .check-line { display: flex; align-items: center; gap: 7px; font-size: 12.5px; color: #374151; cursor: pointer; }
+
+  .smb-share-box {
+    border: 1px solid #d1d5db;
+    border-radius: 8px;
+    background: #f8fafc;
+    padding: 10px 12px;
+    max-height: 185px;
+    overflow-y: auto;
+  }
+  .smb-share-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 4px;
+    border-bottom: 1px solid #e5e7eb;
+  }
+  .smb-share-item:last-child { border-bottom: none; }
+  .smb-alias-input {
+    width: 150px !important;
+    padding: 3px 7px !important;
+    font-size: 12px !important;
+    margin-left: auto;
+  }
+
+  .empty-state {
+    text-align: center;
+    padding: 54px 20px;
+    color: #6b7280;
+    background: #fff;
+    border: 1px dashed #cbd5e1;
+    border-radius: var(--radius);
+  }
+  .empty-state h3 { font-size: 15px; color: #1f2937; margin-bottom: 6px; }
+
+  .dropdown-wrap { position: relative; }
+  .dropdown-menu {
+    position: absolute;
+    right: 0; top: 38px;
+    width: 165px;
+    background: #fff;
+    color: #1f2937;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    box-shadow: 0 12px 28px rgba(0,0,0,0.18);
+    padding: 5px;
+    z-index: 600;
+  }
+  .dropdown-menu button {
+    width: 100%;
+    text-align: left;
+    border: none;
+    background: transparent;
+    padding: 8px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 12.5px;
+    color: #1f2937;
+  }
+  .dropdown-menu button:hover { background: #f1f5f9; }
+
+  .toast {
+    position: fixed;
+    right: 20px;
+    bottom: 42px;
+    background: #1e293b;
+    color: #fff;
+    padding: 9px 15px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    box-shadow: 0 10px 25px rgba(0,0,0,0.28);
+    z-index: 9999;
+  }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- Left Dark Sidebar -->
+  <aside id="sidebar" class="sidebar">
+    <div class="side-top">
+      <button class="hamburger" title="折叠/展开菜单" onclick="document.getElementById('sidebar').classList.toggle('collapsed')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      </button>
+      <span class="brand-text">LanDrive</span>
+    </div>
+
+    <div class="nav-group">
+      <button class="nav-item active" data-view="drives" onclick="switchView('drives')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="14" rx="2"/><line x1="3" y1="14" x2="21" y2="14"/><circle cx="7" cy="16" r="0.8" fill="currentColor"/></svg>
+        <span class="nav-label">磁盘</span>
+      </button>
+      <button class="nav-item" data-view="uploads" onclick="switchView('uploads')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+        <span class="nav-label">上传</span>
+        <span id="uploadRunningBadge" class="badge-pill hidden">0</span>
+      </button>
+      <button class="nav-item" data-view="logs" onclick="switchView('logs')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><circle cx="4" cy="6" r="1" fill="currentColor"/><circle cx="4" cy="12" r="1" fill="currentColor"/><circle cx="4" cy="18" r="1" fill="currentColor"/></svg>
+        <span class="nav-label">日志</span>
+      </button>
+      <button class="nav-item" data-view="locks" onclick="switchView('locks')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        <span class="nav-label">占用管理</span>
+      </button>
+    </div>
+
+    <div class="nav-bottom">
+      <button class="nav-item" data-view="options" onclick="switchView('options')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span class="nav-label">选项</span>
+      </button>
+      <button class="nav-item" data-view="about" onclick="switchView('about')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+        <span class="nav-label">关于</span>
+      </button>
+    </div>
+  </aside>
+
+  <!-- Right Main Area -->
+  <div class="workspace">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div id="topTitle" class="topbar-title">磁盘</div>
+
+      <!-- Drives view controls -->
+      <div id="topDrivesCtrl" style="display:flex;align-items:center;gap:8px;">
+        <input id="driveSearch" class="dark-input" style="width:190px;" placeholder="筛选磁盘名称 / 地址..." oninput="renderDrives()" />
+        <select id="driveProtoFilter" class="dark-select" onchange="renderDrives()">
+          <option value="">所有协议</option>
+          <option value="landrive">LanDrive 专用</option>
+          <option value="smb">SMB / Samba 聚合</option>
+          <option value="sftp">SFTP</option>
+          <option value="webdav">WebDAV</option>
+        </select>
+        <button class="btn btn-primary" onclick="openDriveModal(null)">+ 添加磁盘</button>
+        <div class="dropdown-wrap">
+          <button class="btn btn-dark" onclick="toggleMoreMenu(event)">···</button>
+          <div id="moreMenu" class="dropdown-menu hidden">
+            <button onclick="batchConnect(true)">全部连接</button>
+            <button onclick="batchConnect(false)">全部断开</button>
+            <button onclick="refreshBootstrap()">刷新磁盘与容量</button>
+            <button onclick="repairWinFsp()">检测 / 修复 WinFsp 驱动</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Locks view controls -->
+      <div id="topLocksCtrl" class="hidden" style="display:flex;align-items:center;gap:8px;">
+        <select id="lockDriveSelect" class="dark-select" style="min-width:190px;" onchange="loadLocks()"></select>
+        <input id="lockPathInput" class="dark-input" style="width:200px;" placeholder="筛选路径（可选，如 /报告.pptx）" onkeydown="if(event.key==='Enter')loadLocks()" />
+        <button class="btn btn-primary" onclick="loadLocks()">刷新占用</button>
+      </div>
+
+      <!-- Logs view controls -->
+      <div id="topLogsCtrl" class="hidden" style="display:flex;align-items:center;gap:8px;">
+        <select id="logLevelFilter" class="dark-select" onchange="loadLogs()">
+          <option value="">全部级别</option>
+          <option value="INFO">信息 (INFO)</option>
+          <option value="WARN">警告 (WARN)</option>
+          <option value="ERROR">错误 (ERROR)</option>
+        </select>
+        <input id="logSearch" class="dark-input" style="width:200px;" placeholder="搜索日志关键字..." oninput="loadLogs()" />
+        <button class="btn btn-dark" onclick="exportLogs()">导出日志</button>
+        <button class="btn btn-dark" onclick="clearLogs()">清空</button>
+      </div>
+
+      <!-- Uploads view controls -->
+      <div id="topUploadsCtrl" class="hidden" style="display:flex;align-items:center;gap:8px;">
+        <button class="btn btn-dark" onclick="clearUploads()">清除已完成</button>
+      </div>
+    </header>
+
+    <!-- View Container -->
+    <main class="content">
+      <!-- 1. Drives View -->
+      <section id="view-drives">
+        <div id="driveList" class="drive-list"></div>
+      </section>
+
+      <!-- 2. Upload Module -->
+      <section id="view-uploads" class="hidden">
+        <div class="card">
+          <div class="card-title">
+            <span>直传文件至已挂载磁盘</span>
+            <div style="display:flex;align-items:center;gap:8px;font-weight:400;">
+              <span style="font-size:12px;color:#6b7280;">目标磁盘：</span>
+              <select id="uploadDriveSelect" class="letter-select" style="min-width:170px;" onchange="loadUploadSubdirs()"></select>
+              <span style="font-size:12px;color:#6b7280;">子目录：</span>
+              <input id="uploadSubdirInput" type="text" placeholder="留空表示根目录" style="padding:5px 9px;border:1px solid #d1d5db;border-radius:6px;width:180px;font-size:12.5px;" />
+              <select id="uploadSubdirQuick" class="letter-select" style="width:130px;font-weight:400;" onchange="if(this.value)document.getElementById('uploadSubdirInput').value=this.value">
+                <option value="">快速选择目录...</option>
+              </select>
+            </div>
+          </div>
+          <div id="dropzone" class="dropzone" onclick="document.getElementById('filePicker').click()">
+            <svg width="38" height="38" viewBox="0 0 24 24" fill="none" stroke="#2583f5" stroke-width="1.8"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            <h3>点击选择文件，或直接将本地文件拖拽至此处上传</h3>
+            <p>支持多文件并行流式直传至 LanDrive / SMB 聚合盘 / SFTP / WebDAV，无单文件大小上限</p>
+            <input id="filePicker" type="file" multiple class="hidden" onchange="handleFilesSelected(this.files); this.value='';" />
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>上传任务队列</span>
+            <span id="uploadSummary" style="font-size:12px;color:#6b7280;font-weight:400;">暂无任务</span>
+          </div>
+          <table>
+            <thead>
+              <tr><th>文件名</th><th>目标位置</th><th style="width:210px;">进度</th><th>速率</th><th>状态</th><th>操作</th></tr>
+            </thead>
+            <tbody id="uploadTbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 3. Logs Module -->
+      <section id="view-logs" class="hidden">
+        <div class="card" style="padding:0;overflow:hidden;">
+          <div id="logList" style="max-height:calc(100vh - 150px);overflow-y:auto;"></div>
+        </div>
+      </section>
+
+      <!-- 4. Lock Management Module -->
+      <section id="view-locks" class="hidden">
+        <div id="locksNotice" class="card hidden" style="background:#fffbeb;border-color:#fde68a;color:#92400e;"></div>
+        <div class="card">
+          <div class="card-title">
+            <span>网络客户端文件占用列表</span>
+            <span id="lockRoleBadge" class="tag tag-gray">未选择 LanDrive 磁盘</span>
+          </div>
+          <table>
+            <thead>
+              <tr><th>句柄 ID</th><th>文件路径</th><th>占用用户</th><th>客户端主机 / IP</th><th>模式</th><th>已占用</th><th>操作</th></tr>
+            </thead>
+            <tbody id="netLocksTbody"></tbody>
+          </table>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>宿主机本地进程占用（只读反查）</span>
+            <span style="font-size:12px;color:#6b7280;font-weight:400;">在上方输入框填入具体相对路径（如 /报告.pptx）后点击刷新，即可通过 Restart Manager 反查宿主机本地进程</span>
+          </div>
+          <table>
+            <thead>
+              <tr><th>PID</th><th>本地进程名</th><th>应用类型</th><th>服务名</th></tr>
+            </thead>
+            <tbody id="hostLocksTbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 5. Options Module -->
+      <section id="view-options" class="hidden">
+        <div class="card">
+          <div class="card-title">常规与性能选项</div>
+          <div class="form-grid" style="max-width:680px;">
+            <div class="form-full">
+              <label class="check-line"><input type="checkbox" id="optAutoStart" /> 开机自动启动 LanDrive 客户端（静默最小化至系统托盘）</label>
+            </div>
+            <div class="form-full">
+              <label class="check-line"><input type="checkbox" id="optMinTray" /> 关闭主窗口时保持后台挂载与托盘驻留</label>
+            </div>
+            <div class="field">
+              <label>WinFsp 元数据缓存时间 FileInfoTimeout（毫秒，推荐 500）</label>
+              <input id="optTimeout" type="number" min="0" max="5000" step="100" />
+              <div style="font-size:11.5px;color:#6b7280;margin-top:3px;">设置为 500ms 可启用 Windows 内核缓存与预读，大幅加速打开大 PPT/Office 文件且保持半秒内同步。</div>
+            </div>
+            <div class="field">
+              <label>单句柄读预读窗口 ReadAhead（KB，推荐 256）</label>
+              <input id="optReadAhead" type="number" min="0" max="2048" step="64" />
+              <div style="font-size:11.5px;color:#6b7280;margin-top:3px;">将 Office 4KB 随机小读合并为大块网络读取，任意写入即时失效不产生脏数据。</div>
+            </div>
+          </div>
+          <div style="margin-top:16px;">
+            <button class="btn btn-primary" onclick="saveOptions()">保存选项（新挂载生效）</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">WinFsp 虚拟盘驱动状态与免重启诊断</div>
+          <div id="winfspDiagBox" style="font-size:13px;color:#374151;line-height:1.9;"></div>
+          <div style="margin-top:12px;">
+            <button class="btn btn-outline" onclick="repairWinFsp()">一键检测并启动 WinFsp 服务</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 6. About Module -->
+      <section id="view-about" class="hidden">
+        <div class="card" style="max-width:660px;">
+          <div style="display:flex;align-items:center;gap:16px;margin-bottom:16px;">
+            <div class="proto-badge proto-landrive" style="width:56px;height:56px;border-radius:14px;font-size:15px;">LD</div>
+            <div>
+              <h2 style="font-size:18px;margin-bottom:2px;">LanDrive 多协议安全网络磁盘客户端</h2>
+              <div style="color:#6b7280;font-size:13px;">版本 v2.0.0 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
+            </div>
+          </div>
+          <div style="font-size:13px;line-height:1.85;color:#374151;">
+            <p><strong>支持协议：</strong></p>
+            <ul style="padding-left:18px;margin:6px 0 12px;">
+              <li><strong>LanDrive 专用安全协议</strong>：TLS 1.3 + TOFU 公钥指纹、yamux 多路复用、原生 Windows 共享锁透传与管理员远程强制解除占用。</li>
+              <li><strong>SMB / Samba 多共享聚合</strong>：可将 NAS 上的多个独立共享目录合并挂载为单个本地盘符下的一级文件夹。</li>
+              <li><strong>SFTP</strong>：支持密码与 SSH 私钥认证，安全穿透内网/公网 Linux 与 NAS 服务器。</li>
+              <li><strong>WebDAV</strong>：兼容群晖、威联通、飞牛、Nextcloud、AList 等标准 WebDAV 服务。</li>
+            </ul>
+            <p style="color:#6b7280;">所有账号密码均通过 Windows 原生 DPAPI (CryptProtectData) 加密存储于当前用户配置目录。</p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Bottom Status Bar -->
+    <footer class="statusbar">
+      <div id="statusLeft">0 个磁盘 · 0 个已连接</div>
+      <div id="statusRight">WinFsp 检测中...</div>
+    </footer>
+  </div>
+</div>
+
+<!-- Add / Edit Drive Modal -->
+<div id="driveModal" class="modal-mask hidden">
+  <div class="modal">
+    <div class="modal-head">
+      <span id="modalTitle">添加磁盘</span>
+      <button class="btn-icon" onclick="closeDriveModal()">✕</button>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="fDriveId" />
+      <div class="proto-tabs" id="protoTabs">
+        <button class="proto-tab active" data-proto="landrive" onclick="selectProto('landrive')">LanDrive 专用</button>
+        <button class="proto-tab" data-proto="smb" onclick="selectProto('smb')">SMB 聚合盘</button>
+        <button class="proto-tab" data-proto="sftp" onclick="selectProto('sftp')">SFTP</button>
+        <button class="proto-tab" data-proto="webdav" onclick="selectProto('webdav')">WebDAV</button>
+      </div>
+
+      <div class="form-grid">
+        <div class="field">
+          <label>显示名称</label>
+          <input id="fName" type="text" placeholder="例如 公司共享盘 / 群晖 NAS" />
+        </div>
+        <div class="field">
+          <label>挂载盘符</label>
+          <select id="fLetter"></select>
+        </div>
+
+        <!-- LanDrive Fields -->
+        <div class="field proto-sec sec-landrive">
+          <label>服务端地址 (IP:端口)</label>
+          <input id="fLdAddr" type="text" placeholder="例如 192.168.5.123:9443" />
+        </div>
+        <div class="field proto-sec sec-landrive">
+          <label>共享名称</label>
+          <input id="fLdShare" type="text" placeholder="例如 项目资料" />
+        </div>
+
+        <!-- SMB Fields -->
+        <div class="field proto-sec sec-smb hidden">
+          <label>NAS / 服务器 IP 或主机名</label>
+          <input id="fSmbHost" type="text" placeholder="例如 192.168.5.10" />
+        </div>
+        <div class="field proto-sec sec-smb hidden">
+          <label>端口（默认 445） / 工作组（可选）</label>
+          <div style="display:flex;gap:6px;">
+            <input id="fSmbPort" type="number" value="445" style="width:90px;" />
+            <input id="fSmbDomain" type="text" placeholder="工作组/域(可选)" />
+          </div>
+        </div>
+
+        <!-- SFTP Fields -->
+        <div class="field proto-sec sec-sftp hidden">
+          <label>SFTP 主机地址</label>
+          <input id="fSftpHost" type="text" placeholder="例如 172.16.29.146" />
+        </div>
+        <div class="field proto-sec sec-sftp hidden">
+          <label>端口（默认 22） / 远程起始目录</label>
+          <div style="display:flex;gap:6px;">
+            <input id="fSftpPort" type="number" value="22" style="width:82px;" />
+            <input id="fSftpPath" type="text" placeholder="/" value="/" />
+          </div>
+        </div>
+
+        <!-- WebDAV Fields -->
+        <div class="field form-full proto-sec sec-webdav hidden">
+          <label>WebDAV 服务地址 (URL)</label>
+          <input id="fDavUrl" type="text" placeholder="例如 http://192.168.5.10:5005/ 或 https://nas.local/dav" />
+        </div>
+
+        <!-- Common Auth -->
+        <div class="field">
+          <label>用户名</label>
+          <input id="fUser" type="text" placeholder="账号" />
+        </div>
+        <div class="field">
+          <label>密码 <span id="fPassHint" style="color:#9ca3af;font-weight:400;"></span></label>
+          <input id="fPass" type="password" placeholder="输入密码" />
+        </div>
+
+        <!-- SFTP Key -->
+        <div class="field proto-sec sec-sftp hidden">
+          <label>SSH 私钥路径（可选）</label>
+          <input id="fSftpKey" type="text" placeholder="例如 C:\Users\you\.ssh\id_ed25519" />
+        </div>
+        <div class="field proto-sec sec-sftp hidden">
+          <label>私钥口令（若私钥有密码）</label>
+          <input id="fSftpPassphrase" type="password" placeholder="可选" />
+        </div>
+
+        <!-- SMB Multi-share aggregation panel -->
+        <div class="field form-full proto-sec sec-smb hidden">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+            <label style="margin:0;">选择要合并挂载到同一盘符的 NAS 共享目录（支持多选聚合）</label>
+            <button type="button" class="btn btn-outline btn-sm" id="btnProbeSmb" onclick="probeSMBShares()">探测共享列表</button>
+          </div>
+          <div id="smbShareBox" class="smb-share-box">
+            <div style="color:#6b7280;font-size:12px;">点击上方「探测共享列表」自动枚举 NAS 共享，或在下方手动添加共享名。</div>
+          </div>
+          <div style="display:flex;gap:8px;margin-top:8px;">
+            <input id="fSmbManualShare" type="text" placeholder="手动输入共享名（如 Photos）" style="flex:1;" />
+            <input id="fSmbManualAlias" type="text" placeholder="显示文件夹别名（可选）" style="width:160px;" />
+            <button type="button" class="btn btn-outline btn-sm" onclick="addManualSMBShare()">+ 添加共享</button>
+          </div>
+          <label class="check-line" style="margin-top:8px;">
+            <input type="checkbox" id="fSmbSingleRoot" /> 仅勾选 1 个共享时直接映射为该盘根目录（勾选多个共享时自动按子目录合并）
+          </label>
+        </div>
+
+        <!-- WebDAV extra -->
+        <div class="form-full proto-sec sec-webdav hidden">
+          <label class="check-line"><input type="checkbox" id="fDavInsecure" checked /> 忽略自签名 HTTPS 证书校验（局域网 NAS 推荐勾选）</label>
+        </div>
+
+        <!-- Common toggles -->
+        <div class="form-full" style="display:flex;gap:20px;padding-top:4px;">
+          <label class="check-line"><input type="checkbox" id="fAutoMount" checked /> 启动客户端时自动连接挂载</label>
+          <label class="check-line proto-sec sec-smb sec-sftp sec-webdav hidden" id="fReadOnlyWrap"><input type="checkbox" id="fReadOnly" /> 只读模式挂载</label>
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-outline" onclick="closeDriveModal()">取消</button>
+      <button class="btn btn-outline" onclick="saveDrive(false)">仅保存</button>
+      <button class="btn btn-primary" onclick="saveDrive(true)">保存并连接</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script>
+const urlParams = new URLSearchParams(location.search);
+const UI_TOKEN = urlParams.get('token') || '';
+let state = {
+  view: 'drives',
+  drives: [],
+  availableLetters: [],
+  uploads: [],
+  logs: [],
+  winfsp: {},
+  options: {},
+  modalProto: 'landrive',
+  modalSMBShares: [], // [{share_name, alias, checked}]
+};
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.remove('hidden');
+  clearTimeout(window.__t);
+  window.__t = setTimeout(() => el.classList.add('hidden'), 3000);
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function fmtBytes(b) {
+  if (!b || b <= 0) return '0 B';
+  const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0, v = Number(b);
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return v.toFixed(i >= 2 ? 1 : 0) + ' ' + u[i];
+}
+
+function fmtDuration(sec) {
+  sec = Number(sec || 0);
+  if (sec < 60) return sec + ' 秒';
+  const m = Math.floor(sec / 60);
+  if (m < 60) return m + ' 分 ' + (sec % 60) + ' 秒';
+  return Math.floor(m / 60) + ' 时 ' + (m % 60) + ' 分';
+}
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({ 'X-LD-Token': UI_TOKEN }, opts.headers || {});
+  if (!(opts.body instanceof Blob) && !(opts.body instanceof File) && !headers['Content-Type']) {
+    headers['Content-Type'] = 'application/json';
+  }
+  const res = await fetch(path, Object.assign({}, opts, { headers }));
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+
+function switchView(v) {
+  state.view = v;
+  document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === v));
+  ['drives', 'uploads', 'logs', 'locks', 'options', 'about'].forEach(id => {
+    document.getElementById('view-' + id).classList.toggle('hidden', id !== v);
+  });
+  const titles = { drives: '磁盘', uploads: '上传', logs: '日志', locks: '占用管理', options: '选项', about: '关于' };
+  document.getElementById('topTitle').textContent = titles[v] || 'LanDrive';
+  document.getElementById('topDrivesCtrl').classList.toggle('hidden', v !== 'drives');
+  document.getElementById('topLocksCtrl').classList.toggle('hidden', v !== 'locks');
+  document.getElementById('topLogsCtrl').classList.toggle('hidden', v !== 'logs');
+  document.getElementById('topUploadsCtrl').classList.toggle('hidden', v !== 'uploads');
+
+  if (v === 'uploads') { syncUploadDriveSelector(); renderUploads(); }
+  if (v === 'logs') loadLogs();
+  if (v === 'locks') { syncLockDriveSelector(); loadLocks(); }
+  if (v === 'options') renderOptions();
+}
+
+async function refreshBootstrap() {
+  try {
+    const d = await api('/api/bootstrap');
+    state.drives = d.drives || [];
+    state.availableLetters = d.available_letters || [];
+    state.uploads = d.uploads || [];
+    state.winfsp = d.winfsp || {};
+    state.options = d.options || {};
+    renderDrives();
+    renderStatusBar();
+    renderUploads();
+    syncUploadDriveSelector();
+    syncLockDriveSelector();
+  } catch (e) {
+    toast('初始化失败: ' + e.message);
+  }
+}
+
+function renderStatusBar() {
+  const total = state.drives.length;
+  const conn = state.drives.filter(d => d.connected).length;
+  document.getElementById('statusLeft').textContent = `${total} 个磁盘 · ${conn} 个已连接`;
+
+  const w = state.winfsp || {};
+  const right = document.getElementById('statusRight');
+  if (w.installed && !w.is_elevated) {
+    right.innerHTML = `<span class="status-drv-ok">● ${esc(w.diagnostic_msg || 'WinFsp 驱动已就绪')}</span>`;
+  } else {
+    right.innerHTML = `<span class="status-drv-warn" onclick="switchView('options')">▲ ${esc(w.diagnostic_msg || 'WinFsp 驱动需要检查')}</span>`;
+  }
+}
+
+function protoMeta(p) {
+  switch (p) {
+    case 'smb': return { label: 'SMB 聚合', short: 'SMB', cls: 'proto-smb' };
+    case 'sftp': return { label: 'SFTP', short: 'SFTP', cls: 'proto-sftp' };
+    case 'webdav': return { label: 'WebDAV', short: 'DAV', cls: 'proto-webdav' };
+    default: return { label: 'LanDrive', short: 'LD', cls: 'proto-landrive' };
+  }
+}
+
+function driveSubtitle(d) {
+  if (d.protocol === 'landrive') return `${d.server_addr || ''} / ${d.share_name || ''}`;
+  if (d.protocol === 'smb') return `${d.host || ''}${d.port && d.port !== 445 ? ':' + d.port : ''}`;
+  if (d.protocol === 'sftp') return `${d.host || ''}:${d.port || 22}${d.remote_path && d.remote_path !== '/' ? d.remote_path : ''}`;
+  if (d.protocol === 'webdav') return d.base_url || '';
+  return '';
+}
+
+function buildLetterOptions(currentLetter) {
+  const set = new Set(state.availableLetters || []);
+  if (currentLetter) set.add(currentLetter);
+  const sorted = Array.from(set).sort();
+  return sorted.map(l => `<option value="${l}" ${l === currentLetter ? 'selected' : ''}>${l}</option>`).join('');
+}
+
+function renderDrives() {
+  const q = (document.getElementById('driveSearch').value || '').trim().toLowerCase();
+  const pf = document.getElementById('driveProtoFilter').value;
+  const list = state.drives.filter(d => {
+    if (pf && d.protocol !== pf) return false;
+    if (q) {
+      const hay = `${d.name} ${d.protocol} ${d.drive_letter} ${driveSubtitle(d)}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const wrap = document.getElementById('driveList');
+  if (list.length === 0) {
+    wrap.innerHTML = `<div class="empty-state">
+      <h3>尚未添加任何网络磁盘</h3>
+      <p style="margin-bottom:14px;">点击右上角「+ 添加磁盘」，即可挂载 LanDrive 专用盘、NAS SMB 多共享聚合盘、SFTP 或 WebDAV 磁盘</p>
+      <button class="btn btn-primary" onclick="openDriveModal(null)">+ 立即添加第一个磁盘</button>
+    </div>`;
+    return;
+  }
+
+  wrap.innerHTML = list.map((d, idx) => {
+    const pm = protoMeta(d.protocol);
+    const sub = driveSubtitle(d);
+    let smbPill = '';
+    if (d.protocol === 'smb' && d.smb_shares && d.smb_shares.length > 0) {
+      const names = d.smb_shares.map(s => s.alias || s.share_name).join(' / ');
+      smbPill = `<span class="smb-pill" title="${esc(names)}">已合并 ${d.smb_shares.length} 个共享: ${esc(names.length > 26 ? names.slice(0, 26) + '…' : names)}</span>`;
+    }
+
+    let toggleBtn = `<button class="btn btn-connect btn-toggle" onclick="connectDrive('${d.id}')">连接</button>`;
+    if (d.connecting) {
+      toggleBtn = `<button class="btn btn-outline btn-toggle" disabled>连接中...</button>`;
+    } else if (d.connected) {
+      toggleBtn = `<button class="btn btn-outline btn-toggle" onclick="disconnectDrive('${d.id}')">断开</button>`;
+    }
+
+    let rightHtml = '';
+    if (d.connected) {
+      const sp = d.space || {};
+      if (sp.unlimited || !sp.total_bytes) {
+        rightHtml = `<div class="status-line"><span class="dot dot-on"></span><span>无空间限制</span></div>`;
+      } else {
+        const pct = Math.min(100, Math.round((sp.used_bytes / sp.total_bytes) * 100));
+        rightHtml = `<div class="status-line"><span class="dot dot-on"></span><span>可用 ${fmtBytes(sp.free_bytes)}，共 ${fmtBytes(sp.total_bytes)}</span></div>
+          <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>`;
+      }
+    } else if (d.connecting) {
+      rightHtml = `<div class="status-line"><span class="dot dot-busy"></span><span>正在连接挂载...</span></div>`;
+    } else if (d.last_error) {
+      rightHtml = `<div class="status-line"><span class="dot dot-err"></span><span>连接异常</span></div>
+        <div class="err-hint" title="${esc(d.last_error)}">${esc(d.last_error)}</div>`;
+    } else {
+      rightHtml = `<div class="status-line"><span class="dot dot-off"></span><span style="color:#6b7280;">未连接</span></div>`;
+    }
+
+    return `<div class="drive-card">
+      <div class="proto-badge ${pm.cls}">${pm.short}</div>
+      <div class="drive-main">
+        <div class="drive-head">
+          <span class="drive-proto-tag">${pm.label}</span>
+          <span class="drive-name">${esc(d.name)}</span>
+          ${sub ? `<span class="drive-sub">- ${esc(sub)}</span>` : ''}
+          ${smbPill}
+        </div>
+        <div class="drive-actions">
+          ${toggleBtn}
+          <span style="color:#6b7280;font-size:12.5px;">在</span>
+          <select class="letter-select" onchange="changeDriveLetter('${d.id}', this.value)">${buildLetterOptions(d.drive_letter)}</select>
+          <button class="btn-icon" title="打开文件夹" ${d.connected ? '' : 'disabled style="opacity:0.35;cursor:default;"'} onclick="openDriveFolder('${d.drive_letter}')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          </button>
+          <button class="btn-icon" title="编辑设置" onclick="openDriveModal('${d.id}')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          </button>
+          <button class="btn-icon del" title="删除磁盘" onclick="deleteDrive('${d.id}', '${esc(d.name)}')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+          </button>
+          <button class="btn-icon" title="上移" onclick="moveDrive('${d.id}', -1)" ${idx === 0 ? 'disabled style="opacity:0.3;"' : ''}>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="18 15 12 9 6 15"/></svg>
+          </button>
+          <button class="btn-icon" title="下移" onclick="moveDrive('${d.id}', 1)" ${idx === list.length - 1 ? 'disabled style="opacity:0.3;"' : ''}>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="drive-right">${rightHtml}</div>
+    </div>`;
+  }).join('');
+}
+
+async function connectDrive(id) {
+  try {
+    const r = await api('/api/drives/connect', { method: 'POST', body: JSON.stringify({ id }) });
+    state.drives = r.drives || state.drives;
+    renderDrives(); renderStatusBar();
+    toast('磁盘连接并挂载成功');
+  } catch (e) {
+    toast('挂载失败: ' + e.message);
+    refreshBootstrap();
+  }
+}
+
+async function disconnectDrive(id) {
+  try {
+    const r = await api('/api/drives/disconnect', { method: 'POST', body: JSON.stringify({ id }) });
+    state.drives = r.drives || state.drives;
+    renderDrives(); renderStatusBar();
+    toast('已断开磁盘');
+  } catch (e) { toast(e.message); }
+}
+
+async function changeDriveLetter(id, letter) {
+  try {
+    const r = await api('/api/drives/letter', { method: 'POST', body: JSON.stringify({ id, drive_letter: letter }) });
+    state.drives = r.drives || state.drives;
+    renderDrives(); renderStatusBar();
+    toast('盘符已切换至 ' + letter);
+  } catch (e) { toast('切换盘符失败: ' + e.message); refreshBootstrap(); }
+}
+
+async function moveDrive(id, delta) {
+  const r = await api('/api/drives/move', { method: 'POST', body: JSON.stringify({ id, delta }) });
+  state.drives = r.drives || state.drives;
+  renderDrives();
+}
+
+async function deleteDrive(id, name) {
+  if (!confirm(`确认删除磁盘「${name}」？（不会删除远端服务器或 NAS 上的任何文件）`)) return;
+  const r = await api('/api/drives?id=' + encodeURIComponent(id), { method: 'DELETE' });
+  state.drives = r.drives || [];
+  renderDrives(); renderStatusBar();
+  toast('已删除磁盘配置');
+}
+
+async function openDriveFolder(letter) {
+  await api('/api/drives/open', { method: 'POST', body: JSON.stringify({ drive_letter: letter }) });
+}
+
+function toggleMoreMenu(e) {
+  e.stopPropagation();
+  document.getElementById('moreMenu').classList.toggle('hidden');
+}
+document.addEventListener('click', () => document.getElementById('moreMenu').classList.add('hidden'));
+
+async function batchConnect(connect) {
+  for (const d of state.drives) {
+    if (connect && !d.connected) await connectDrive(d.id);
+    if (!connect && d.connected) await disconnectDrive(d.id);
+  }
+}
+
+/* Modal logic */
+async function openDriveModal(editId) {
+  const existing = editId ? state.drives.find(x => x.id === editId) : null;
+  const curLetter = existing ? existing.drive_letter : '';
+  const lr = await api('/api/drives/available-letters?current=' + encodeURIComponent(curLetter));
+  const letters = lr.letters || ['Z:'];
+  const sel = document.getElementById('fLetter');
+  sel.innerHTML = letters.map(l => `<option value="${l}">${l}</option>`).join('');
+
+  document.getElementById('modalTitle').textContent = existing ? '编辑磁盘设置' : '添加磁盘';
+  document.getElementById('fDriveId').value = existing ? existing.id : '';
+  document.getElementById('fName').value = existing ? existing.name : '';
+  sel.value = existing ? existing.drive_letter : (letters[letters.length - 1] || 'Z:');
+
+  document.getElementById('fLdAddr').value = existing ? (existing.server_addr || '') : '127.0.0.1:9443';
+  document.getElementById('fLdShare').value = existing ? (existing.share_name || '') : '';
+  document.getElementById('fSmbHost').value = existing ? (existing.host || '') : '';
+  document.getElementById('fSmbPort').value = existing && existing.port ? existing.port : 445;
+  document.getElementById('fSmbDomain').value = existing ? (existing.domain || '') : '';
+  document.getElementById('fSmbSingleRoot').checked = existing ? !!existing.single_share_root : false;
+
+  document.getElementById('fSftpHost').value = existing ? (existing.host || '') : '';
+  document.getElementById('fSftpPort').value = existing && existing.port ? existing.port : 22;
+  document.getElementById('fSftpPath').value = existing && existing.remote_path ? existing.remote_path : '/';
+  document.getElementById('fSftpKey').value = existing ? (existing.private_key_path || '') : '';
+  document.getElementById('fSftpPassphrase').value = '';
+
+  document.getElementById('fDavUrl').value = existing ? (existing.base_url || '') : '';
+  document.getElementById('fDavInsecure').checked = existing ? !!existing.insecure_skip_verify : true;
+
+  document.getElementById('fUser').value = existing ? (existing.username || '') : '';
+  document.getElementById('fPass').value = '';
+  document.getElementById('fPassHint').textContent = existing && existing.has_password ? '（留空保持原密码不变）' : '';
+  document.getElementById('fAutoMount').checked = existing ? !!existing.auto_mount : true;
+  document.getElementById('fReadOnly').checked = existing ? !!existing.read_only : false;
+
+  state.modalSMBShares = (existing && existing.smb_shares)
+    ? existing.smb_shares.map(s => ({ share_name: s.share_name, alias: s.alias || s.share_name, checked: true }))
+    : [];
+  renderModalSMBShares();
+
+  selectProto(existing ? existing.protocol : 'landrive');
+  document.getElementById('driveModal').classList.remove('hidden');
+}
+
+function closeDriveModal() {
+  document.getElementById('driveModal').classList.add('hidden');
+}
+
+function selectProto(p) {
+  state.modalProto = p;
+  document.querySelectorAll('.proto-tab').forEach(t => t.classList.toggle('active', t.dataset.proto === p));
+  document.querySelectorAll('.proto-sec').forEach(el => {
+    el.classList.toggle('hidden', !el.classList.contains('sec-' + p));
+  });
+}
+
+function renderModalSMBShares() {
+  const box = document.getElementById('smbShareBox');
+  if (!state.modalSMBShares.length) {
+    box.innerHTML = '<div style="color:#6b7280;font-size:12px;">点击上方「探测共享列表」自动枚举 NAS 共享，或在下方手动添加共享名。</div>';
+    return;
+  }
+  box.innerHTML = state.modalSMBShares.map((s, i) => `
+    <div class="smb-share-item">
+      <input type="checkbox" ${s.checked ? 'checked' : ''} onchange="state.modalSMBShares[${i}].checked=this.checked" />
+      <strong style="font-size:12.5px;">${esc(s.share_name)}</strong>
+      <span style="font-size:11.5px;color:#6b7280;">映射目录名:</span>
+      <input type="text" class="smb-alias-input" value="${esc(s.alias || s.share_name)}" oninput="state.modalSMBShares[${i}].alias=this.value" />
+    </div>
+  `).join('');
+}
+
+async function probeSMBShares() {
+  const host = document.getElementById('fSmbHost').value.trim();
+  if (!host) { toast('请先填写 NAS / SMB 服务器地址'); return; }
+  const btn = document.getElementById('btnProbeSmb');
+  btn.disabled = true; btn.textContent = '探测中...';
+  try {
+    const r = await api('/api/smb/probe', {
+      method: 'POST',
+      body: JSON.stringify({
+        drive_id: document.getElementById('fDriveId').value,
+        host,
+        port: Number(document.getElementById('fSmbPort').value || 445),
+        domain: document.getElementById('fSmbDomain').value.trim(),
+        username: document.getElementById('fUser').value.trim(),
+        password: document.getElementById('fPass').value
+      })
+    });
+    const prevChecked = new Map(state.modalSMBShares.map(s => [s.share_name.toLowerCase(), s]));
+    const discovered = r.shares || [];
+    const merged = [];
+    discovered.forEach(name => {
+      const old = prevChecked.get(name.toLowerCase());
+      merged.push({ share_name: name, alias: old ? old.alias : name, checked: old ? old.checked : true });
+    });
+    state.modalSMBShares.forEach(old => {
+      if (!discovered.some(n => n.toLowerCase() === old.share_name.toLowerCase())) {
+        merged.push(old);
+      }
+    });
+    state.modalSMBShares = merged;
+    renderModalSMBShares();
+    toast(`已探测到 ${discovered.length} 个 NAS 共享目录`);
+  } catch (e) {
+    toast('探测失败: ' + e.message);
+  } finally {
+    btn.disabled = false; btn.textContent = '探测共享列表';
+  }
+}
+
+function addManualSMBShare() {
+  const sn = document.getElementById('fSmbManualShare').value.trim();
+  const al = document.getElementById('fSmbManualAlias').value.trim();
+  if (!sn) { toast('请输入共享名称'); return; }
+  state.modalSMBShares.push({ share_name: sn, alias: al || sn, checked: true });
+  document.getElementById('fSmbManualShare').value = '';
+  document.getElementById('fSmbManualAlias').value = '';
+  renderModalSMBShares();
+}
+
+async function saveDrive(connectNow) {
+  const p = state.modalProto;
+  const drv = {
+    id: document.getElementById('fDriveId').value,
+    name: document.getElementById('fName').value.trim(),
+    protocol: p,
+    drive_letter: document.getElementById('fLetter').value,
+    username: document.getElementById('fUser').value.trim(),
+    auto_mount: document.getElementById('fAutoMount').checked,
+    read_only: document.getElementById('fReadOnly').checked,
+  };
+  if (p === 'landrive') {
+    drv.server_addr = document.getElementById('fLdAddr').value.trim();
+    drv.share_name = document.getElementById('fLdShare').value.trim();
+    if (!drv.server_addr || !drv.share_name) { toast('请填写 LanDrive 服务器地址与共享名称'); return; }
+    if (!drv.name) drv.name = drv.share_name;
+  } else if (p === 'smb') {
+    drv.host = document.getElementById('fSmbHost').value.trim();
+    drv.port = Number(document.getElementById('fSmbPort').value || 445);
+    drv.domain = document.getElementById('fSmbDomain').value.trim();
+    drv.single_share_root = document.getElementById('fSmbSingleRoot').checked;
+    drv.smb_shares = state.modalSMBShares.filter(s => s.checked).map(s => ({ share_name: s.share_name, alias: s.alias || s.share_name }));
+    if (!drv.host || drv.smb_shares.length === 0) { toast('请填写 NAS 地址并至少勾选 1 个共享目录'); return; }
+    if (!drv.name) drv.name = 'NAS ' + drv.host;
+  } else if (p === 'sftp') {
+    drv.host = document.getElementById('fSftpHost').value.trim();
+    drv.port = Number(document.getElementById('fSftpPort').value || 22);
+    drv.remote_path = document.getElementById('fSftpPath').value.trim() || '/';
+    drv.private_key_path = document.getElementById('fSftpKey').value.trim();
+    if (!drv.host) { toast('请填写 SFTP 主机地址'); return; }
+    if (!drv.name) drv.name = drv.host;
+  } else if (p === 'webdav') {
+    drv.base_url = document.getElementById('fDavUrl').value.trim();
+    drv.insecure_skip_verify = document.getElementById('fDavInsecure').checked;
+    if (!drv.base_url) { toast('请填写 WebDAV 地址'); return; }
+    if (!drv.name) drv.name = 'WebDAV';
+  }
+
+  try {
+    const r = await api('/api/drives', {
+      method: 'POST',
+      body: JSON.stringify({
+        drive: drv,
+        password: document.getElementById('fPass').value,
+        passphrase: document.getElementById('fSftpPassphrase').value,
+        connect_now: connectNow
+      })
+    });
+    closeDriveModal();
+    state.drives = r.drives || state.drives;
+    renderDrives(); renderStatusBar();
+    if (r.connect_error) {
+      toast('配置已保存，但连接失败: ' + r.connect_error);
+    } else {
+      toast(connectNow ? '已保存并成功挂载磁盘' : '磁盘配置已保存');
+    }
+  } catch (e) {
+    toast('保存失败: ' + e.message);
+  }
+}
+
+/* Upload Module */
+function syncUploadDriveSelector() {
+  const sel = document.getElementById('uploadDriveSelect');
+  const prev = sel.value;
+  const connected = state.drives.filter(d => d.connected);
+  if (!connected.length) {
+    sel.innerHTML = '<option value="">请先连接至少一个磁盘</option>';
+    return;
+  }
+  sel.innerHTML = connected.map(d => `<option value="${d.drive_letter}">${esc(d.name)} (${d.drive_letter})</option>`).join('');
+  if (connected.some(d => d.drive_letter === prev)) sel.value = prev;
+  loadUploadSubdirs();
+}
+
+async function loadUploadSubdirs() {
+  const drive = document.getElementById('uploadDriveSelect').value;
+  const quick = document.getElementById('uploadSubdirQuick');
+  quick.innerHTML = '<option value="">快速选择目录...</option>';
+  if (!drive) return;
+  try {
+    const r = await api('/api/browse-dirs?drive=' + encodeURIComponent(drive));
+    (r.dirs || []).forEach(dir => {
+      const opt = document.createElement('option');
+      opt.value = dir;
+      opt.textContent = '\\' + dir;
+      quick.appendChild(opt);
+    });
+  } catch (_) {}
+}
+
+function handleFilesSelected(fileList) {
+  const drive = document.getElementById('uploadDriveSelect').value;
+  if (!drive) { toast('请先在「磁盘」模块连接一个目标磁盘'); return; }
+  const subdir = document.getElementById('uploadSubdirInput').value.trim();
+  Array.from(fileList || []).forEach(file => uploadOneFile(drive, subdir, file));
+}
+
+async function uploadOneFile(drive, subdir, file) {
+  const qs = new URLSearchParams({ drive, subdir, filename: file.name, size: String(file.size) });
+  try {
+    await fetch('/api/uploads/stream?' + qs.toString(), {
+      method: 'POST',
+      headers: { 'X-LD-Token': UI_TOKEN, 'Content-Type': 'application/octet-stream' },
+      body: file
+    });
+  } catch (e) {
+    toast('上传异常: ' + e.message);
+  }
+}
+
+function renderUploads() {
+  const tasks = state.uploads || [];
+  const running = tasks.filter(t => t.status === 'running').length;
+  const badge = document.getElementById('uploadRunningBadge');
+  badge.textContent = running;
+  badge.classList.toggle('hidden', running === 0);
+
+  document.getElementById('uploadSummary').textContent = `共 ${tasks.length} 个任务 · 进行中 ${running} 个`;
+  const tb = document.getElementById('uploadTbody');
+  if (!tasks.length) {
+    tb.innerHTML = '<tr><td colspan="6" style="text-align:center;color:#9ca3af;padding:22px;">暂无上传任务</td></tr>';
+    return;
+  }
+  tb.innerHTML = tasks.map(t => {
+    const pct = t.total_bytes > 0 ? Math.min(100, Math.round((t.uploaded_bytes / t.total_bytes) * 100)) : (t.status === 'completed' ? 100 : 0);
+    const stTag = t.status === 'completed' ? '<span class="tag tag-green">已完成</span>'
+      : t.status === 'running' ? '<span class="tag tag-blue">上传中</span>'
+      : t.status === 'canceled' ? '<span class="tag tag-gray">已取消</span>'
+      : `<span class="tag tag-red" title="${esc(t.error)}">失败</span>`;
+    return `<tr>
+      <td><strong>${esc(t.file_name)}</strong></td>
+      <td style="color:#6b7280;">${esc(t.target_full)}</td>
+      <td>
+        <div class="bar-track" style="margin-bottom:3px;"><div class="bar-fill" style="width:${pct}%"></div></div>
+        <div style="font-size:11px;color:#6b7280;">${pct}% (${fmtBytes(t.uploaded_bytes)} / ${fmtBytes(t.total_bytes)})</div>
+      </td>
+      <td>${t.status === 'running' ? fmtBytes(t.speed_bps) + '/s' : '-'}</td>
+      <td>${stTag}</td>
+      <td>${t.status === 'running' ? `<button class="btn btn-danger btn-sm" onclick="cancelUpload('${t.id}')">取消</button>` : (t.finished_at || t.started_at)}</td>
+    </tr>`;
+  }).join('');
+}
+
+async function cancelUpload(id) {
+  await api('/api/uploads/cancel', { method: 'POST', body: JSON.stringify({ id }) });
+}
+async function clearUploads() {
+  const r = await api('/api/uploads/clear', { method: 'POST' });
+  state.uploads = r.tasks || [];
+  renderUploads();
+}
+
+const dz = document.getElementById('dropzone');
+dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('dragover'); });
+dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
+dz.addEventListener('drop', e => {
+  e.preventDefault();
+  dz.classList.remove('dragover');
+  handleFilesSelected(e.dataTransfer.files);
+});
+
+/* Logs Module */
+async function loadLogs() {
+  const lvl = document.getElementById('logLevelFilter').value;
+  const q = document.getElementById('logSearch').value.trim();
+  const r = await api(`/api/logs?level=${encodeURIComponent(lvl)}&q=${encodeURIComponent(q)}`);
+  state.logs = r.logs || [];
+  renderLogs();
+}
+
+function renderLogs() {
+  const wrap = document.getElementById('logList');
+  if (!state.logs.length) {
+    wrap.innerHTML = '<div style="text-align:center;color:#9ca3af;padding:32px;">暂无日志记录</div>';
+    return;
+  }
+  wrap.innerHTML = state.logs.map(l => {
+    const cls = l.level === 'ERROR' ? 'tag-red' : l.level === 'WARN' ? 'tag-amber' : 'tag-blue';
+    return `<div class="log-row">
+      <span class="log-time">${esc(l.timestamp)}</span>
+      <span class="tag ${cls}" style="width:52px;text-align:center;">${esc(l.level)}</span>
+      <span class="log-src">[${esc(l.source)}]</span>
+      <span class="log-msg">${esc(l.message)}</span>
+    </div>`;
+  }).join('');
+}
+
+function exportLogs() {
+  location.href = '/api/logs/export?token=' + encodeURIComponent(UI_TOKEN);
+}
+async function clearLogs() {
+  await api('/api/logs/clear', { method: 'POST' });
+  state.logs = [];
+  renderLogs();
+  toast('日志已清空');
+}
+
+/* Lock Management Module */
+function syncLockDriveSelector() {
+  const sel = document.getElementById('lockDriveSelect');
+  const prev = sel.value;
+  const ldDrives = state.drives.filter(d => d.protocol === 'landrive' && d.connected);
+  if (!ldDrives.length) {
+    sel.innerHTML = '<option value="">暂无已连接的 LanDrive 磁盘</option>';
+    return;
+  }
+  sel.innerHTML = ldDrives.map(d => `<option value="${d.id}">${esc(d.name)} (${d.drive_letter} · ${d.role || 'user'})</option>`).join('');
+  if (ldDrives.some(d => d.id === prev)) sel.value = prev;
+}
+
+async function loadLocks() {
+  const driveId = document.getElementById('lockDriveSelect').value;
+  const relPath = document.getElementById('lockPathInput').value.trim();
+  const notice = document.getElementById('locksNotice');
+  const netTb = document.getElementById('netLocksTbody');
+  const hostTb = document.getElementById('hostLocksTbody');
+  const roleBadge = document.getElementById('lockRoleBadge');
+
+  if (!driveId) {
+    notice.classList.add('hidden');
+    roleBadge.textContent = '未连接 LanDrive 磁盘';
+    roleBadge.className = 'tag tag-gray';
+    netTb.innerHTML = '<tr><td colspan="7" style="text-align:center;color:#9ca3af;padding:22px;">请先在「磁盘」模块连接一个 LanDrive 专用协议磁盘</td></tr>';
+    hostTb.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#9ca3af;padding:18px;">暂无数据</td></tr>';
+    return;
+  }
+
+  const drv = state.drives.find(d => d.id === driveId);
+  const isAdmin = drv && drv.role === 'admin';
+  roleBadge.textContent = isAdmin ? '管理员角色（可查看与强解）' : '普通用户（仅管理员可远程查询/强解）';
+  roleBadge.className = isAdmin ? 'tag tag-green' : 'tag tag-amber';
+
+  try {
+    const d = await api(`/api/locks?drive_id=${encodeURIComponent(driveId)}&rel_path=${encodeURIComponent(relPath)}`);
+    notice.classList.add('hidden');
+    const net = d.network_locks || [];
+    const host = d.host_locks || [];
+
+    netTb.innerHTML = !net.length
+      ? '<tr><td colspan="7" style="text-align:center;color:#9ca3af;padding:22px;">当前没有活跃的网络文件占用</td></tr>'
+      : net.map(h => `<tr>
+          <td>#${h.handle_id}</td>
+          <td><strong>${esc(h.rel_path)}</strong></td>
+          <td>${esc(h.username)}</td>
+          <td>${esc(h.client_hostname || '-')} <span style="color:#6b7280;">(${esc(h.client_ip)})</span></td>
+          <td><span class="tag ${h.access_mode.includes('WRITE') ? 'tag-amber' : 'tag-green'}">${esc(h.access_mode)}</span></td>
+          <td>${fmtDuration(h.duration_sec)}</td>
+          <td><button class="btn btn-danger-solid btn-sm" onclick="forceUnlock('${driveId}', ${h.handle_id}, '${esc(h.rel_path)}')">强制解除</button></td>
+        </tr>`).join('');
+
+    hostTb.innerHTML = !host.length
+      ? '<tr><td colspan="4" style="text-align:center;color:#9ca3af;padding:18px;">未检测到宿主机本地进程占用（需指定具体文件路径反查）</td></tr>'
+      : host.map(p => `<tr>
+          <td><strong>${p.pid}</strong></td>
+          <td>${esc(p.app_name)}</td>
+          <td><span class="tag tag-amber">${esc(p.app_type)}</span></td>
+          <td>${esc(p.service_name || '-')}</td>
+        </tr>`).join('');
+  } catch (e) {
+    notice.textContent = '无法获取占用列表：' + e.message;
+    notice.classList.remove('hidden');
+    netTb.innerHTML = '<tr><td colspan="7" style="text-align:center;color:#9ca3af;padding:20px;">无权限或连接异常</td></tr>';
+    hostTb.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#9ca3af;padding:16px;">-</td></tr>';
+  }
+}
+
+async function forceUnlock(driveId, handleId, relPath) {
+  if (!confirm(`确认强制解除句柄 #${handleId}（${relPath}）？\n对应客户端未保存的写入可能会中断。`)) return;
+  try {
+    await api('/api/locks/unlock', { method: 'POST', body: JSON.stringify({ drive_id: driveId, handle_id: handleId }) });
+    toast('已强制解除文件占用');
+    loadLocks();
+  } catch (e) { toast('解除失败: ' + e.message); }
+}
+
+/* Options & WinFsp Diagnostics */
+function renderOptions() {
+  const o = state.options || {};
+  document.getElementById('optAutoStart').checked = !!o.auto_start;
+  document.getElementById('optMinTray').checked = o.minimize_to_tray !== false;
+  document.getElementById('optTimeout').value = o.file_info_timeout_ms ?? 500;
+  document.getElementById('optReadAhead').value = o.read_ahead_kb ?? 256;
+
+  const w = state.winfsp || {};
+  document.getElementById('winfspDiagBox').innerHTML = `
+    <div><strong>安装状态：</strong>${w.installed ? '<span class="tag tag-green">已安装</span>' : '<span class="tag tag-red">未安装</span>'} &nbsp; <span style="color:#6b7280;font-size:12px;">${esc(w.dll_path || '')}</span></div>
+    <div><strong>WinFsp.Launcher 服务：</strong>${esc(w.service_state || '-')} &nbsp;|&nbsp; <strong>内核驱动：</strong>${esc(w.driver_state || '-')}</div>
+    <div><strong>运行权限会话：</strong>${w.is_elevated ? '<span class="tag tag-amber">管理员提权会话（可能导致普通资源管理器看不到盘符，请以普通用户身份启动）</span>' : '<span class="tag tag-green">标准桌面用户会话（正常）</span>'}</div>
+    <div><strong>诊断结论：</strong>${esc(w.diagnostic_msg || '-')}</div>
+  `;
+}
+
+async function saveOptions() {
+  const body = {
+    auto_start: document.getElementById('optAutoStart').checked,
+    minimize_to_tray: document.getElementById('optMinTray').checked,
+    file_info_timeout_ms: Number(document.getElementById('optTimeout').value || 500),
+    read_ahead_kb: Number(document.getElementById('optReadAhead').value || 256),
+  };
+  await api('/api/options', { method: 'POST', body: JSON.stringify(body) });
+  state.options = body;
+  toast('选项已保存');
+}
+
+async function repairWinFsp() {
+  try {
+    const r = await api('/api/winfsp/repair', { method: 'POST' });
+    state.winfsp = r.winfsp || state.winfsp;
+    renderStatusBar();
+    if (state.view === 'options') renderOptions();
+    toast('WinFsp 驱动已检测并激活');
+  } catch (e) { toast('修复失败: ' + e.message); }
+}
+
+/* Live WebSocket Event Push */
+function connectWS() {
+  const ws = new WebSocket(`ws://${location.host}/ws/events?token=${encodeURIComponent(UI_TOKEN)}`);
+  ws.onmessage = (evt) => {
+    try {
+      const msg = JSON.parse(evt.data);
+      if (msg.type === 'drives') {
+        state.drives = msg.data || [];
+        renderDrives();
+        renderStatusBar();
+        if (state.view === 'uploads') syncUploadDriveSelector();
+        if (state.view === 'locks') syncLockDriveSelector();
+      } else if (msg.type === 'uploads') {
+        state.uploads = msg.data || [];
+        renderUploads();
+      } else if (msg.type === 'log') {
+        if (state.view === 'logs') loadLogs();
+      }
+    } catch (_) {}
+  };
+  ws.onclose = () => setTimeout(connectWS, 2500);
+}
+
+refreshBootstrap();
+connectWS();
+</script>
+</body>
+</html>
