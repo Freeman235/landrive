@@ -1,0 +1,147 @@
+package vfs
+
+import (
+	"bytes"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestChunkCacheRandomSeekNoReadAmplificationAndCrossHandleReuse(t *testing.T) {
+	// Simulate an 800 KB PPTX file
+	fileData := make([]byte, 800*1024)
+	for i := range fileData {
+		fileData[i] = byte((i*31 + 17) & 0xFF)
+	}
+	ver := FileVersion{MtimeNs: 1000, Size: int64(len(fileData)), Valid: true}
+
+	cache := NewChunkCache(16, 256)
+	var fetchedBytes atomic.Int64
+	var fetchCalls atomic.Int32
+
+	fetchFn := func(buf []byte, off int64) (int, int) {
+		fetchCalls.Add(1)
+		if off >= int64(len(fileData)) {
+			return 0, 0
+		}
+		n := copy(buf, fileData[off:])
+		fetchedBytes.Add(int64(n))
+		return n, 0
+	}
+
+	// Handle 1 performs scattered 4KB random reads (ZIP/PPTX pattern)
+	c1 := &ReadCursor{}
+	offsets := []int64{790 * 1024, 0, 400 * 1024, 790 * 1024, 4096, 400*1024 + 4096}
+	dst := make([]byte, 4096)
+	for _, off := range offsets {
+		n := cache.Read("/slides/demo.pptx", ver, dst, off, c1, fetchFn)
+		if n != 4096 {
+			t.Fatalf("read at %d returned %d bytes, want 4096", off, n)
+		}
+		if !bytes.Equal(dst, fileData[off:off+4096]) {
+			t.Fatalf("data mismatch at offset %d", off)
+		}
+	}
+
+	// Only 3 distinct 64KB blocks should have been fetched (block 0, block 6, block 12) = 192KB total
+	if got := fetchCalls.Load(); got != 3 {
+		t.Fatalf("expected 3 aligned 64KB block fetches, got %d", got)
+	}
+	if got := fetchedBytes.Load(); got != 3*ChunkBlockSize {
+		t.Fatalf("expected %d fetched bytes (no 256KB amplification), got %d", 3*ChunkBlockSize, got)
+	}
+
+	// Handle 2 (simulating PowerPoint opening after Defender/Explorer) re-reads same regions -> 0 network calls!
+	c2 := &ReadCursor{}
+	for _, off := range offsets {
+		n := cache.Read("/slides/demo.pptx", ver, dst, off, c2, fetchFn)
+		if n != 4096 || !bytes.Equal(dst, fileData[off:off+4096]) {
+			t.Fatalf("cross-handle cached read mismatch at %d", off)
+		}
+	}
+	if got := fetchCalls.Load(); got != 3 {
+		t.Fatalf("expected 0 extra fetches on cross-handle reopen, got total %d", got)
+	}
+
+	// Remote modification updates MtimeNs -> old blocks MUST be invalidated immediately
+	fileData[0] = 0xAA
+	ver2 := FileVersion{MtimeNs: 2000, Size: int64(len(fileData)), Valid: true}
+	cache.ValidateFile("/slides/demo.pptx", ver2)
+
+	n := cache.Read("/slides/demo.pptx", ver2, dst, 0, c2, fetchFn)
+	if n != 4096 || dst[0] != 0xAA {
+		t.Fatalf("expected fresh byte 0xAA after remote mtime change, got 0x%X (n=%d)", dst[0], n)
+	}
+	if got := fetchCalls.Load(); got != 4 {
+		t.Fatalf("expected 4th fetch after version bump, got %d", got)
+	}
+}
+
+func TestChunkCacheSequentialAdaptiveBurstAndLRU(t *testing.T) {
+	fileData := make([]byte, 512*1024)
+	for i := range fileData {
+		fileData[i] = byte(i & 0xFF)
+	}
+	ver := FileVersion{MtimeNs: 555, Size: int64(len(fileData)), Valid: true}
+	cache := NewChunkCache(16, 256) // seqBlocks = 4 (256 KB)
+
+	var maxFetchSize int
+	var fetchCalls int
+	fetchFn := func(buf []byte, off int64) (int, int) {
+		fetchCalls++
+		if len(buf) > maxFetchSize {
+			maxFetchSize = len(buf)
+		}
+		if off >= int64(len(fileData)) {
+			return 0, 0
+		}
+		return copy(buf, fileData[off:]), 0
+	}
+
+	cur := &ReadCursor{}
+	buf := make([]byte, 64*1024)
+	for off := int64(0); off < int64(len(fileData)); off += 64 * 1024 {
+		n := cache.Read("/big.bin", ver, buf, off, cur, fetchFn)
+		if n != len(buf) || !bytes.Equal(buf, fileData[off:off+int64(n)]) {
+			t.Fatalf("sequential read mismatch at %d", off)
+		}
+	}
+	if maxFetchSize < 256*1024 {
+		t.Fatalf("expected adaptive sequential burst >= 256KB, got %d", maxFetchSize)
+	}
+	if fetchCalls > 4 {
+		t.Fatalf("expected <= 4 RPC calls for 512KB sequential read, got %d", fetchCalls)
+	}
+}
+
+func TestMetaCacheDirPopulatesAttrsAndInvalidation(t *testing.T) {
+	mc := NewMetaCache(500)
+	mc.PutDir("/docs", []CachedAttr{
+		{Name: "a.pptx", Size: 1234, ModifyTimeNs: 999},
+	})
+
+	attr, exists, hit := mc.GetAttr("/docs/a.pptx")
+	if !hit || !exists || attr.Size != 1234 {
+		t.Fatalf("expected child attr cached from PutDir, got hit=%v exists=%v attr=%+v", hit, exists, attr)
+	}
+
+	mc.PutNotFound("/docs/~$a.pptx")
+	_, exists, hit = mc.GetAttr("/docs/~$a.pptx")
+	if !hit || exists {
+		t.Fatalf("expected negative cache hit for non-existent file")
+	}
+
+	mc.Invalidate("/docs/a.pptx")
+	if _, _, hit = mc.GetAttr("/docs/a.pptx"); hit {
+		t.Fatalf("expected attr invalidated")
+	}
+	if _, ok := mc.GetDir("/docs"); ok {
+		t.Fatalf("expected parent dir invalidated")
+	}
+
+	mc.PutNotFound("/docs/temp.tmp")
+	time.Sleep(550 * time.Millisecond)
+	if _, _, hit = mc.GetAttr("/docs/temp.tmp"); hit {
+		t.Fatalf("expected expired cache miss")
+	}
+}

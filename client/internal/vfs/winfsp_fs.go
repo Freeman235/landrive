@@ -19,15 +19,33 @@ type localHandle struct {
 	flags    int
 	dirty    atomic.Bool
 	revoked  atomic.Bool
-	ra       *ReadAheadBuf
+
+	verMu  sync.RWMutex
+	ver    FileVersion
+	cursor ReadCursor
 }
 
-// LanDriveFS implements cgofuse/WinFsp FileSystemInterface with short-TTL read-ahead, on-demand flush, and native sharing locks.
+func (lh *localHandle) getVer() FileVersion {
+	lh.verMu.RLock()
+	v := lh.ver
+	lh.verMu.RUnlock()
+	return v
+}
+
+func (lh *localHandle) invalidateVer() {
+	lh.verMu.Lock()
+	lh.ver.Valid = false
+	lh.verMu.Unlock()
+}
+
+// LanDriveFS implements cgofuse/WinFsp FileSystemInterface with cross-handle 64KB chunk caching,
+// short-TTL metadata/negative caching, on-demand flush, and native Windows sharing locks.
 type LanDriveFS struct {
 	fuse.FileSystemBase
 	readySignal
 
-	readAheadKB int
+	chunks *ChunkCache
+	meta   *MetaCache
 
 	sessMu  sync.RWMutex
 	sess    *transport.Session
@@ -41,10 +59,11 @@ type LanDriveFS struct {
 	space   SpaceInfo
 }
 
-func NewLanDriveFS(sess *transport.Session, readAheadKB int) *LanDriveFS {
+func NewLanDriveFS(sess *transport.Session, fileInfoTimeoutMs, readAheadKB, cacheSizeMB int) *LanDriveFS {
 	return &LanDriveFS{
 		readySignal: newReadySignal(),
-		readAheadKB: readAheadKB,
+		chunks:      NewChunkCache(cacheSizeMB, readAheadKB),
+		meta:        NewMetaCache(fileInfoTimeoutMs),
 		sess:        sess,
 		byFH:        make(map[uint64]*localHandle),
 		byRemote:    make(map[uint64]uint64),
@@ -55,7 +74,17 @@ func (fs *LanDriveFS) Init() {
 	fs.signalReady()
 }
 
+func (fs *LanDriveFS) GetCacheStats() CacheStats {
+	return fs.chunks.Stats()
+}
+
+func (fs *LanDriveFS) ClearCache() {
+	fs.chunks.Clear()
+	fs.meta.Clear()
+}
+
 func (fs *LanDriveFS) CloseBackend() {
+	fs.ClearCache()
 	sess := fs.getSession()
 	if sess != nil {
 		sess.Close()
@@ -92,10 +121,11 @@ func (fs *LanDriveFS) SwapSession(newSess *transport.Session) {
 	fs.sess = newSess
 	fs.sessMu.Unlock()
 
+	fs.ClearCache()
 	fs.hMu.Lock()
 	for _, lh := range fs.byFH {
 		lh.revoked.Store(true)
-		lh.ra.Invalidate()
+		lh.invalidateVer()
 	}
 	fs.byRemote = make(map[uint64]uint64)
 	fs.hMu.Unlock()
@@ -118,19 +148,63 @@ func (fs *LanDriveFS) MarkHandleRevoked(remoteID uint64, relPath, reason string)
 	fs.hMu.RUnlock()
 	if lh != nil {
 		lh.revoked.Store(true)
-		lh.ra.Invalidate()
+		lh.invalidateVer()
 		log.Printf("[WARN] handle #%d (%s) revoked by server: %s", remoteID, relPath, reason)
 	}
+	fs.chunks.InvalidateFile(relPath)
+	fs.meta.Invalidate(relPath)
 }
 
-func (fs *LanDriveFS) invalidatePathReadAhead(path string) {
+func (fs *LanDriveFS) invalidatePathCache(path string) {
+	norm := normalizeCachePath(path)
+	fs.chunks.InvalidateFile(path)
+	fs.meta.Invalidate(path)
 	fs.hMu.RLock()
 	for _, lh := range fs.byFH {
-		if lh.relPath == path {
-			lh.ra.Invalidate()
+		if normalizeCachePath(lh.relPath) == norm {
+			lh.invalidateVer()
 		}
 	}
 	fs.hMu.RUnlock()
+}
+
+func (fs *LanDriveFS) invalidatePrefixCache(path string) {
+	norm := normalizeCachePath(path)
+	prefix := norm + "/"
+	fs.chunks.InvalidatePrefix(path)
+	fs.meta.InvalidateTree(path)
+	fs.hMu.RLock()
+	for _, lh := range fs.byFH {
+		p := normalizeCachePath(lh.relPath)
+		if p == norm || len(p) > len(prefix) && p[:len(prefix)] == prefix {
+			lh.invalidateVer()
+		}
+	}
+	fs.hMu.RUnlock()
+}
+
+func protoAttrToCached(a *protocol.AttrEntry) CachedAttr {
+	return CachedAttr{
+		Name:           a.Name,
+		IsDir:          a.IsDir,
+		Size:           a.Size,
+		Attributes:     a.Attributes,
+		CreationTimeNs: a.CreationTimeNs,
+		AccessTimeNs:   a.AccessTimeNs,
+		ModifyTimeNs:   a.ModifyTimeNs,
+	}
+}
+
+func cachedToProtoAttr(c *CachedAttr) protocol.AttrEntry {
+	return protocol.AttrEntry{
+		Name:           c.Name,
+		IsDir:          c.IsDir,
+		Size:           c.Size,
+		Attributes:     c.Attributes,
+		CreationTimeNs: c.CreationTimeNs,
+		AccessTimeNs:   c.AccessTimeNs,
+		ModifyTimeNs:   c.ModifyTimeNs,
+	}
 }
 
 func (fs *LanDriveFS) Statfs(path string, stat *fuse.Statfs_t) int {
@@ -171,13 +245,30 @@ func (fs *LanDriveFS) Getattr(path string, stat *fuse.Stat_t, fh uint64) int {
 	if sess == nil || sess.IsClosed() {
 		return -fuse.EIO
 	}
+	readOnlyShare := sess.AccessLevel == protocol.AccessLevelReadOnly
+
 	var remoteID uint64
+	bypassCache := false
 	if fh != ^uint64(0) && fh != 0 {
 		fs.hMu.RLock()
 		if lh, ok := fs.byFH[fh]; ok && !lh.revoked.Load() {
 			remoteID = lh.remoteID
+			if lh.dirty.Load() {
+				bypassCache = true
+			}
 		}
 		fs.hMu.RUnlock()
+	}
+
+	if !bypassCache {
+		if ca, exists, hit := fs.meta.GetAttr(path); hit {
+			if !exists {
+				return -fuse.ENOENT
+			}
+			pa := cachedToProtoAttr(&ca)
+			fillStat(stat, &pa, readOnlyShare)
+			return 0
+		}
 	}
 
 	var resp protocol.GetAttrResp
@@ -189,9 +280,22 @@ func (fs *LanDriveFS) Getattr(path string, stat *fuse.Stat_t, fh uint64) int {
 		return -fuse.EIO
 	}
 	if resp.Code != protocol.ErrOK {
+		if resp.Code == protocol.ErrNotFound {
+			fs.meta.PutNotFound(path)
+		}
 		return mapProtoErr(resp.Code)
 	}
-	fillStat(stat, &resp.Attr, sess.AccessLevel == protocol.AccessLevelReadOnly)
+	if !bypassCache {
+		fs.meta.PutAttr(path, protoAttrToCached(&resp.Attr))
+		if !resp.Attr.IsDir {
+			fs.chunks.ValidateFile(path, FileVersion{
+				MtimeNs: resp.Attr.ModifyTimeNs,
+				Size:    resp.Attr.Size,
+				Valid:   true,
+			})
+		}
+	}
+	fillStat(stat, &resp.Attr, readOnlyShare)
 	return 0
 }
 
@@ -217,6 +321,19 @@ func (fs *LanDriveFS) Readdir(path string, fill func(name string, stat *fuse.Sta
 	fill(".", nil, 0)
 	fill("..", nil, 0)
 
+	if cached, ok := fs.meta.GetDir(path); ok {
+		for i := range cached {
+			pa := cachedToProtoAttr(&cached[i])
+			var st fuse.Stat_t
+			fillStat(&st, &pa, readOnlyShare)
+			if !fill(pa.Name, &st, 0) {
+				return 0
+			}
+		}
+		return 0
+	}
+
+	var allEntries []CachedAttr
 	offset := 0
 	for {
 		var resp protocol.ReadDirResp
@@ -232,6 +349,7 @@ func (fs *LanDriveFS) Readdir(path string, fill func(name string, stat *fuse.Sta
 			return mapProtoErr(resp.Code)
 		}
 		for i := range resp.Entries {
+			allEntries = append(allEntries, protoAttrToCached(&resp.Entries[i]))
 			var st fuse.Stat_t
 			fillStat(&st, &resp.Entries[i], readOnlyShare)
 			if !fill(resp.Entries[i].Name, &st, 0) {
@@ -243,6 +361,7 @@ func (fs *LanDriveFS) Readdir(path string, fill func(name string, stat *fuse.Sta
 		}
 		offset = resp.NextOffset
 	}
+	fs.meta.PutDir(path, allEntries)
 	return 0
 }
 
@@ -259,6 +378,9 @@ func (fs *LanDriveFS) Mkdir(path string, mode uint32) int {
 	if err := sess.CallJSON(protocol.OpMkdirRmdir, protocol.MkdirRmdirReq{RelPath: path, IsRmdir: false}, &resp); err != nil {
 		return -fuse.EIO
 	}
+	if resp.Code == protocol.ErrOK {
+		fs.meta.Invalidate(path)
+	}
 	return mapProtoErr(resp.Code)
 }
 
@@ -270,6 +392,9 @@ func (fs *LanDriveFS) Rmdir(path string) int {
 	var resp protocol.MkdirRmdirResp
 	if err := sess.CallJSON(protocol.OpMkdirRmdir, protocol.MkdirRmdirReq{RelPath: path, IsRmdir: true}, &resp); err != nil {
 		return -fuse.EIO
+	}
+	if resp.Code == protocol.ErrOK {
+		fs.invalidatePrefixCache(path)
 	}
 	return mapProtoErr(resp.Code)
 }
@@ -309,12 +434,29 @@ func (fs *LanDriveFS) openCommon(path string, flags int, mode uint32) (int, uint
 		return mapProtoErr(resp.Code), ^uint64(0)
 	}
 
+	ver := FileVersion{
+		MtimeNs: resp.Attr.ModifyTimeNs,
+		Size:    resp.Attr.Size,
+		Valid:   !resp.Attr.IsDir,
+	}
+	mutatingOpen := (flags&fuse.O_TRUNC) != 0 ||
+		disposition == protocol.CreateNew ||
+		disposition == protocol.CreateAlways ||
+		disposition == protocol.TruncateExisting
+	if mutatingOpen {
+		fs.invalidatePathCache(path)
+		ver.Valid = false
+	} else {
+		fs.chunks.ValidateFile(path, ver)
+		fs.meta.PutAttr(path, protoAttrToCached(&resp.Attr))
+	}
+
 	fh := fs.nextFH.Add(1)
 	lh := &localHandle{
 		remoteID: resp.HandleID,
 		relPath:  path,
 		flags:    flags,
-		ra:       NewReadAheadBuf(fs.readAheadKB),
+		ver:      ver,
 	}
 	fs.hMu.Lock()
 	fs.byFH[fh] = lh
@@ -332,7 +474,7 @@ func (fs *LanDriveFS) Read(path string, buff []byte, ofst int64, fh uint64) int 
 	if rc != 0 {
 		return rc
 	}
-	return lh.ra.Read(buff, ofst, func(dst []byte, off int64) (int, int) {
+	return fs.chunks.Read(lh.relPath, lh.getVer(), buff, ofst, &lh.cursor, func(dst []byte, off int64) (int, int) {
 		n, code, err := sess.ReadAt(lh.remoteID, dst, off)
 		if err != nil {
 			return 0, -fuse.EIO
@@ -361,7 +503,7 @@ func (fs *LanDriveFS) Write(path string, buff []byte, ofst int64, fh uint64) int
 		return mapProtoErr(code)
 	}
 	lh.dirty.Store(true)
-	fs.invalidatePathReadAhead(path)
+	fs.invalidatePathCache(path)
 	return n
 }
 
@@ -400,7 +542,9 @@ func (fs *LanDriveFS) Release(path string, fh uint64) int {
 	if !ok || lh.revoked.Load() {
 		return 0
 	}
-	lh.ra.Invalidate()
+	if lh.dirty.Load() {
+		fs.invalidatePathCache(lh.relPath)
+	}
 
 	sess := fs.getSession()
 	if sess == nil || sess.IsClosed() {
@@ -434,7 +578,7 @@ func (fs *LanDriveFS) Truncate(path string, size int64, fh uint64) int {
 	if err != nil {
 		return -fuse.EIO
 	}
-	fs.invalidatePathReadAhead(path)
+	fs.invalidatePathCache(path)
 	return mapProtoErr(resp.Code)
 }
 
@@ -452,8 +596,8 @@ func (fs *LanDriveFS) Rename(oldpath string, newpath string) int {
 	if err != nil {
 		return -fuse.EIO
 	}
-	fs.invalidatePathReadAhead(oldpath)
-	fs.invalidatePathReadAhead(newpath)
+	fs.invalidatePrefixCache(oldpath)
+	fs.invalidatePrefixCache(newpath)
 	return mapProtoErr(resp.Code)
 }
 
@@ -466,7 +610,7 @@ func (fs *LanDriveFS) Unlink(path string) int {
 	if err := sess.CallJSON(protocol.OpUnlink, protocol.UnlinkReq{RelPath: path}, &resp); err != nil {
 		return -fuse.EIO
 	}
-	fs.invalidatePathReadAhead(path)
+	fs.invalidatePathCache(path)
 	return mapProtoErr(resp.Code)
 }
 
@@ -493,6 +637,7 @@ func (fs *LanDriveFS) Utimens(path string, tmsp []fuse.Timespec) int {
 	if err != nil {
 		return -fuse.EIO
 	}
+	fs.meta.Invalidate(path)
 	return mapProtoErr(resp.Code)
 }
 
@@ -510,6 +655,7 @@ func (fs *LanDriveFS) Setcrtime(path string, tmsp fuse.Timespec) int {
 	if err != nil {
 		return -fuse.EIO
 	}
+	fs.meta.Invalidate(path)
 	return mapProtoErr(resp.Code)
 }
 
@@ -543,6 +689,7 @@ func (fs *LanDriveFS) Chflags(path string, flags uint32) int {
 	if err != nil {
 		return -fuse.EIO
 	}
+	fs.meta.Invalidate(path)
 	return mapProtoErr(resp.Code)
 }
 

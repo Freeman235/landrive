@@ -92,6 +92,7 @@ type ClientConfig struct {
 	MinimizeToTray      bool              `yaml:"minimize_to_tray"`
 	FileInfoTimeoutMs   int               `yaml:"file_info_timeout_ms"`
 	ReadAheadKB         int               `yaml:"read_ahead_kb"`
+	CacheSizeMB         int               `yaml:"cache_size_mb"`
 	Drives              []*DriveConfig    `yaml:"drives,omitempty"`
 	TrustedFingerprints map[string]string `yaml:"trusted_fingerprints"`
 
@@ -125,11 +126,12 @@ func Load(path string) (*ClientConfig, error) {
 	}
 	cfg := &ClientConfig{
 		Path:                path,
-		Version:             2,
+		Version:             3,
 		AutoStart:           false,
 		MinimizeToTray:      true,
-		FileInfoTimeoutMs:   500,
+		FileInfoTimeoutMs:   1500,
 		ReadAheadKB:         256,
+		CacheSizeMB:         128,
 		Drives:              []*DriveConfig{},
 		TrustedFingerprints: make(map[string]string),
 	}
@@ -148,11 +150,26 @@ func Load(path string) (*ClientConfig, error) {
 	if cfg.TrustedFingerprints == nil {
 		cfg.TrustedFingerprints = make(map[string]string)
 	}
-	if cfg.FileInfoTimeoutMs < 0 || cfg.FileInfoTimeoutMs > 5000 {
-		cfg.FileInfoTimeoutMs = 500
+	if cfg.FileInfoTimeoutMs < 0 || cfg.FileInfoTimeoutMs > 10000 {
+		cfg.FileInfoTimeoutMs = 1500
 	}
-	if cfg.ReadAheadKB <= 0 {
+	if cfg.ReadAheadKB < 0 {
 		cfg.ReadAheadKB = 256
+	}
+	if cfg.CacheSizeMB < 0 || cfg.CacheSizeMB > 2048 {
+		cfg.CacheSizeMB = 128
+	}
+	needsSave := false
+	// Automatic upgrade from v2 -> v3: enable 128MB cross-handle chunk cache and raise metadata timeout from 500ms to 1500ms.
+	if cfg.Version < 3 {
+		if cfg.CacheSizeMB == 0 {
+			cfg.CacheSizeMB = 128
+		}
+		if cfg.FileInfoTimeoutMs == 500 {
+			cfg.FileInfoTimeoutMs = 1500
+		}
+		cfg.Version = 3
+		needsSave = true
 	}
 
 	// Automatic migration from v1 single-drive config to v2 multi-drive config.
@@ -174,14 +191,14 @@ func Load(path string) (*ClientConfig, error) {
 			EncryptedPassword: cfg.LegacyEncryptedPassword,
 		}
 		cfg.Drives = []*DriveConfig{drv}
-		cfg.Version = 2
+		cfg.Version = 3
 		cfg.LegacyServerAddr = ""
 		cfg.LegacyShareName = ""
 		cfg.LegacyUsername = ""
 		cfg.LegacyEncryptedPassword = ""
 		cfg.LegacyDriveLetter = ""
 		cfg.LegacyAutoMount = false
-		_ = cfg.Save()
+		needsSave = true
 	}
 
 	for i, d := range cfg.Drives {
@@ -201,6 +218,9 @@ func Load(path string) (*ClientConfig, error) {
 	sort.SliceStable(cfg.Drives, func(i, j int) bool {
 		return cfg.Drives[i].Order < cfg.Drives[j].Order
 	})
+	if needsSave {
+		_ = cfg.Save()
+	}
 	return cfg, nil
 }
 
@@ -214,7 +234,7 @@ func (c *ClientConfig) saveLocked() error {
 	if err := os.MkdirAll(filepath.Dir(c.Path), 0700); err != nil {
 		return err
 	}
-	c.Version = 2
+	c.Version = 3
 	for i, d := range c.Drives {
 		d.Order = i
 	}
@@ -368,21 +388,21 @@ func (c *ClientConfig) SetDriveLetter(id, letter string) error {
 	return nil
 }
 
-func (c *ClientConfig) GetOptions() (autoStart, minimizeToTray bool, fileInfoTimeoutMs, readAheadKB int) {
+func (c *ClientConfig) GetOptions() (autoStart, minimizeToTray bool, fileInfoTimeoutMs, readAheadKB, cacheSizeMB int) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.AutoStart, c.MinimizeToTray, c.FileInfoTimeoutMs, c.ReadAheadKB
+	return c.AutoStart, c.MinimizeToTray, c.FileInfoTimeoutMs, c.ReadAheadKB, c.CacheSizeMB
 }
 
-func (c *ClientConfig) UpdateOptions(autoStart, minimizeToTray bool, fileInfoTimeoutMs, readAheadKB int) error {
+func (c *ClientConfig) UpdateOptions(autoStart, minimizeToTray bool, fileInfoTimeoutMs, readAheadKB, cacheSizeMB int) error {
 	c.mu.Lock()
 	c.AutoStart = autoStart
 	c.MinimizeToTray = minimizeToTray
 	if fileInfoTimeoutMs < 0 {
 		fileInfoTimeoutMs = 0
 	}
-	if fileInfoTimeoutMs > 5000 {
-		fileInfoTimeoutMs = 5000
+	if fileInfoTimeoutMs > 10000 {
+		fileInfoTimeoutMs = 10000
 	}
 	c.FileInfoTimeoutMs = fileInfoTimeoutMs
 	if readAheadKB < 0 {
@@ -392,6 +412,13 @@ func (c *ClientConfig) UpdateOptions(autoStart, minimizeToTray bool, fileInfoTim
 		readAheadKB = 2048
 	}
 	c.ReadAheadKB = readAheadKB
+	if cacheSizeMB < 0 {
+		cacheSizeMB = 0
+	}
+	if cacheSizeMB > 2048 {
+		cacheSizeMB = 2048
+	}
+	c.CacheSizeMB = cacheSizeMB
 	err := c.saveLocked()
 	c.mu.Unlock()
 	_ = SyncAutoStartRegistry(autoStart)

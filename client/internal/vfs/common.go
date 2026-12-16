@@ -25,6 +25,8 @@ type MountableFS interface {
 	fuse.FileSystemInterface
 	ReadyChan() <-chan struct{}
 	GetSpaceInfo() SpaceInfo
+	GetCacheStats() CacheStats
+	ClearCache()
 	CloseBackend()
 }
 

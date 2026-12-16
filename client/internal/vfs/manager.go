@@ -172,12 +172,49 @@ func (m *DriveManager) DisconnectAll() {
 	}
 }
 
+func (m *DriveManager) ClearAllCaches() {
+	m.mu.Lock()
+	list := make([]MountableFS, 0, len(m.entries))
+	for _, e := range m.entries {
+		if e.connected && e.fsImpl != nil {
+			list = append(list, e.fsImpl)
+		}
+	}
+	m.mu.Unlock()
+	for _, fsImpl := range list {
+		fsImpl.ClearCache()
+	}
+	applog.Info("CACHE", "", "已手动清空全部已挂载磁盘的内存读缓存与元数据缓存")
+}
+
+func (m *DriveManager) GetTotalCacheStats() CacheStats {
+	m.mu.Lock()
+	list := make([]MountableFS, 0, len(m.entries))
+	for _, e := range m.entries {
+		if e.connected && e.fsImpl != nil {
+			list = append(list, e.fsImpl)
+		}
+	}
+	m.mu.Unlock()
+
+	var total CacheStats
+	for _, fsImpl := range list {
+		st := fsImpl.GetCacheStats()
+		total.UsedBytes += st.UsedBytes
+		total.MaxBytes += st.MaxBytes
+		total.BlockCount += st.BlockCount
+		total.HitCount += st.HitCount
+		total.MissCount += st.MissCount
+	}
+	return total
+}
+
 func (m *DriveManager) Connect(driveID string) error {
 	drv, ok := m.cfg.GetDrive(driveID)
 	if !ok {
 		return fmt.Errorf("未找到磁盘配置 (%s)", driveID)
 	}
-	_, _, fileInfoTimeoutMs, readAheadKB := m.cfg.GetOptions()
+	_, _, fileInfoTimeoutMs, readAheadKB, cacheSizeMB := m.cfg.GetOptions()
 
 	m.mu.Lock()
 	if cur, exists := m.entries[driveID]; exists && (cur.connected || cur.connecting) {
@@ -248,21 +285,21 @@ func (m *DriveManager) Connect(driveID string) error {
 			},
 		})
 		if err == nil {
-			ldFS = NewLanDriveFS(ldSess, readAheadKB)
+			ldFS = NewLanDriveFS(ldSess, fileInfoTimeoutMs, readAheadKB, cacheSizeMB)
 			fsImpl = ldFS
 		}
 
 	case config.ProtoSMB:
 		volName = fmt.Sprintf("SMB (%s)", drv.Name)
-		fsImpl, err = NewSMBUnionFS(drv, readAheadKB)
+		fsImpl, err = NewSMBUnionFS(drv, fileInfoTimeoutMs, readAheadKB, cacheSizeMB)
 
 	case config.ProtoSFTP:
 		volName = fmt.Sprintf("SFTP (%s)", drv.Name)
-		fsImpl, err = NewSFTPFS(drv, readAheadKB)
+		fsImpl, err = NewSFTPFS(drv, fileInfoTimeoutMs, readAheadKB, cacheSizeMB)
 
 	case config.ProtoWebDAV:
 		volName = fmt.Sprintf("WebDAV (%s)", drv.Name)
-		fsImpl, err = NewWebDAVFS(drv, readAheadKB)
+		fsImpl, err = NewWebDAVFS(drv, fileInfoTimeoutMs, readAheadKB, cacheSizeMB)
 
 	default:
 		err = fmt.Errorf("不支持的协议类型: %s", drv.Protocol)
