@@ -1,0 +1,469 @@
+//go:build windows
+
+package vfs
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/billziss-gh/cgofuse/fuse"
+	"landrive/client/internal/applog"
+	"landrive/client/internal/config"
+	"landrive/client/internal/transport"
+	"landrive/shared/protocol"
+)
+
+// DriveRuntimeView merges persistent DriveConfig with live mount state and capacity metrics for UI display.
+type DriveRuntimeView struct {
+	config.DriveConfig
+	Connected         bool      `json:"connected"`
+	Connecting        bool      `json:"connecting"`
+	StatusText        string    `json:"status_text"`
+	LastError         string    `json:"last_error,omitempty"`
+	Role              string    `json:"role,omitempty"`
+	AccessLevel       string    `json:"access_level,omitempty"`
+	FingerprintPretty string    `json:"fingerprint_pretty,omitempty"`
+	Space             SpaceInfo `json:"space"`
+}
+
+type mountedEntry struct {
+	driveID      string
+	protocol     string
+	driveLetter  string
+	host         *fuse.FileSystemHost
+	fsImpl       MountableFS
+	ldFS         *LanDriveFS
+	ldSess       *transport.Session
+	connecting   bool
+	connected    bool
+	statusText   string
+	lastError    string
+	space        SpaceInfo
+	reconnecting bool
+	stopReconnCh chan struct{}
+}
+
+// DriveManager manages concurrent multi-protocol mounts (LanDrive, SMB Union, SFTP, WebDAV).
+type DriveManager struct {
+	mu      sync.Mutex
+	cfg     *config.ClientConfig
+	entries map[string]*mountedEntry
+
+	OnTOFU         transport.TOFUConfirmFunc
+	OnFPMismatch   transport.FingerprintMismatchFunc
+	OnLockConflict func(driveName, currentUser string, ev protocol.LockConflictNotifyPush)
+	OnChanged      func()
+}
+
+func NewDriveManager(cfg *config.ClientConfig) *DriveManager {
+	return &DriveManager{
+		cfg:     cfg,
+		entries: make(map[string]*mountedEntry),
+	}
+}
+
+func (m *DriveManager) emitChanged() {
+	if m.OnChanged != nil {
+		go m.OnChanged()
+	}
+}
+
+func (m *DriveManager) ListViews() []DriveRuntimeView {
+	drives := m.cfg.ListDrives()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	views := make([]DriveRuntimeView, 0, len(drives))
+	for _, d := range drives {
+		v := DriveRuntimeView{
+			DriveConfig: d,
+			StatusText:  "未连接",
+			Space:       SpaceInfo{Unlimited: d.Protocol == config.ProtoWebDAV},
+		}
+		if e, ok := m.entries[d.ID]; ok {
+			v.Connected = e.connected
+			v.Connecting = e.connecting
+			v.StatusText = e.statusText
+			v.LastError = e.lastError
+			v.Space = e.space
+			if e.ldSess != nil {
+				v.Role = e.ldSess.Role
+				v.AccessLevel = e.ldSess.AccessLevel
+				v.FingerprintPretty = e.ldSess.FingerprintPretty
+			}
+		}
+		views = append(views, v)
+	}
+	return views
+}
+
+func (m *DriveManager) ConnectedCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, e := range m.entries {
+		if e.connected {
+			n++
+		}
+	}
+	return n
+}
+
+func (m *DriveManager) RefreshAllSpaces() {
+	m.mu.Lock()
+	list := make([]*mountedEntry, 0, len(m.entries))
+	for _, e := range m.entries {
+		if e.connected && e.fsImpl != nil {
+			list = append(list, e)
+		}
+	}
+	m.mu.Unlock()
+
+	changed := false
+	for _, e := range list {
+		si := e.fsImpl.GetSpaceInfo()
+		m.mu.Lock()
+		if cur, ok := m.entries[e.driveID]; ok && cur.connected {
+			if cur.space != si {
+				cur.space = si
+				changed = true
+			}
+		}
+		m.mu.Unlock()
+	}
+	if changed {
+		m.emitChanged()
+	}
+}
+
+func (m *DriveManager) ConnectAutoMounts() {
+	drives := m.cfg.ListDrives()
+	for _, d := range drives {
+		if d.AutoMount {
+			go func(id string) {
+				_ = m.Connect(id)
+			}(d.ID)
+		}
+	}
+}
+
+func (m *DriveManager) ConnectAll() {
+	drives := m.cfg.ListDrives()
+	for _, d := range drives {
+		go func(id string) {
+			_ = m.Connect(id)
+		}(d.ID)
+	}
+}
+
+func (m *DriveManager) DisconnectAll() {
+	m.mu.Lock()
+	ids := make([]string, 0, len(m.entries))
+	for id, e := range m.entries {
+		if e.connected || e.connecting {
+			ids = append(ids, id)
+		}
+	}
+	m.mu.Unlock()
+	for _, id := range ids {
+		m.Disconnect(id)
+	}
+}
+
+func (m *DriveManager) Connect(driveID string) error {
+	drv, ok := m.cfg.GetDrive(driveID)
+	if !ok {
+		return fmt.Errorf("未找到磁盘配置 (%s)", driveID)
+	}
+	_, _, fileInfoTimeoutMs, readAheadKB := m.cfg.GetOptions()
+
+	m.mu.Lock()
+	if cur, exists := m.entries[driveID]; exists && (cur.connected || cur.connecting) {
+		m.mu.Unlock()
+		return nil
+	}
+	entry := &mountedEntry{
+		driveID:     driveID,
+		protocol:    drv.Protocol,
+		driveLetter: config.NormalizeDriveLetter(drv.DriveLetter),
+		connecting:  true,
+		statusText:  "正在连接...",
+	}
+	m.entries[driveID] = entry
+	m.mu.Unlock()
+	m.emitChanged()
+
+	applog.Info(strings.ToUpper(drv.Protocol), driveID, "开始连接磁盘「%s」至 %s ...", drv.Name, entry.driveLetter)
+
+	var fsImpl MountableFS
+	var ldFS *LanDriveFS
+	var ldSess *transport.Session
+	var volName string
+	var err error
+
+	switch drv.Protocol {
+	case config.ProtoLanDrive:
+		volName = fmt.Sprintf("LanDrive (%s)", drv.Name)
+		serverAddr := strings.TrimSpace(drv.ServerAddr)
+		if serverAddr == "" && drv.Host != "" {
+			port := drv.Port
+			if port <= 0 {
+				port = 9443
+			}
+			serverAddr = fmt.Sprintf("%s:%d", drv.Host, port)
+		}
+		trustedFP := m.cfg.GetTrustedFingerprint(serverAddr)
+		ldSess, err = transport.Dial(transport.DialOptions{
+			ServerAddr:    serverAddr,
+			Username:      drv.Username,
+			Password:      drv.GetPassword(),
+			ShareName:     drv.ShareName,
+			TrustedFP:     trustedFP,
+			OnTOFUConfirm: m.OnTOFU,
+			OnFPMismatch:  m.OnFPMismatch,
+			OnSaveTrustedFP: func(rawHex string) error {
+				return m.cfg.SaveTrustedFingerprint(serverAddr, rawHex)
+			},
+			OnHandleRevoked: func(handleID uint64, relPath, reason string) {
+				if ldFS != nil {
+					ldFS.MarkHandleRevoked(handleID, relPath, reason)
+				}
+				applog.Warn("LANDRIVE", driveID, "管理员强制解除了句柄 #%d (%s)", handleID, relPath)
+			},
+			OnLockConflict: func(ev protocol.LockConflictNotifyPush) {
+				holder := ev.HolderUser + "(" + ev.HolderHost + ")"
+				if ev.ConflictType == "LOCAL_HOST" {
+					holder = fmt.Sprintf("宿主机 %s(PID:%d)", ev.LocalProcessName, ev.LocalPID)
+				}
+				applog.Warn("LOCK", driveID, "文件冲突：%s:%s 正被 %s 占用", ev.ShareName, ev.RelPath, holder)
+				if m.OnLockConflict != nil {
+					m.OnLockConflict(drv.Name, drv.Username, ev)
+				}
+			},
+			OnDisconnected: func(dErr error) {
+				applog.Warn("LANDRIVE", driveID, "连接中断 (%v)，正在自动重连...", dErr)
+				go m.reconnectLanDriveLoop(driveID)
+			},
+		})
+		if err == nil {
+			ldFS = NewLanDriveFS(ldSess, readAheadKB)
+			fsImpl = ldFS
+		}
+
+	case config.ProtoSMB:
+		volName = fmt.Sprintf("SMB (%s)", drv.Name)
+		fsImpl, err = NewSMBUnionFS(drv, readAheadKB)
+
+	case config.ProtoSFTP:
+		volName = fmt.Sprintf("SFTP (%s)", drv.Name)
+		fsImpl, err = NewSFTPFS(drv, readAheadKB)
+
+	case config.ProtoWebDAV:
+		volName = fmt.Sprintf("WebDAV (%s)", drv.Name)
+		fsImpl, err = NewWebDAVFS(drv, readAheadKB)
+
+	default:
+		err = fmt.Errorf("不支持的协议类型: %s", drv.Protocol)
+	}
+
+	if err != nil {
+		m.mu.Lock()
+		entry.connecting = false
+		entry.connected = false
+		entry.statusText = "连接失败"
+		entry.lastError = err.Error()
+		m.mu.Unlock()
+		applog.Error(strings.ToUpper(drv.Protocol), driveID, "连接磁盘「%s」失败: %v", drv.Name, err)
+		m.emitChanged()
+		return err
+	}
+
+	host, mErr := mountFuseHost(fsImpl, entry.driveLetter, volName, fileInfoTimeoutMs)
+	if mErr != nil {
+		fsImpl.CloseBackend()
+		m.mu.Lock()
+		entry.connecting = false
+		entry.connected = false
+		entry.statusText = "挂载失败"
+		entry.lastError = mErr.Error()
+		m.mu.Unlock()
+		applog.Error("WINFSP", driveID, "挂载磁盘「%s」到 %s 失败: %v", drv.Name, entry.driveLetter, mErr)
+		m.emitChanged()
+		return mErr
+	}
+
+	space := fsImpl.GetSpaceInfo()
+
+	m.mu.Lock()
+	entry.host = host
+	entry.fsImpl = fsImpl
+	entry.ldFS = ldFS
+	entry.ldSess = ldSess
+	entry.connecting = false
+	entry.connected = true
+	entry.statusText = "已连接"
+	entry.lastError = ""
+	entry.space = space
+	m.mu.Unlock()
+
+	applog.Info(strings.ToUpper(drv.Protocol), driveID, "成功挂载磁盘「%s」至 %s", drv.Name, entry.driveLetter)
+	m.emitChanged()
+	return nil
+}
+
+func (m *DriveManager) Disconnect(driveID string) {
+	m.mu.Lock()
+	e, ok := m.entries[driveID]
+	if !ok {
+		m.mu.Unlock()
+		return
+	}
+	if e.reconnecting && e.stopReconnCh != nil {
+		close(e.stopReconnCh)
+		e.stopReconnCh = nil
+		e.reconnecting = false
+	}
+	host := e.host
+	fsImpl := e.fsImpl
+	letter := e.driveLetter
+	wasConnected := e.connected
+	e.host = nil
+	e.fsImpl = nil
+	e.ldFS = nil
+	e.ldSess = nil
+	e.connected = false
+	e.connecting = false
+	e.statusText = "未连接"
+	m.mu.Unlock()
+
+	if host != nil && wasConnected {
+		_ = host.Unmount()
+		NotifyExplorerDriveRemoved(letter)
+	}
+	if fsImpl != nil {
+		fsImpl.CloseBackend()
+	}
+	if wasConnected {
+		applog.Info("MOUNT", driveID, "已安全断开并卸载盘符 %s", letter)
+	}
+	m.emitChanged()
+}
+
+func (m *DriveManager) ListLanDriveLocks(driveID, relPath string) (*protocol.ListLocksResp, error) {
+	m.mu.Lock()
+	e, ok := m.entries[driveID]
+	var sess *transport.Session
+	if ok && e.connected {
+		sess = e.ldSess
+	}
+	m.mu.Unlock()
+	if sess == nil || sess.IsClosed() {
+		return nil, fmt.Errorf("所选 LanDrive 磁盘尚未连接")
+	}
+	return sess.ListLocks(relPath)
+}
+
+func (m *DriveManager) ForceUnlockLanDrive(driveID string, handleID uint64) (*protocol.ForceUnlockResp, error) {
+	m.mu.Lock()
+	e, ok := m.entries[driveID]
+	var sess *transport.Session
+	if ok && e.connected {
+		sess = e.ldSess
+	}
+	m.mu.Unlock()
+	if sess == nil || sess.IsClosed() {
+		return nil, fmt.Errorf("所选 LanDrive 磁盘尚未连接")
+	}
+	resp, err := sess.ForceUnlock(handleID)
+	if err == nil && resp.Code == protocol.ErrOK {
+		applog.Warn("LOCK", driveID, "管理员已强制解除占用句柄 #%d", handleID)
+	}
+	return resp, err
+}
+
+func (m *DriveManager) reconnectLanDriveLoop(driveID string) {
+	m.mu.Lock()
+	e, ok := m.entries[driveID]
+	if !ok || !e.connected || e.reconnecting {
+		m.mu.Unlock()
+		return
+	}
+	e.reconnecting = true
+	stopCh := make(chan struct{})
+	e.stopReconnCh = stopCh
+	e.statusText = "网络中断，重连中..."
+	ldFS := e.ldFS
+	m.mu.Unlock()
+	m.emitChanged()
+
+	backoff := time.Second
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-time.After(backoff):
+		}
+
+		drv, exists := m.cfg.GetDrive(driveID)
+		if !exists {
+			return
+		}
+		serverAddr := strings.TrimSpace(drv.ServerAddr)
+		if serverAddr == "" && drv.Host != "" {
+			port := drv.Port
+			if port <= 0 {
+				port = 9443
+			}
+			serverAddr = fmt.Sprintf("%s:%d", drv.Host, port)
+		}
+		newSess, err := transport.Dial(transport.DialOptions{
+			ServerAddr:    serverAddr,
+			Username:      drv.Username,
+			Password:      drv.GetPassword(),
+			ShareName:     drv.ShareName,
+			TrustedFP:     m.cfg.GetTrustedFingerprint(serverAddr),
+			OnTOFUConfirm: m.OnTOFU,
+			OnFPMismatch:  m.OnFPMismatch,
+			OnSaveTrustedFP: func(rawHex string) error {
+				return m.cfg.SaveTrustedFingerprint(serverAddr, rawHex)
+			},
+			OnHandleRevoked: func(handleID uint64, relPath, reason string) {
+				if ldFS != nil {
+					ldFS.MarkHandleRevoked(handleID, relPath, reason)
+				}
+			},
+			OnLockConflict: func(ev protocol.LockConflictNotifyPush) {
+				if m.OnLockConflict != nil {
+					m.OnLockConflict(drv.Name, drv.Username, ev)
+				}
+			},
+			OnDisconnected: func(dErr error) {
+				go m.reconnectLanDriveLoop(driveID)
+			},
+		})
+		if err == nil {
+			m.mu.Lock()
+			if cur, still := m.entries[driveID]; still && cur.connected {
+				cur.ldSess = newSess
+				cur.reconnecting = false
+				cur.stopReconnCh = nil
+				cur.statusText = "已连接"
+				cur.lastError = ""
+				if cur.ldFS != nil {
+					cur.ldFS.SwapSession(newSess)
+				}
+			} else {
+				newSess.Close()
+			}
+			m.mu.Unlock()
+			applog.Info("LANDRIVE", driveID, "磁盘「%s」已自动恢复连接", drv.Name)
+			m.emitChanged()
+			return
+		}
+		if backoff < 16*time.Second {
+			backoff *= 2
+		}
+	}
+}

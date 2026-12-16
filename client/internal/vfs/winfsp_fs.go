@@ -3,16 +3,12 @@
 package vfs
 
 import (
-	"fmt"
 	"log"
-	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/billziss-gh/cgofuse/fuse"
-	"landrive/client/internal/config"
 	"landrive/client/internal/transport"
 	"landrive/shared/protocol"
 )
@@ -21,12 +17,17 @@ type localHandle struct {
 	remoteID uint64
 	relPath  string
 	flags    int
+	dirty    atomic.Bool
 	revoked  atomic.Bool
+	ra       *ReadAheadBuf
 }
 
-// LanDriveFS implements cgofuse/WinFsp FileSystemInterface with zero dirty cache and native sharing lock passthrough.
+// LanDriveFS implements cgofuse/WinFsp FileSystemInterface with short-TTL read-ahead, on-demand flush, and native sharing locks.
 type LanDriveFS struct {
 	fuse.FileSystemBase
+	readySignal
+
+	readAheadKB int
 
 	sessMu  sync.RWMutex
 	sess    *transport.Session
@@ -35,14 +36,55 @@ type LanDriveFS struct {
 	nextFH   atomic.Uint64
 	byFH     map[uint64]*localHandle
 	byRemote map[uint64]uint64
+
+	spaceMu sync.RWMutex
+	space   SpaceInfo
 }
 
-func NewLanDriveFS(sess *transport.Session) *LanDriveFS {
+func NewLanDriveFS(sess *transport.Session, readAheadKB int) *LanDriveFS {
 	return &LanDriveFS{
-		sess:     sess,
-		byFH:     make(map[uint64]*localHandle),
-		byRemote: make(map[uint64]uint64),
+		readySignal: newReadySignal(),
+		readAheadKB: readAheadKB,
+		sess:        sess,
+		byFH:        make(map[uint64]*localHandle),
+		byRemote:    make(map[uint64]uint64),
 	}
+}
+
+func (fs *LanDriveFS) Init() {
+	fs.signalReady()
+}
+
+func (fs *LanDriveFS) CloseBackend() {
+	sess := fs.getSession()
+	if sess != nil {
+		sess.Close()
+	}
+}
+
+func (fs *LanDriveFS) GetSpaceInfo() SpaceInfo {
+	sess := fs.getSession()
+	if sess != nil && !sess.IsClosed() {
+		var resp protocol.StatFSResp
+		if err := sess.CallJSON(protocol.OpStatFS, protocol.StatFSReq{}, &resp); err == nil && resp.Code == protocol.ErrOK {
+			used := uint64(0)
+			if resp.TotalBytes > resp.FreeBytes {
+				used = resp.TotalBytes - resp.FreeBytes
+			}
+			si := SpaceInfo{
+				TotalBytes: resp.TotalBytes,
+				FreeBytes:  resp.AvailBytes,
+				UsedBytes:  used,
+			}
+			fs.spaceMu.Lock()
+			fs.space = si
+			fs.spaceMu.Unlock()
+			return si
+		}
+	}
+	fs.spaceMu.RLock()
+	defer fs.spaceMu.RUnlock()
+	return fs.space
 }
 
 func (fs *LanDriveFS) SwapSession(newSess *transport.Session) {
@@ -50,10 +92,10 @@ func (fs *LanDriveFS) SwapSession(newSess *transport.Session) {
 	fs.sess = newSess
 	fs.sessMu.Unlock()
 
-	// Previous remote handles are invalidated after TCP reconnect.
 	fs.hMu.Lock()
 	for _, lh := range fs.byFH {
 		lh.revoked.Store(true)
+		lh.ra.Invalidate()
 	}
 	fs.byRemote = make(map[uint64]uint64)
 	fs.hMu.Unlock()
@@ -76,8 +118,19 @@ func (fs *LanDriveFS) MarkHandleRevoked(remoteID uint64, relPath, reason string)
 	fs.hMu.RUnlock()
 	if lh != nil {
 		lh.revoked.Store(true)
+		lh.ra.Invalidate()
 		log.Printf("[WARN] handle #%d (%s) revoked by server: %s", remoteID, relPath, reason)
 	}
+}
+
+func (fs *LanDriveFS) invalidatePathReadAhead(path string) {
+	fs.hMu.RLock()
+	for _, lh := range fs.byFH {
+		if lh.relPath == path {
+			lh.ra.Invalidate()
+		}
+	}
+	fs.hMu.RUnlock()
 }
 
 func (fs *LanDriveFS) Statfs(path string, stat *fuse.Statfs_t) int {
@@ -92,6 +145,14 @@ func (fs *LanDriveFS) Statfs(path string, stat *fuse.Statfs_t) int {
 	if resp.Code != protocol.ErrOK {
 		return mapProtoErr(resp.Code)
 	}
+	used := uint64(0)
+	if resp.TotalBytes > resp.FreeBytes {
+		used = resp.TotalBytes - resp.FreeBytes
+	}
+	fs.spaceMu.Lock()
+	fs.space = SpaceInfo{TotalBytes: resp.TotalBytes, FreeBytes: resp.AvailBytes, UsedBytes: used}
+	fs.spaceMu.Unlock()
+
 	const blockSize = 4096
 	stat.Bsize = blockSize
 	stat.Frsize = blockSize
@@ -253,6 +314,7 @@ func (fs *LanDriveFS) openCommon(path string, flags int, mode uint32) (int, uint
 		remoteID: resp.HandleID,
 		relPath:  path,
 		flags:    flags,
+		ra:       NewReadAheadBuf(fs.readAheadKB),
 	}
 	fs.hMu.Lock()
 	fs.byFH[fh] = lh
@@ -270,14 +332,16 @@ func (fs *LanDriveFS) Read(path string, buff []byte, ofst int64, fh uint64) int 
 	if rc != 0 {
 		return rc
 	}
-	n, code, err := sess.ReadAt(lh.remoteID, buff, ofst)
-	if err != nil {
-		return -fuse.EIO
-	}
-	if code != protocol.ErrOK {
-		return mapProtoErr(code)
-	}
-	return n
+	return lh.ra.Read(buff, ofst, func(dst []byte, off int64) (int, int) {
+		n, code, err := sess.ReadAt(lh.remoteID, dst, off)
+		if err != nil {
+			return 0, -fuse.EIO
+		}
+		if code != protocol.ErrOK {
+			return 0, mapProtoErr(code)
+		}
+		return n, 0
+	})
 }
 
 func (fs *LanDriveFS) Write(path string, buff []byte, ofst int64, fh uint64) int {
@@ -296,6 +360,8 @@ func (fs *LanDriveFS) Write(path string, buff []byte, ofst int64, fh uint64) int
 	if code != protocol.ErrOK {
 		return mapProtoErr(code)
 	}
+	lh.dirty.Store(true)
+	fs.invalidatePathReadAhead(path)
 	return n
 }
 
@@ -308,8 +374,8 @@ func (fs *LanDriveFS) Flush(path string, fh uint64) int {
 	if rc != 0 {
 		return rc
 	}
-	// Read-only handles don't need FlushFileBuffers.
-	if (lh.flags & fuse.O_ACCMODE) == fuse.O_RDONLY {
+	// Only call remote FlushFileBuffers when writes or truncates actually occurred on this handle.
+	if (lh.flags&fuse.O_ACCMODE) == fuse.O_RDONLY || !lh.dirty.Swap(false) {
 		return 0
 	}
 	var resp protocol.FlushResp
@@ -334,6 +400,7 @@ func (fs *LanDriveFS) Release(path string, fh uint64) int {
 	if !ok || lh.revoked.Load() {
 		return 0
 	}
+	lh.ra.Invalidate()
 
 	sess := fs.getSession()
 	if sess == nil || sess.IsClosed() {
@@ -356,6 +423,7 @@ func (fs *LanDriveFS) Truncate(path string, size int64, fh uint64) int {
 			return rc
 		}
 		remoteID = lh.remoteID
+		lh.dirty.Store(true)
 	}
 	var resp protocol.TruncateResp
 	err := sess.CallJSON(protocol.OpTruncate, protocol.TruncateReq{
@@ -366,6 +434,7 @@ func (fs *LanDriveFS) Truncate(path string, size int64, fh uint64) int {
 	if err != nil {
 		return -fuse.EIO
 	}
+	fs.invalidatePathReadAhead(path)
 	return mapProtoErr(resp.Code)
 }
 
@@ -383,6 +452,8 @@ func (fs *LanDriveFS) Rename(oldpath string, newpath string) int {
 	if err != nil {
 		return -fuse.EIO
 	}
+	fs.invalidatePathReadAhead(oldpath)
+	fs.invalidatePathReadAhead(newpath)
 	return mapProtoErr(resp.Code)
 }
 
@@ -395,6 +466,7 @@ func (fs *LanDriveFS) Unlink(path string) int {
 	if err := sess.CallJSON(protocol.OpUnlink, protocol.UnlinkReq{RelPath: path}, &resp); err != nil {
 		return -fuse.EIO
 	}
+	fs.invalidatePathReadAhead(path)
 	return mapProtoErr(resp.Code)
 }
 
@@ -405,8 +477,12 @@ func (fs *LanDriveFS) Utimens(path string, tmsp []fuse.Timespec) int {
 	}
 	var atimeNs, mtimeNs int64
 	if len(tmsp) >= 2 {
-		atimeNs = tmsp[0].Sec*1e9 + tmsp[0].Nsec
-		mtimeNs = tmsp[1].Sec*1e9 + tmsp[1].Nsec
+		if tmsp[0].Sec > 0 {
+			atimeNs = tmsp[0].Sec*1e9 + tmsp[0].Nsec
+		}
+		if tmsp[1].Sec > 0 {
+			mtimeNs = tmsp[1].Sec*1e9 + tmsp[1].Nsec
+		}
 	}
 	var resp protocol.SetTimesResp
 	err := sess.CallJSON(protocol.OpSetTimes, protocol.SetTimesReq{
@@ -507,10 +583,7 @@ func (fs *LanDriveFS) lookupFH(fh uint64) (*localHandle, int) {
 	fs.hMu.RLock()
 	lh, ok := fs.byFH[fh]
 	fs.hMu.RUnlock()
-	if !ok {
-		return nil, -fuse.EBADF
-	}
-	if lh.revoked.Load() {
+	if !ok || lh.revoked.Load() {
 		return nil, -fuse.EBADF
 	}
 	return lh, 0
@@ -520,7 +593,6 @@ func translateOpenFlags(flags int) (desiredAccess, shareMode, creationDispositio
 	switch flags & fuse.O_ACCMODE {
 	case fuse.O_WRONLY:
 		desiredAccess = protocol.AccessGenericWrite
-		// Block concurrent writes while permitting shared reads and atomic rename/delete.
 		shareMode = protocol.ShareRead | protocol.ShareDelete
 	case fuse.O_RDWR:
 		desiredAccess = protocol.AccessGenericRead | protocol.AccessGenericWrite
@@ -568,7 +640,6 @@ func fillStat(st *fuse.Stat_t, attr *protocol.AttrEntry, forceReadOnly bool) {
 		st.Size = attr.Size
 	}
 
-	// Never propagate FILE_ATTRIBUTE_READONLY onto directories (Windows uses it cosmetically for desktop.ini).
 	if !attr.IsDir && (attr.Attributes&protocol.FileAttrReadonly) != 0 {
 		st.Flags |= fuse.UF_READONLY
 	}
@@ -626,303 +697,5 @@ func mapProtoErr(code protocol.ErrCode) int {
 		return -fuse.ENOSYS
 	default:
 		return -fuse.EIO
-	}
-}
-
-// MountManager supervises mounting, unmounting, and exponential-backoff automatic reconnection (SPEC 9.2).
-type MountManager struct {
-	mu           sync.Mutex
-	cfg          *config.ClientConfig
-	host         *fuse.FileSystemHost
-	fs           *LanDriveFS
-	sess         *transport.Session
-	mounted      bool
-	reconnecting bool
-	stopReconnCh chan struct{}
-
-	OnTOFU         transport.TOFUConfirmFunc
-	OnFPMismatch   transport.FingerprintMismatchFunc
-	OnLockConflict transport.LockConflictHandler
-	OnState        func(statusText string, mounted bool)
-}
-
-func NewMountManager(cfg *config.ClientConfig) *MountManager {
-	return &MountManager{cfg: cfg}
-}
-
-func (m *MountManager) StatusSnapshot() (mounted bool, drive, server, share, access, fp string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	mounted = m.mounted
-	drive = m.cfg.DriveLetter
-	server = m.cfg.ServerAddr
-	share = m.cfg.ShareName
-	if m.sess != nil {
-		access = m.sess.AccessLevel
-		fp = m.sess.FingerprintPretty
-	}
-	return
-}
-
-func (m *MountManager) CurrentRole() string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.sess == nil {
-		return ""
-	}
-	return m.sess.Role
-}
-
-func (m *MountManager) CurrentUsername() string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.cfg.Username
-}
-
-func (m *MountManager) ListLocks(relPath string) (*protocol.ListLocksResp, error) {
-	m.mu.Lock()
-	sess := m.sess
-	m.mu.Unlock()
-	if sess == nil || sess.IsClosed() {
-		return nil, fmt.Errorf("客户端未连接服务器")
-	}
-	return sess.ListLocks(relPath)
-}
-
-func (m *MountManager) ForceUnlock(handleID uint64) (*protocol.ForceUnlockResp, error) {
-	m.mu.Lock()
-	sess := m.sess
-	m.mu.Unlock()
-	if sess == nil || sess.IsClosed() {
-		return nil, fmt.Errorf("客户端未连接服务器")
-	}
-	return sess.ForceUnlock(handleID)
-}
-
-// ResolveRelPath maps a local Windows path (e.g. V:\docs\a.xlsx) to a share relative path (/docs/a.xlsx).
-func (m *MountManager) ResolveRelPath(localPath string) (string, bool) {
-	m.mu.Lock()
-	mounted := m.mounted
-	drive := config.NormalizeDriveLetter(m.cfg.DriveLetter)
-	m.mu.Unlock()
-	if !mounted {
-		return "", false
-	}
-	clean := filepath.Clean(localPath)
-	if len(clean) < 2 || !strings.EqualFold(clean[:2], drive) {
-		return "", false
-	}
-	rest := strings.TrimPrefix(clean[2:], `\`)
-	rest = strings.ReplaceAll(rest, `\`, "/")
-	if rest == "" {
-		return "/", true
-	}
-	return "/" + rest, true
-}
-
-func (m *MountManager) Mount(overridePassword string) error {
-	m.mu.Lock()
-	if m.mounted {
-		m.mu.Unlock()
-		return nil
-	}
-	m.stopReconnectLocked()
-	serverAddr := m.cfg.ServerAddr
-	shareName := m.cfg.ShareName
-	username := m.cfg.Username
-	drive := config.NormalizeDriveLetter(m.cfg.DriveLetter)
-	pass := overridePassword
-	if pass == "" {
-		pass = m.cfg.GetPassword()
-	}
-	trustedFP := m.cfg.GetTrustedFingerprint(serverAddr)
-	m.mu.Unlock()
-
-	var ldFS *LanDriveFS
-	sess, err := transport.Dial(transport.DialOptions{
-		ServerAddr:    serverAddr,
-		Username:      username,
-		Password:      pass,
-		ShareName:     shareName,
-		TrustedFP:     trustedFP,
-		OnTOFUConfirm: m.OnTOFU,
-		OnFPMismatch:  m.OnFPMismatch,
-		OnSaveTrustedFP: func(rawHex string) error {
-			return m.cfg.SaveTrustedFingerprint(serverAddr, rawHex)
-		},
-		OnHandleRevoked: func(handleID uint64, relPath, reason string) {
-			if ldFS != nil {
-				ldFS.MarkHandleRevoked(handleID, relPath, reason)
-			}
-		},
-		OnLockConflict: m.OnLockConflict,
-		OnDisconnected: func(err error) {
-			log.Printf("[WARN] session disconnected (%v), starting exponential backoff reconnect...", err)
-			go m.startReconnectLoop(overridePassword)
-		},
-	})
-	if err != nil {
-		m.notifyState("连接失败: "+err.Error(), false)
-		return err
-	}
-
-	ldFS = NewLanDriveFS(sess)
-	host := fuse.NewFileSystemHost(ldFS)
-	host.SetCapReaddirPlus(true)
-	host.SetCapCaseInsensitive(true)
-
-	// SPEC 5.1.1: FileInfoTimeout=0 disables dirty metadata/write caching on WinFsp.
-	// -o uid=-1,gid=-1 ensures the mounting Windows user owns files with full NTFS RW DACL instead of S-1-5-0.
-	mountOpts := []string{
-		"-o", "uid=-1",
-		"-o", "gid=-1",
-		"-o", "FileInfoTimeout=0",
-		"-o", "DirInfoTimeout=0",
-		"-o", "VolumeInfoTimeout=1000",
-		"-o", fmt.Sprintf("volname=LanDrive (%s)", shareName),
-		"-o", "fsname=LanDrive",
-	}
-
-	mountErrCh := make(chan error, 1)
-	go func() {
-		ok := host.Mount(drive, mountOpts)
-		if !ok {
-			mountErrCh <- fmt.Errorf("WinFsp 挂载盘符 %s 失败（请确认已安装 WinFsp 且该盘符未被占用）", drive)
-		}
-	}()
-
-	select {
-	case mErr := <-mountErrCh:
-		sess.Close()
-		m.notifyState(mErr.Error(), false)
-		return mErr
-	case <-time.After(700 * time.Millisecond):
-	}
-
-	m.mu.Lock()
-	m.sess = sess
-	m.fs = ldFS
-	m.host = host
-	m.mounted = true
-	m.mu.Unlock()
-
-	m.notifyState(fmt.Sprintf("已挂载 %s (%s/%s)", drive, serverAddr, shareName), true)
-	return nil
-}
-
-func (m *MountManager) Unmount() {
-	m.mu.Lock()
-	m.stopReconnectLocked()
-	host := m.host
-	sess := m.sess
-	m.host = nil
-	m.fs = nil
-	m.sess = nil
-	wasMounted := m.mounted
-	m.mounted = false
-	m.mu.Unlock()
-
-	if host != nil && wasMounted {
-		_ = host.Unmount()
-	}
-	if sess != nil {
-		sess.Close()
-	}
-	m.notifyState("未挂载", false)
-}
-
-func (m *MountManager) stopReconnectLocked() {
-	if m.reconnecting && m.stopReconnCh != nil {
-		close(m.stopReconnCh)
-		m.stopReconnCh = nil
-		m.reconnecting = false
-	}
-}
-
-func (m *MountManager) startReconnectLoop(overridePassword string) {
-	m.mu.Lock()
-	if !m.mounted || m.reconnecting {
-		m.mu.Unlock()
-		return
-	}
-	m.reconnecting = true
-	stopCh := make(chan struct{})
-	m.stopReconnCh = stopCh
-	ldFS := m.fs
-	m.mu.Unlock()
-
-	m.notifyState("网络中断，正在自动重连...", true)
-	backoff := time.Second
-	const maxBackoff = 16 * time.Second
-
-	for {
-		select {
-		case <-stopCh:
-			return
-		case <-time.After(backoff):
-		}
-
-		m.mu.Lock()
-		if !m.mounted {
-			m.reconnecting = false
-			m.mu.Unlock()
-			return
-		}
-		serverAddr := m.cfg.ServerAddr
-		shareName := m.cfg.ShareName
-		username := m.cfg.Username
-		drive := m.cfg.DriveLetter
-		pass := overridePassword
-		if pass == "" {
-			pass = m.cfg.GetPassword()
-		}
-		trustedFP := m.cfg.GetTrustedFingerprint(serverAddr)
-		m.mu.Unlock()
-
-		newSess, err := transport.Dial(transport.DialOptions{
-			ServerAddr:    serverAddr,
-			Username:      username,
-			Password:      pass,
-			ShareName:     shareName,
-			TrustedFP:     trustedFP,
-			OnTOFUConfirm: m.OnTOFU,
-			OnFPMismatch:  m.OnFPMismatch,
-			OnSaveTrustedFP: func(rawHex string) error {
-				return m.cfg.SaveTrustedFingerprint(serverAddr, rawHex)
-			},
-			OnHandleRevoked: func(handleID uint64, relPath, reason string) {
-				if ldFS != nil {
-					ldFS.MarkHandleRevoked(handleID, relPath, reason)
-				}
-			},
-			OnLockConflict: m.OnLockConflict,
-			OnDisconnected: func(err error) {
-				go m.startReconnectLoop(overridePassword)
-			},
-		})
-		if err == nil {
-			m.mu.Lock()
-			m.sess = newSess
-			m.reconnecting = false
-			m.stopReconnCh = nil
-			m.mu.Unlock()
-			if ldFS != nil {
-				ldFS.SwapSession(newSess)
-			}
-			log.Printf("[INFO] reconnected to %s/%s on %s", serverAddr, shareName, drive)
-			m.notifyState(fmt.Sprintf("已挂载 %s (%s/%s)", drive, serverAddr, shareName), true)
-			return
-		}
-
-		backoff *= 2
-		if backoff > maxBackoff {
-			backoff = maxBackoff
-		}
-	}
-}
-
-func (m *MountManager) notifyState(text string, mounted bool) {
-	if m.OnState != nil {
-		m.OnState(text, mounted)
 	}
 }

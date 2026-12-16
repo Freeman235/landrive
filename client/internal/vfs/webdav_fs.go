@@ -1,0 +1,733 @@
+//go:build windows
+
+package vfs
+
+import (
+	"bytes"
+	"crypto/tls"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/billziss-gh/cgofuse/fuse"
+	"landrive/client/internal/config"
+)
+
+type davEntry struct {
+	name    string
+	isDir   bool
+	size    int64
+	modTime time.Time
+}
+
+type davDirCache struct {
+	entries []davEntry
+	fetched time.Time
+}
+
+type davHandle struct {
+	mu       sync.Mutex
+	relPath  string
+	writable bool
+	dirty    bool
+	tmpFile  *os.File
+	ra       *ReadAheadBuf
+}
+
+// WebDAVFS implements a pure-Go WebDAV WinFsp/FUSE filesystem compatible with Synology, QNAP, Nextcloud, AList, etc.
+type WebDAVFS struct {
+	fuse.FileSystemBase
+	readySignal
+
+	baseURL     *url.URL
+	username    string
+	password    string
+	readOnly    bool
+	readAheadKB int
+	httpClient  *http.Client
+
+	cacheMu  sync.RWMutex
+	dirCache map[string]davDirCache
+
+	hMu    sync.RWMutex
+	nextFH atomic.Uint64
+	byFH   map[uint64]*davHandle
+}
+
+func NewWebDAVFS(cfg *config.DriveConfig, readAheadKB int) (*WebDAVFS, error) {
+	rawURL := strings.TrimSpace(cfg.BaseURL)
+	if rawURL == "" {
+		return nil, fmt.Errorf("请填写 WebDAV 服务地址（例如 http://192.168.1.10:5005/）")
+	}
+	if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
+		rawURL = "http://" + rawURL
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, fmt.Errorf("WebDAV 地址格式无效: %w", err)
+	}
+	u.Path = strings.TrimRight(u.Path, "/")
+
+	tr := &http.Transport{
+		TLSClientConfig:     &tls.Config{InsecureSkipVerify: cfg.InsecureSkipVerify},
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     60 * time.Second,
+	}
+	fs := &WebDAVFS{
+		readySignal: newReadySignal(),
+		baseURL:     u,
+		username:    cfg.Username,
+		password:    cfg.GetPassword(),
+		readOnly:    cfg.ReadOnly,
+		readAheadKB: readAheadKB,
+		httpClient:  &http.Client{Transport: tr, Timeout: 60 * time.Second},
+		dirCache:    make(map[string]davDirCache),
+		byFH:        make(map[uint64]*davHandle),
+	}
+
+	// Verify connectivity & credentials via PROPFIND Depth:0 on root.
+	if _, _, err := fs.propfind("/", 0); err != nil {
+		return nil, fmt.Errorf("WebDAV 连接测试失败: %w", err)
+	}
+	return fs, nil
+}
+
+func (fs *WebDAVFS) Init() {
+	fs.signalReady()
+}
+
+func (fs *WebDAVFS) CloseBackend() {
+	fs.hMu.Lock()
+	for id, h := range fs.byFH {
+		if h.tmpFile != nil {
+			name := h.tmpFile.Name()
+			_ = h.tmpFile.Close()
+			_ = os.Remove(name)
+		}
+		delete(fs.byFH, id)
+	}
+	fs.hMu.Unlock()
+	if tr, ok := fs.httpClient.Transport.(*http.Transport); ok {
+		tr.CloseIdleConnections()
+	}
+}
+
+func (fs *WebDAVFS) targetURL(rel string) string {
+	clean := path.Clean("/" + strings.ReplaceAll(rel, `\`, "/"))
+	u := *fs.baseURL
+	if clean == "/" {
+		if u.Path == "" {
+			u.Path = "/"
+		} else {
+			u.Path = strings.TrimRight(u.Path, "/") + "/"
+		}
+		return u.String()
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + clean
+	return u.String()
+}
+
+func (fs *WebDAVFS) doReq(method, rel string, body io.Reader, headers map[string]string) (*http.Response, error) {
+	req, err := http.NewRequest(method, fs.targetURL(rel), body)
+	if err != nil {
+		return nil, err
+	}
+	if fs.username != "" || fs.password != "" {
+		req.SetBasicAuth(fs.username, fs.password)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	return fs.httpClient.Do(req)
+}
+
+type davMultistatus struct {
+	Responses []davResponse `xml:"response"`
+}
+
+type davResponse struct {
+	Href     string        `xml:"href"`
+	Propstat []davPropstat `xml:"propstat"`
+}
+
+type davPropstat struct {
+	Status string  `xml:"status"`
+	Prop   davProp `xml:"prop"`
+}
+
+type davProp struct {
+	ResourceType   davResType `xml:"resourcetype"`
+	ContentLength  string     `xml:"getcontentlength"`
+	LastModified   string     `xml:"getlastmodified"`
+	QuotaAvailable string     `xml:"quota-available-bytes"`
+	QuotaUsed      string     `xml:"quota-used-bytes"`
+}
+
+type davResType struct {
+	Collection *struct{} `xml:"collection"`
+}
+
+func (fs *WebDAVFS) propfind(rel string, depth int) ([]davEntry, *SpaceInfo, error) {
+	const body = `<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/><D:getlastmodified/><D:quota-available-bytes/><D:quota-used-bytes/></D:prop></D:propfind>`
+	resp, err := fs.doReq("PROPFIND", rel, strings.NewReader(body), map[string]string{
+		"Depth":        strconv.Itoa(depth),
+		"Content-Type": "application/xml; charset=utf-8",
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return nil, nil, os.ErrPermission
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, nil, os.ErrNotExist
+	}
+	if resp.StatusCode != http.StatusMultiStatus && resp.StatusCode != http.StatusOK {
+		return nil, nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
+	if err != nil {
+		return nil, nil, err
+	}
+	var ms davMultistatus
+	if err := xml.Unmarshal(raw, &ms); err != nil {
+		return nil, nil, err
+	}
+
+	reqParsed, _ := url.Parse(fs.targetURL(rel))
+	reqPathNorm := strings.TrimRight(reqParsed.Path, "/")
+	if reqPathNorm == "" {
+		reqPathNorm = "/"
+	}
+
+	entries := make([]davEntry, 0, len(ms.Responses))
+	var space *SpaceInfo
+
+	for _, r := range ms.Responses {
+		var okProp *davProp
+		for i := range r.Propstat {
+			if strings.Contains(r.Propstat[i].Status, "200") {
+				okProp = &r.Propstat[i].Prop
+				break
+			}
+		}
+		if okProp == nil {
+			continue
+		}
+
+		href := strings.TrimSpace(r.Href)
+		if u, err := url.Parse(href); err == nil {
+			href = u.Path
+		}
+		if dec, err := url.PathUnescape(href); err == nil {
+			href = dec
+		}
+		hrefNorm := strings.TrimRight(href, "/")
+		if hrefNorm == "" {
+			hrefNorm = "/"
+		}
+
+		if space == nil && (okProp.QuotaAvailable != "" || okProp.QuotaUsed != "") {
+			avail, _ := strconv.ParseUint(strings.TrimSpace(okProp.QuotaAvailable), 10, 64)
+			used, _ := strconv.ParseUint(strings.TrimSpace(okProp.QuotaUsed), 10, 64)
+			if avail > 0 || used > 0 {
+				space = &SpaceInfo{
+					TotalBytes: avail + used,
+					FreeBytes:  avail,
+					UsedBytes:  used,
+				}
+			}
+		}
+
+		if depth > 0 && strings.EqualFold(hrefNorm, reqPathNorm) {
+			continue
+		}
+		sz, _ := strconv.ParseInt(strings.TrimSpace(okProp.ContentLength), 10, 64)
+		var mt time.Time
+		if s := strings.TrimSpace(okProp.LastModified); s != "" {
+			if t, err := http.ParseTime(s); err == nil {
+				mt = t
+			} else if t2, err := time.Parse(time.RFC3339, s); err == nil {
+				mt = t2
+			}
+		}
+		name := path.Base(hrefNorm)
+		if hrefNorm == "/" {
+			name = "/"
+		}
+		entries = append(entries, davEntry{
+			name:    name,
+			isDir:   okProp.ResourceType.Collection != nil,
+			size:    sz,
+			modTime: mt,
+		})
+	}
+	return entries, space, nil
+}
+
+func (fs *WebDAVFS) invalidateCache(rel string) {
+	parent := path.Dir(path.Clean("/" + strings.ReplaceAll(rel, `\`, "/")))
+	fs.cacheMu.Lock()
+	delete(fs.dirCache, parent)
+	delete(fs.dirCache, path.Clean("/"+strings.ReplaceAll(rel, `\`, "/")))
+	fs.cacheMu.Unlock()
+}
+
+func (fs *WebDAVFS) listDirCached(rel string) ([]davEntry, error) {
+	clean := path.Clean("/" + strings.ReplaceAll(rel, `\`, "/"))
+	fs.cacheMu.RLock()
+	c, ok := fs.dirCache[clean]
+	fs.cacheMu.RUnlock()
+	if ok && time.Since(c.fetched) < 500*time.Millisecond {
+		return c.entries, nil
+	}
+	entries, _, err := fs.propfind(clean, 1)
+	if err != nil {
+		return nil, err
+	}
+	fs.cacheMu.Lock()
+	fs.dirCache[clean] = davDirCache{entries: entries, fetched: time.Now()}
+	fs.cacheMu.Unlock()
+	return entries, nil
+}
+
+func (fs *WebDAVFS) GetSpaceInfo() SpaceInfo {
+	_, sp, err := fs.propfind("/", 0)
+	if err != nil || sp == nil || sp.TotalBytes == 0 {
+		return SpaceInfo{Unlimited: true}
+	}
+	return *sp
+}
+
+func (fs *WebDAVFS) Statfs(p string, stat *fuse.Statfs_t) int {
+	si := fs.GetSpaceInfo()
+	const bs = 4096
+	stat.Bsize = bs
+	stat.Frsize = bs
+	if si.Unlimited {
+		stat.Blocks = 1024 * 1024 * 256
+		stat.Bfree = stat.Blocks / 2
+		stat.Bavail = stat.Bfree
+	} else {
+		stat.Blocks = si.TotalBytes / bs
+		stat.Bfree = si.FreeBytes / bs
+		stat.Bavail = si.FreeBytes / bs
+	}
+	stat.Files = 10000000
+	stat.Ffree = 9000000
+	stat.Favail = 9000000
+	stat.Namemax = 255
+	return 0
+}
+
+func (fs *WebDAVFS) Getattr(p string, stat *fuse.Stat_t, fh uint64) int {
+	if fh != ^uint64(0) && fh != 0 {
+		fs.hMu.RLock()
+		h, ok := fs.byFH[fh]
+		fs.hMu.RUnlock()
+		if ok && h.tmpFile != nil {
+			h.mu.Lock()
+			fi, err := h.tmpFile.Stat()
+			h.mu.Unlock()
+			if err == nil {
+				fillPosixStat(stat, false, fi.Size(), fi.ModTime(), fs.readOnly)
+				return 0
+			}
+		}
+	}
+
+	clean := path.Clean("/" + strings.ReplaceAll(p, `\`, "/"))
+	if clean == "/" {
+		fillPosixStat(stat, true, 0, time.Now(), fs.readOnly)
+		return 0
+	}
+
+	// Fast lookup in parent cached directory listing
+	parent := path.Dir(clean)
+	base := path.Base(clean)
+	if entries, err := fs.listDirCached(parent); err == nil {
+		for _, e := range entries {
+			if strings.EqualFold(e.name, base) {
+				fillPosixStat(stat, e.isDir, e.size, e.modTime, fs.readOnly)
+				return 0
+			}
+		}
+		return -fuse.ENOENT
+	}
+
+	entries, _, err := fs.propfind(clean, 0)
+	if err != nil {
+		return mapOSFileErr(err)
+	}
+	if len(entries) == 0 {
+		return -fuse.ENOENT
+	}
+	fillPosixStat(stat, entries[0].isDir, entries[0].size, entries[0].modTime, fs.readOnly)
+	return 0
+}
+
+func (fs *WebDAVFS) Opendir(p string) (int, uint64) {
+	var st fuse.Stat_t
+	rc := fs.Getattr(p, &st, ^uint64(0))
+	if rc != 0 {
+		return rc, ^uint64(0)
+	}
+	if (st.Mode & fuse.S_IFMT) != fuse.S_IFDIR {
+		return -fuse.ENOTDIR, ^uint64(0)
+	}
+	return 0, 0
+}
+
+func (fs *WebDAVFS) Readdir(p string, fill func(name string, stat *fuse.Stat_t, ofst int64) bool, ofst int64, fh uint64) int {
+	fill(".", nil, 0)
+	fill("..", nil, 0)
+	entries, err := fs.listDirCached(p)
+	if err != nil {
+		return mapOSFileErr(err)
+	}
+	for _, e := range entries {
+		var st fuse.Stat_t
+		fillPosixStat(&st, e.isDir, e.size, e.modTime, fs.readOnly)
+		if !fill(e.name, &st, 0) {
+			return 0
+		}
+	}
+	return 0
+}
+
+func (fs *WebDAVFS) Releasedir(p string, fh uint64) int { return 0 }
+
+func (fs *WebDAVFS) Mkdir(p string, mode uint32) int {
+	if fs.readOnly {
+		return -fuse.EROFS
+	}
+	resp, err := fs.doReq("MKCOL", p, nil, nil)
+	if err != nil {
+		return -fuse.EIO
+	}
+	resp.Body.Close()
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		fs.invalidateCache(p)
+		return 0
+	}
+	if resp.StatusCode == http.StatusMethodNotAllowed {
+		return -fuse.EEXIST
+	}
+	return -fuse.EIO
+}
+
+func (fs *WebDAVFS) Rmdir(p string) int {
+	return fs.Unlink(p)
+}
+
+func (fs *WebDAVFS) Create(p string, flags int, mode uint32) (int, uint64) {
+	if fs.readOnly {
+		return -fuse.EROFS, ^uint64(0)
+	}
+	resp, err := fs.doReq("PUT", p, bytes.NewReader(nil), map[string]string{"Content-Length": "0"})
+	if err != nil {
+		return -fuse.EIO, ^uint64(0)
+	}
+	resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return -fuse.EIO, ^uint64(0)
+	}
+	fs.invalidateCache(p)
+	return fs.openCommon(p, flags|fuse.O_RDWR)
+}
+
+func (fs *WebDAVFS) Open(p string, flags int) (int, uint64) {
+	return fs.openCommon(p, flags)
+}
+
+func (fs *WebDAVFS) openCommon(p string, flags int) (int, uint64) {
+	acc := flags & fuse.O_ACCMODE
+	writable := acc == fuse.O_WRONLY || acc == fuse.O_RDWR || (flags&fuse.O_TRUNC) != 0
+	if fs.readOnly && writable {
+		return -fuse.EROFS, ^uint64(0)
+	}
+
+	h := &davHandle{
+		relPath:  path.Clean("/" + strings.ReplaceAll(p, `\`, "/")),
+		writable: writable,
+		ra:       NewReadAheadBuf(fs.readAheadKB),
+	}
+	if (flags & fuse.O_TRUNC) != 0 {
+		if err := fs.ensureTmpFile(h, true); err != nil {
+			return -fuse.EIO, ^uint64(0)
+		}
+		h.dirty = true
+	}
+
+	fh := fs.nextFH.Add(1)
+	fs.hMu.Lock()
+	fs.byFH[fh] = h
+	fs.hMu.Unlock()
+	return 0, fh
+}
+
+func (fs *WebDAVFS) ensureTmpFile(h *davHandle, empty bool) error {
+	if h.tmpFile != nil {
+		return nil
+	}
+	tmp, err := os.CreateTemp("", "landrive-dav-*.tmp")
+	if err != nil {
+		return err
+	}
+	if !empty {
+		resp, err := fs.doReq("GET", h.relPath, nil, nil)
+		if err == nil {
+			if resp.StatusCode == http.StatusOK {
+				_, _ = io.Copy(tmp, resp.Body)
+			}
+			resp.Body.Close()
+		}
+	}
+	h.tmpFile = tmp
+	return nil
+}
+
+func (fs *WebDAVFS) uploadTmp(h *davHandle) error {
+	if h.tmpFile == nil || !h.dirty {
+		return nil
+	}
+	if _, err := h.tmpFile.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	fi, err := h.tmpFile.Stat()
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest("PUT", fs.targetURL(h.relPath), h.tmpFile)
+	if err != nil {
+		return err
+	}
+	req.ContentLength = fi.Size()
+	if fs.username != "" || fs.password != "" {
+		req.SetBasicAuth(fs.username, fs.password)
+	}
+	resp, err := fs.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("WebDAV PUT failed HTTP %d", resp.StatusCode)
+	}
+	h.dirty = false
+	fs.invalidateCache(h.relPath)
+	return nil
+}
+
+func (fs *WebDAVFS) Read(p string, buff []byte, ofst int64, fh uint64) int {
+	fs.hMu.RLock()
+	h, ok := fs.byFH[fh]
+	fs.hMu.RUnlock()
+	if !ok {
+		return -fuse.EBADF
+	}
+
+	h.mu.Lock()
+	if h.tmpFile != nil {
+		n, err := h.tmpFile.ReadAt(buff, ofst)
+		h.mu.Unlock()
+		if err != nil && err != io.EOF {
+			return -fuse.EIO
+		}
+		return n
+	}
+	h.mu.Unlock()
+
+	return h.ra.Read(buff, ofst, func(dst []byte, off int64) (int, int) {
+		end := off + int64(len(dst)) - 1
+		resp, err := fs.doReq("GET", h.relPath, nil, map[string]string{
+			"Range": fmt.Sprintf("bytes=%d-%d", off, end),
+		})
+		if err != nil {
+			return 0, -fuse.EIO
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+			return 0, 0
+		}
+		if resp.StatusCode == http.StatusNotFound {
+			return 0, -fuse.ENOENT
+		}
+		if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+			return 0, -fuse.EIO
+		}
+		if resp.StatusCode == http.StatusOK && off > 0 {
+			if _, err := io.CopyN(io.Discard, resp.Body, off); err != nil {
+				if err == io.EOF {
+					return 0, 0
+				}
+				return 0, -fuse.EIO
+			}
+		}
+		n, err := io.ReadFull(resp.Body, dst)
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			return n, 0
+		}
+		if err != nil {
+			return 0, -fuse.EIO
+		}
+		return n, 0
+	})
+}
+
+func (fs *WebDAVFS) Write(p string, buff []byte, ofst int64, fh uint64) int {
+	if fs.readOnly {
+		return -fuse.EROFS
+	}
+	fs.hMu.RLock()
+	h, ok := fs.byFH[fh]
+	fs.hMu.RUnlock()
+	if !ok {
+		return -fuse.EBADF
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := fs.ensureTmpFile(h, false); err != nil {
+		return -fuse.EIO
+	}
+	n, err := h.tmpFile.WriteAt(buff, ofst)
+	if err != nil {
+		return -fuse.EIO
+	}
+	h.dirty = true
+	h.ra.Invalidate()
+	return n
+}
+
+func (fs *WebDAVFS) Flush(p string, fh uint64) int {
+	fs.hMu.RLock()
+	h, ok := fs.byFH[fh]
+	fs.hMu.RUnlock()
+	if !ok {
+		return 0
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := fs.uploadTmp(h); err != nil {
+		return -fuse.EIO
+	}
+	return 0
+}
+
+func (fs *WebDAVFS) Fsync(p string, datasync bool, fh uint64) int {
+	return fs.Flush(p, fh)
+}
+
+func (fs *WebDAVFS) Release(p string, fh uint64) int {
+	fs.hMu.Lock()
+	h, ok := fs.byFH[fh]
+	if ok {
+		delete(fs.byFH, fh)
+	}
+	fs.hMu.Unlock()
+	if ok {
+		h.mu.Lock()
+		_ = fs.uploadTmp(h)
+		if h.tmpFile != nil {
+			name := h.tmpFile.Name()
+			_ = h.tmpFile.Close()
+			_ = os.Remove(name)
+		}
+		h.mu.Unlock()
+	}
+	return 0
+}
+
+func (fs *WebDAVFS) Truncate(p string, size int64, fh uint64) int {
+	if fs.readOnly {
+		return -fuse.EROFS
+	}
+	if fh != ^uint64(0) && fh != 0 {
+		fs.hMu.RLock()
+		h, ok := fs.byFH[fh]
+		fs.hMu.RUnlock()
+		if ok {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			if err := fs.ensureTmpFile(h, size == 0); err != nil {
+				return -fuse.EIO
+			}
+			if err := h.tmpFile.Truncate(size); err != nil {
+				return -fuse.EIO
+			}
+			h.dirty = true
+			return 0
+		}
+	}
+	if size == 0 {
+		resp, err := fs.doReq("PUT", p, bytes.NewReader(nil), map[string]string{"Content-Length": "0"})
+		if err != nil {
+			return -fuse.EIO
+		}
+		resp.Body.Close()
+		fs.invalidateCache(p)
+		return 0
+	}
+	return 0
+}
+
+func (fs *WebDAVFS) Rename(oldp, newp string) int {
+	if fs.readOnly {
+		return -fuse.EROFS
+	}
+	resp, err := fs.doReq("MOVE", oldp, nil, map[string]string{
+		"Destination": fs.targetURL(newp),
+		"Overwrite":   "T",
+	})
+	if err != nil {
+		return -fuse.EIO
+	}
+	resp.Body.Close()
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		fs.invalidateCache(oldp)
+		fs.invalidateCache(newp)
+		return 0
+	}
+	return -fuse.EIO
+}
+
+func (fs *WebDAVFS) Unlink(p string) int {
+	if fs.readOnly {
+		return -fuse.EROFS
+	}
+	resp, err := fs.doReq("DELETE", p, nil, nil)
+	if err != nil {
+		return -fuse.EIO
+	}
+	resp.Body.Close()
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 || resp.StatusCode == http.StatusNotFound {
+		fs.invalidateCache(p)
+		return 0
+	}
+	return -fuse.EIO
+}
+
+func (fs *WebDAVFS) Access(p string, mask uint32) int {
+	if fs.readOnly && (mask&02) != 0 {
+		return -fuse.EROFS
+	}
+	return 0
+}
+func (fs *WebDAVFS) Chmod(p string, mode uint32) int            { return 0 }
+func (fs *WebDAVFS) Chown(p string, uid uint32, gid uint32) int { return 0 }
+func (fs *WebDAVFS) Chflags(p string, flags uint32) int         { return 0 }
+func (fs *WebDAVFS) Utimens(p string, tmsp []fuse.Timespec) int { return 0 }
+func (fs *WebDAVFS) Setcrtime(p string, tmsp fuse.Timespec) int { return 0 }
