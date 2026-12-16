@@ -752,14 +752,21 @@
               <input id="optReadAhead" type="number" min="0" max="2048" step="64" />
               <div style="font-size:11.5px;color:#6b7280;margin-top:3px;">随机读（如 PPT/ZIP 跳转）精确按 64KB 块拉取消除读放大，连续顺序读自动合并大块跑满带宽。</div>
             </div>
+            <div class="field">
+              <label>单盘内存读缓存上限（MB，推荐 128，填 0 关闭）</label>
+              <input id="optCacheMB" type="number" min="0" max="2048" step="32" />
+              <div style="font-size:11.5px;color:#6b7280;margin-top:3px;">L1 热内存缓存，毫秒级响应当前正在打开的 PPT/图片。</div>
+            </div>
+            <div class="field">
+              <label>本地 SSD 持久化磁盘缓存上限（MB，默认 1024 = 1GB，填 0 关闭）</label>
+              <input id="optDiskCacheMB" type="number" min="0" max="20480" step="256" />
+              <div style="font-size:11.5px;color:#6b7280;margin-top:3px;">L2 持久化缓存，重启电脑/重连磁盘不丢失；按修改时间与大小强校验，远端改动自动更新。</div>
+            </div>
             <div class="field form-full">
-              <label>单盘跨句柄共享读缓存上限（MB，推荐 128，填 0 关闭）</label>
-              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-                <input id="optCacheMB" type="number" min="0" max="2048" step="32" style="width:160px;" />
-                <button class="btn btn-outline btn-sm" onclick="clearClientCache()">立即清空内存缓存</button>
-                <span id="cacheStatsText" style="font-size:12px;color:#6b7280;">缓存统计加载中...</span>
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:2px;">
+                <button class="btn btn-outline btn-sm" onclick="clearClientCache()">立即清空内存 + 本地 SSD 缓存</button>
               </div>
-              <div style="font-size:11.5px;color:#6b7280;margin-top:3px;">按文件修改时间与大小强校验，资源管理器/杀毒扫描/PowerPoint 复用同一份 64KB 分片缓存，别人改过的文件会自动重新拉取最新版。</div>
+              <div id="cacheStatsText" style="font-size:12px;color:#6b7280;margin-top:6px;line-height:1.7;">缓存统计加载中...</div>
             </div>
           </div>
           <div style="margin-top:16px;">
@@ -783,7 +790,7 @@
             <div class="proto-badge proto-landrive" style="width:56px;height:56px;border-radius:14px;font-size:15px;">LD</div>
             <div>
               <h2 style="font-size:18px;margin-bottom:2px;">LanDrive 多协议安全网络磁盘客户端</h2>
-              <div style="color:#6b7280;font-size:13px;">版本 v2.0.2 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
+              <div style="color:#6b7280;font-size:13px;">版本 v2.0.3 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
             </div>
           </div>
           <div style="font-size:13px;line-height:1.85;color:#374151;">
@@ -949,6 +956,7 @@ let state = {
   winfsp: {},
   options: {},
   cacheStats: {},
+  diskCacheStats: {},
   modalProto: 'landrive',
   modalSMBShares: [], // [{share_name, alias, checked}]
 };
@@ -1024,6 +1032,7 @@ async function refreshBootstrap() {
     state.winfsp = d.winfsp || {};
     state.options = d.options || {};
     state.cacheStats = d.cache_stats || {};
+    state.diskCacheStats = d.disk_cache_stats || {};
     renderDrives();
     renderStatusBar();
     renderUploads();
@@ -1145,6 +1154,9 @@ function renderDrives() {
           <button class="btn-icon" title="打开文件夹" ${d.connected ? '' : 'disabled style="opacity:0.35;cursor:default;"'} onclick="openDriveFolder('${d.drive_letter}')">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
           </button>
+          <button class="btn-icon" title="重命名磁盘卷标" onclick="renameDrive('${d.id}')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+          </button>
           <button class="btn-icon" title="编辑设置" onclick="openDriveModal('${d.id}')">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           </button>
@@ -1192,6 +1204,21 @@ async function changeDriveLetter(id, letter) {
     renderDrives(); renderStatusBar();
     toast('盘符已切换至 ' + letter);
   } catch (e) { toast('切换盘符失败: ' + e.message); refreshBootstrap(); }
+}
+
+async function renameDrive(id) {
+  const cur = state.drives.find(x => x.id === id);
+  const oldName = cur ? cur.name : '';
+  const next = prompt('请输入新的磁盘名称（将直接作为资源管理器中的盘符卷标显示）：', oldName);
+  if (next === null) return;
+  const trimmed = next.trim();
+  if (!trimmed || trimmed === oldName) return;
+  try {
+    const r = await api('/api/drives/rename', { method: 'POST', body: JSON.stringify({ id, name: trimmed }) });
+    state.drives = r.drives || state.drives;
+    renderDrives(); renderStatusBar();
+    toast('磁盘已重命名为「' + trimmed + '」');
+  } catch (e) { toast('重命名失败: ' + e.message); refreshBootstrap(); }
 }
 
 async function moveDrive(id, delta) {
@@ -1671,8 +1698,10 @@ async function refreshOptionsView() {
       file_info_timeout_ms: d.file_info_timeout_ms,
       read_ahead_kb: d.read_ahead_kb,
       cache_size_mb: d.cache_size_mb,
+      disk_cache_mb: d.disk_cache_mb,
     };
     state.cacheStats = d.cache_stats || {};
+    state.diskCacheStats = d.disk_cache_stats || {};
     state.winfsp = d.winfsp || state.winfsp;
   } catch (_) {}
   renderOptions();
@@ -1680,11 +1709,15 @@ async function refreshOptionsView() {
 
 function renderCacheStats() {
   const cs = state.cacheStats || {};
+  const ds = state.diskCacheStats || {};
   const el = document.getElementById('cacheStatsText');
   if (!el) return;
   const totalReq = Number(cs.hit_count || 0) + Number(cs.miss_count || 0);
   const rate = totalReq > 0 ? ((Number(cs.hit_count || 0) / totalReq) * 100).toFixed(1) + '%' : '-';
-  el.textContent = `当前已用 ${fmtBytes(cs.used_bytes || 0)} / ${fmtBytes(cs.max_bytes || 0)} · 分片 ${cs.block_count || 0} 块 · 命中率 ${rate}（命中 ${cs.hit_count || 0} / 未中 ${cs.miss_count || 0}）`;
+  const ssdLine = ds.enabled
+    ? `本地 SSD 缓存：已用 ${fmtBytes(ds.used_bytes || 0)} / ${fmtBytes(ds.max_bytes || 0)} · 分片文件 ${ds.file_count || 0} 个 · SSD 命中 ${ds.hit_count || 0} 次（路径：${esc(ds.dir || '')}）`
+    : '本地 SSD 缓存：已关闭';
+  el.innerHTML = `<div>内存缓存：已用 ${fmtBytes(cs.used_bytes || 0)} / ${fmtBytes(cs.max_bytes || 0)} · 分片 ${cs.block_count || 0} 块 · 总命中率 ${rate}（命中 ${cs.hit_count || 0} / 未中 ${cs.miss_count || 0}）</div><div>${ssdLine}</div>`;
 }
 
 function renderOptions() {
@@ -1694,6 +1727,7 @@ function renderOptions() {
   document.getElementById('optTimeout').value = o.file_info_timeout_ms ?? 1500;
   document.getElementById('optReadAhead').value = o.read_ahead_kb ?? 256;
   document.getElementById('optCacheMB').value = o.cache_size_mb ?? 128;
+  document.getElementById('optDiskCacheMB').value = o.disk_cache_mb ?? 1024;
   renderCacheStats();
 
   const w = state.winfsp || {};
@@ -1712,18 +1746,22 @@ async function saveOptions() {
     file_info_timeout_ms: Number(document.getElementById('optTimeout').value || 0),
     read_ahead_kb: Number(document.getElementById('optReadAhead').value || 0),
     cache_size_mb: Number(document.getElementById('optCacheMB').value || 0),
+    disk_cache_mb: Number(document.getElementById('optDiskCacheMB').value || 0),
   };
-  await api('/api/options', { method: 'POST', body: JSON.stringify(body) });
+  const r = await api('/api/options', { method: 'POST', body: JSON.stringify(body) });
   state.options = body;
-  toast('选项已保存（新连接磁盘生效）');
+  if (r.disk_cache_stats) state.diskCacheStats = r.disk_cache_stats;
+  renderCacheStats();
+  toast('选项已保存（本地 SSD 缓存即时生效，内存与超时新连接生效）');
 }
 
 async function clearClientCache() {
   try {
     const r = await api('/api/cache/clear', { method: 'POST' });
     state.cacheStats = r.cache_stats || {};
+    state.diskCacheStats = r.disk_cache_stats || {};
     renderCacheStats();
-    toast('已清空全部已挂载磁盘的内存读缓存与元数据缓存');
+    toast('已清空全部内存缓存与本地 SSD 磁盘缓存');
   } catch (e) { toast('清空失败: ' + e.message); }
 }
 
