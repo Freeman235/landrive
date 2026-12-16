@@ -19,10 +19,20 @@ func main() {
 	minimized := flag.Bool("minimized", false, "start silently in system tray")
 	cliMode := flag.Bool("cli", false, "run headless CLI mode without GUI/tray")
 	unmountOnly := flag.Bool("unmount-exit", false, "helper flag for installer clean exit")
+	noDeelevate := flag.Bool("no-deelevate", false, "do not automatically drop UAC elevation")
 	flag.Parse()
 
 	if *unmountOnly {
 		return
+	}
+
+	// CRITICAL FIX for "mounted drive invisible in File Explorer until reboot":
+	// When launched elevated (e.g. right after an Admin installer), WinFsp mounts drives in the Admin LUID
+	// which standard File Explorer cannot see. Automatically hand off to a non-elevated desktop shell token.
+	if !*cliMode && !*noDeelevate && vfs.IsProcessElevated() {
+		if vfs.TryRelaunchNonElevated(os.Args[1:]...) {
+			return
+		}
 	}
 
 	// Ensure WinFsp DLL search directory is registered immediately so mounting works right after installation without reboot.

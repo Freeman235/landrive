@@ -167,9 +167,20 @@ func mountFuseHost(fsImpl MountableFS, driveLetter, volName string, fileInfoTime
 	case mErr := <-mountErrCh:
 		return nil, mErr
 	case <-fsImpl.ReadyChan():
-		// Give Windows kernel object manager a brief beat to register the DosDevice symlink, then notify Explorer.
-		time.Sleep(150 * time.Millisecond)
+		// Wait until the kernel DosDevice symlink is genuinely reachable before broadcasting to Explorer.
+		rootPath := driveLetter + `\`
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(rootPath); err == nil {
+				break
+			}
+			time.Sleep(80 * time.Millisecond)
+		}
 		NotifyExplorerDriveAdded(driveLetter)
+		go func(dl string) {
+			time.Sleep(500 * time.Millisecond)
+			NotifyExplorerDriveAdded(dl)
+		}(driveLetter)
 		return host, nil
 	case <-time.After(12 * time.Second):
 		_ = host.Unmount()

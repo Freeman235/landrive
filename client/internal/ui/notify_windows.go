@@ -98,6 +98,15 @@ func FindRecentConflict(relPath string) (protocol.LockConflictNotifyPush, bool) 
 	return protocol.LockConflictNotifyPush{}, false
 }
 
+// ListRecentConflicts returns recent lock conflict notifications received by this client.
+func ListRecentConflicts() []protocol.LockConflictNotifyPush {
+	conflictLogMu.Lock()
+	defer conflictLogMu.Unlock()
+	out := make([]protocol.LockConflictNotifyPush, len(recentConflicts))
+	copy(out, recentConflicts)
+	return out
+}
+
 // ShowLockConflictBalloon formats bidirectional conflict notices and queues a native Shell_NotifyIconW balloon.
 func ShowLockConflictBalloon(currentUser string, ev protocol.LockConflictNotifyPush) {
 	RecordConflict(ev)

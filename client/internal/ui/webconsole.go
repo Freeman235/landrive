@@ -115,6 +115,7 @@ func NewWebConsole(cfg *config.ClientConfig, mgr *vfs.DriveManager, uploader *up
 	}
 	fileSrv := http.FileServer(http.FS(sub))
 	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
 		if r.URL.Path == "/" && r.URL.Query().Get("token") == wc.token {
 			http.SetCookie(w, &http.Cookie{
 				Name:     "ld_ui_token",
@@ -446,20 +447,47 @@ func (wc *WebConsole) handleSMBProbe(w http.ResponseWriter, r *http.Request) {
 func (wc *WebConsole) handleLocks(w http.ResponseWriter, r *http.Request) {
 	driveID := r.URL.Query().Get("drive_id")
 	relPath := r.URL.Query().Get("rel_path")
+	recent := ListRecentConflicts()
 	if driveID == "" {
-		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "请选择一个已连接的 LanDrive 磁盘"})
+		writeJSONResp(w, http.StatusOK, map[string]interface{}{
+			"handles":          []protocol.LockHandleInfo{},
+			"network_locks":    []protocol.LockHandleInfo{},
+			"host_locks":       []protocol.HostLockInfo{},
+			"recent_conflicts": recent,
+		})
 		return
 	}
 	resp, err := wc.mgr.ListLanDriveLocks(driveID, relPath)
 	if err != nil {
-		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{
+			"error":            err.Error(),
+			"recent_conflicts": recent,
+		})
 		return
 	}
 	if resp.Code != protocol.ErrOK {
-		writeJSONResp(w, http.StatusForbidden, map[string]interface{}{"error": resp.Message, "code": resp.Code})
+		writeJSONResp(w, http.StatusForbidden, map[string]interface{}{
+			"error":            resp.Message,
+			"code":             resp.Code,
+			"recent_conflicts": recent,
+		})
 		return
 	}
-	writeJSONResp(w, http.StatusOK, resp)
+	handles := resp.Handles
+	if handles == nil {
+		handles = []protocol.LockHandleInfo{}
+	}
+	hostLocks := resp.HostLocks
+	if hostLocks == nil {
+		hostLocks = []protocol.HostLockInfo{}
+	}
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{
+		"code":             resp.Code,
+		"handles":          handles,
+		"network_locks":    handles,
+		"host_locks":       hostLocks,
+		"recent_conflicts": recent,
+	})
 }
 
 func (wc *WebConsole) handleForceUnlock(w http.ResponseWriter, r *http.Request) {

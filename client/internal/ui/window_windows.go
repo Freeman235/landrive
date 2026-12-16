@@ -16,18 +16,41 @@ import (
 
 var (
 	modDwmapi               = windows.NewLazySystemDLL("dwmapi.dll")
+	modGdi32UI              = windows.NewLazySystemDLL("gdi32.dll")
 	procDwmSetWindowAttr    = modDwmapi.NewProc("DwmSetWindowAttribute")
 	procShowWindowUI        = modUser32.NewProc("ShowWindow")
 	procSetForegroundWinUI  = modUser32.NewProc("SetForegroundWindow")
 	procIsIconicUI          = modUser32.NewProc("IsIconic")
 	procSendMessageUI       = modUser32.NewProc("SendMessageW")
+	procSetWindowPosUI      = modUser32.NewProc("SetWindowPos")
+	procGetDpiForWindowUI   = modUser32.NewProc("GetDpiForWindow")
+	procGetDCUI             = modUser32.NewProc("GetDC")
+	procReleaseDCUI         = modUser32.NewProc("ReleaseDC")
+	procMonitorFromWindowUI = modUser32.NewProc("MonitorFromWindow")
+	procGetMonitorInfoWUI   = modUser32.NewProc("GetMonitorInfoW")
+	procGetDeviceCapsUI     = modGdi32UI.NewProc("GetDeviceCaps")
 )
 
 const (
-	swShow    = 5
-	swRestore = 9
-	wmSetIcon = 0x0080
+	swShow                  = 5
+	swRestore               = 9
+	wmSetIcon               = 0x0080
+	swpNoZOrder             = 0x0004
+	swpNoActivate           = 0x0010
+	logPixelsX              = 88
+	monitorDefaultToNearest = 2
 )
+
+type winRect struct {
+	Left, Top, Right, Bottom int32
+}
+
+type monitorInfo struct {
+	cbSize    uint32
+	rcMonitor winRect
+	rcWork    winRect
+	dwFlags   uint32
+}
 
 // AppWindow manages the native desktop UI window (WebView2 on Win10/11, automatic browser fallback on Win7).
 type AppWindow struct {
@@ -75,14 +98,19 @@ func (aw *AppWindow) runWebViewOrFallback(targetURL string) {
 	dataPath := filepath.Join(os.Getenv("LOCALAPPDATA"), "LanDrive", "WebView2")
 	_ = os.MkdirAll(dataPath, 0700)
 
+	// Pre-compute DPI-scaled physical window size because go-webview2 passes raw physical pixels on PerMonitorV2 displays.
+	initScale := getSystemDPIScale()
+	initW := uint(float64(1180) * initScale)
+	initH := uint(float64(740) * initScale)
+
 	w := webview2.NewWithOptions(webview2.WebViewOptions{
 		Debug:     false,
 		AutoFocus: true,
 		DataPath:  dataPath,
 		WindowOptions: webview2.WindowOptions{
 			Title:  "LanDrive",
-			Width:  1120,
-			Height: 720,
+			Width:  initW,
+			Height: initH,
 			Center: true,
 		},
 	})
@@ -103,8 +131,7 @@ func (aw *AppWindow) runWebViewOrFallback(targetURL string) {
 	aw.mu.Unlock()
 
 	applyDarkTitlebarAndIcon(hwnd)
-	w.SetSize(1120, 720, webview2.HintNone)
-	w.SetSize(920, 580, webview2.HintMin)
+	applyDPIScaledBounds(w, hwnd)
 	w.Navigate(targetURL)
 	w.Run()
 	w.Destroy()
@@ -113,6 +140,79 @@ func (aw *AppWindow) runWebViewOrFallback(targetURL string) {
 	aw.open = false
 	aw.hwnd = 0
 	aw.mu.Unlock()
+}
+
+func getSystemDPIScale() float64 {
+	dc, _, _ := procGetDCUI.Call(0)
+	if dc == 0 {
+		return 1.0
+	}
+	defer procReleaseDCUI.Call(0, dc)
+	dpi, _, _ := procGetDeviceCapsUI.Call(dc, logPixelsX)
+	if dpi < 96 {
+		return 1.0
+	}
+	return float64(dpi) / 96.0
+}
+
+func getWindowDPIScale(hwnd uintptr) float64 {
+	if hwnd != 0 && procGetDpiForWindowUI.Find() == nil {
+		dpi, _, _ := procGetDpiForWindowUI.Call(hwnd)
+		if dpi >= 96 {
+			return float64(dpi) / 96.0
+		}
+	}
+	return getSystemDPIScale()
+}
+
+func applyDPIScaledBounds(w webview2.WebView, hwnd uintptr) {
+	scale := getWindowDPIScale(hwnd)
+	targetW := int(float64(1180) * scale)
+	targetH := int(float64(740) * scale)
+	minW := int(float64(940) * scale)
+	minH := int(float64(580) * scale)
+
+	// Clamp cleanly to the active monitor's work area (minus taskbar) and center on screen.
+	var work winRect
+	hasWork := false
+	if hwnd != 0 {
+		mon, _, _ := procMonitorFromWindowUI.Call(hwnd, monitorDefaultToNearest)
+		if mon != 0 {
+			var mi monitorInfo
+			mi.cbSize = uint32(unsafe.Sizeof(mi))
+			if r, _, _ := procGetMonitorInfoWUI.Call(mon, uintptr(unsafe.Pointer(&mi))); r != 0 {
+				work = mi.rcWork
+				hasWork = true
+			}
+		}
+	}
+	if hasWork {
+		workW := int(work.Right - work.Left)
+		workH := int(work.Bottom - work.Top)
+		maxW := int(float64(workW) * 0.94)
+		maxH := int(float64(workH) * 0.94)
+		if targetW > maxW && maxW > 400 {
+			targetW = maxW
+		}
+		if targetH > maxH && maxH > 320 {
+			targetH = maxH
+		}
+		if minW > targetW {
+			minW = targetW
+		}
+		if minH > targetH {
+			minH = targetH
+		}
+	}
+
+	w.SetSize(minW, minH, webview2.HintMin)
+	w.SetSize(targetW, targetH, webview2.HintNone)
+
+	if hasWork && hwnd != 0 {
+		x := int(work.Left) + (int(work.Right-work.Left)-targetW)/2
+		y := int(work.Top) + (int(work.Bottom-work.Top)-targetH)/2
+		procSetWindowPosUI.Call(hwnd, 0, uintptr(x), uintptr(y), uintptr(targetW), uintptr(targetH), swpNoZOrder|swpNoActivate)
+	}
 }
 
 func applyDarkTitlebarAndIcon(hwnd uintptr) {

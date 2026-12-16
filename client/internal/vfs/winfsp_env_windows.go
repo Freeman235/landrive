@@ -13,30 +13,40 @@ import (
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
-	"golang.org/x/sys/windows/svc/mgr"
 )
 
 var (
-	modKernel32VFS       = windows.NewLazySystemDLL("kernel32.dll")
-	modShell32VFS        = windows.NewLazySystemDLL("shell32.dll")
-	modUser32VFS         = windows.NewLazySystemDLL("user32.dll")
-	procSetDllDirW       = modKernel32VFS.NewProc("SetDllDirectoryW")
-	procGetLogicalDrives = modKernel32VFS.NewProc("GetLogicalDrives")
-	procSHChangeNotify   = modShell32VFS.NewProc("SHChangeNotify")
-	procSendNotifyMsgW   = modUser32VFS.NewProc("SendNotifyMessageW")
+	modKernel32VFS            = windows.NewLazySystemDLL("kernel32.dll")
+	modShell32VFS             = windows.NewLazySystemDLL("shell32.dll")
+	modUser32VFS              = windows.NewLazySystemDLL("user32.dll")
+	modAdvapi32VFS            = windows.NewLazySystemDLL("advapi32.dll")
+	modOle32VFS               = windows.NewLazySystemDLL("ole32.dll")
+	procSetDllDirW            = modKernel32VFS.NewProc("SetDllDirectoryW")
+	procGetLogicalDrives      = modKernel32VFS.NewProc("GetLogicalDrives")
+	procSHChangeNotify        = modShell32VFS.NewProc("SHChangeNotify")
+	procSHGetSpecialFolderLoc = modShell32VFS.NewProc("SHGetSpecialFolderLocation")
+	procCoTaskMemFree         = modOle32VFS.NewProc("CoTaskMemFree")
+	procSendMessageTimeoutW   = modUser32VFS.NewProc("SendMessageTimeoutW")
+	procGetShellWindow        = modUser32VFS.NewProc("GetShellWindow")
+	procGetWindowThreadPID    = modUser32VFS.NewProc("GetWindowThreadProcessId")
+	procCreateProcessWithTokW = modAdvapi32VFS.NewProc("CreateProcessWithTokenW")
 )
 
 const (
 	shcneDriveAdd     = 0x00000100
 	shcneDriveRemoved = 0x00000080
+	shcneUpdateDir    = 0x00001000
+	shcnfIdList       = 0x0000
 	shcnfPathW        = 0x0005
 	shcnfFlush        = 0x1000
+	csidlDrives       = 0x0011
 
 	hwndBroadcast    = 0xFFFF
 	wmDeviceChange   = 0x0219
 	dbtDeviceArrival = 0x8000
 	dbtDeviceRemove  = 0x8004
 	dbtDevTypVolume  = 0x00000002
+	smtoAbortIfHung  = 0x0002
 )
 
 type devBroadcastVolume struct {
@@ -91,16 +101,32 @@ func FindWinFspBinDir() string {
 	return ""
 }
 
+func findWinFspDriverServiceName() string {
+	regPaths := []string{`SOFTWARE\WOW6432Node\WinFsp`, `SOFTWARE\WinFsp`}
+	for _, rp := range regPaths {
+		if k, err := registry.OpenKey(registry.LOCAL_MACHINE, rp, registry.QUERY_VALUE); err == nil {
+			sxs, _, err2 := k.GetStringValue("SxsDir")
+			k.Close()
+			if err2 == nil && sxs != "" {
+				base := filepath.Base(strings.TrimRight(sxs, `\/`))
+				if strings.HasPrefix(strings.ToLower(base), "sxs.") {
+					return "WinFsp+" + base[4:]
+				}
+			}
+		}
+	}
+	return "WinFsp"
+}
+
 // EnsureWinFspEnv prepares DLL search path and checks WinFsp driver/service readiness so mounting works immediately without reboot.
 func EnsureWinFspEnv() WinFspStatus {
 	st := WinFspStatus{
-		IsElevated: isCurrentProcessElevated(),
+		IsElevated: IsProcessElevated(),
 	}
 	binDir := FindWinFspBinDir()
 	if binDir != "" {
 		st.Installed = true
 		st.DLLPath = filepath.Join(binDir, "winfsp-x64.dll")
-		// Register WinFsp bin directory dynamically so newly installed WinFsp works without restarting PC or Explorer.
 		if ptr, err := windows.UTF16PtrFromString(binDir); err == nil {
 			procSetDllDirW.Call(uintptr(unsafe.Pointer(ptr)))
 		}
@@ -111,7 +137,11 @@ func EnsureWinFspEnv() WinFspStatus {
 	}
 
 	st.ServiceState = queryServiceState("WinFsp.Launcher")
-	st.DriverState = queryServiceState("WinFsp")
+	drvName := findWinFspDriverServiceName()
+	st.DriverState = queryServiceState(drvName)
+	if st.DriverState == "NOT_INSTALLED" && drvName != "WinFsp" {
+		st.DriverState = queryServiceState("WinFsp")
+	}
 
 	if st.Installed {
 		st.Ready = true
@@ -131,7 +161,8 @@ func EnsureWinFspEnv() WinFspStatus {
 // RepairWinFspService attempts to start WinFsp.Launcher and WinFsp kernel driver services without rebooting.
 func RepairWinFspService() (WinFspStatus, error) {
 	scPath := filepath.Join(os.Getenv("SystemRoot"), "System32", "sc.exe")
-	for _, svcName := range []string{"WinFsp", "WinFsp.Launcher"} {
+	drvName := findWinFspDriverServiceName()
+	for _, svcName := range []string{drvName, "WinFsp", "WinFsp.Launcher"} {
 		cmd := exec.Command(scPath, "start", svcName)
 		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 		_ = cmd.Run()
@@ -143,34 +174,42 @@ func RepairWinFspService() (WinFspStatus, error) {
 	return st, nil
 }
 
+// queryServiceState opens SCM with read-only SC_MANAGER_CONNECT + SERVICE_QUERY_STATUS so standard non-admin users get accurate state.
 func queryServiceState(name string) string {
-	m, err := mgr.Connect()
+	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
 	if err != nil {
 		return "UNKNOWN"
 	}
-	defer m.Disconnect()
-	s, err := m.OpenService(name)
+	defer windows.CloseServiceHandle(scm)
+
+	namePtr, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return "UNKNOWN"
+	}
+	svc, err := windows.OpenService(scm, namePtr, windows.SERVICE_QUERY_STATUS)
 	if err != nil {
 		return "NOT_INSTALLED"
 	}
-	defer s.Close()
-	q, err := s.Query()
-	if err != nil {
+	defer windows.CloseServiceHandle(svc)
+
+	var status windows.SERVICE_STATUS
+	if err := windows.QueryServiceStatus(svc, &status); err != nil {
 		return "UNKNOWN"
 	}
-	switch q.State {
-	case 4:
+	switch status.CurrentState {
+	case windows.SERVICE_RUNNING:
 		return "RUNNING"
-	case 1:
+	case windows.SERVICE_STOPPED:
 		return "STOPPED"
-	case 2:
+	case windows.SERVICE_START_PENDING:
 		return "START_PENDING"
 	default:
-		return fmt.Sprintf("STATE_%d", q.State)
+		return fmt.Sprintf("STATE_%d", status.CurrentState)
 	}
 }
 
-func isCurrentProcessElevated() bool {
+// IsProcessElevated returns true if the current process runs with an elevated Administrator UAC token.
+func IsProcessElevated() bool {
 	var token windows.Token
 	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &token); err != nil {
 		return false
@@ -179,7 +218,82 @@ func isCurrentProcessElevated() bool {
 	return token.IsElevated()
 }
 
-// NotifyExplorerDriveAdded broadcasts SHCNE_DRIVEADD and WM_DEVICECHANGE so Explorer displays the mounted drive immediately without reboot.
+// TryRelaunchNonElevated drops UAC elevation by duplicating the desktop shell (explorer.exe) primary token
+// via documented Win32 CreateProcessWithTokenW so mounted WinFsp drives immediately appear in File Explorer without rebooting.
+func TryRelaunchNonElevated(extraArgs ...string) bool {
+	exePath, err := os.Executable()
+	if err != nil {
+		return false
+	}
+
+	// Only de-elevate when the desktop Explorer shell exists and is running in a non-elevated session.
+	shellHwnd, _, _ := procGetShellWindow.Call()
+	if shellHwnd != 0 {
+		var shellPID uint32
+		procGetWindowThreadPID.Call(shellHwnd, uintptr(unsafe.Pointer(&shellPID)))
+		if shellPID != 0 {
+			hShellProc, err := windows.OpenProcess(windows.PROCESS_QUERY_INFORMATION, false, shellPID)
+			if err == nil {
+				defer windows.CloseHandle(hShellProc)
+				var hShellTok windows.Token
+				if err := windows.OpenProcessToken(hShellProc, windows.TOKEN_DUPLICATE|windows.TOKEN_QUERY, &hShellTok); err == nil {
+					defer hShellTok.Close()
+					// If Explorer itself is elevated (e.g. built-in Administrator with UAC disabled), no handoff is needed.
+					if hShellTok.IsElevated() {
+						return false
+					}
+					var hPrimary windows.Token
+					const access = 0x0001 | 0x0002 | 0x0008 | 0x0080 | 0x0100 // ASSIGN_PRIMARY|DUPLICATE|QUERY|ADJUST_DEFAULT|ADJUST_SESSIONID
+					if err := windows.DuplicateTokenEx(hShellTok, access, nil, windows.SecurityImpersonation, windows.TokenPrimary, &hPrimary); err == nil {
+						defer hPrimary.Close()
+
+						parts := make([]string, 0, len(extraArgs)+2)
+						parts = append(parts, `"`+exePath+`"`, "--no-deelevate")
+						for _, a := range extraArgs {
+							if a == "--no-deelevate" {
+								continue
+							}
+							if strings.ContainsAny(a, " \t\"") {
+								parts = append(parts, `"`+strings.ReplaceAll(a, `"`, `\"`)+`"`)
+							} else {
+								parts = append(parts, a)
+							}
+						}
+						cmdLine := strings.Join(parts, " ")
+						appPtr, _ := windows.UTF16PtrFromString(exePath)
+						cmdPtr, _ := windows.UTF16PtrFromString(cmdLine)
+						dirPtr, _ := windows.UTF16PtrFromString(filepath.Dir(exePath))
+
+						var si windows.StartupInfo
+						si.Cb = uint32(unsafe.Sizeof(si))
+						var pi windows.ProcessInformation
+
+						r, _, _ := procCreateProcessWithTokW.Call(
+							uintptr(hPrimary),
+							0,
+							uintptr(unsafe.Pointer(appPtr)),
+							uintptr(unsafe.Pointer(cmdPtr)),
+							0,
+							0,
+							uintptr(unsafe.Pointer(dirPtr)),
+							uintptr(unsafe.Pointer(&si)),
+							uintptr(unsafe.Pointer(&pi)),
+						)
+						if r != 0 {
+							_ = windows.CloseHandle(pi.Thread)
+							_ = windows.CloseHandle(pi.Process)
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// NotifyExplorerDriveAdded broadcasts SHCNE_DRIVEADD, SHCNE_UPDATEDIR (This PC), and synchronous marshaled WM_DEVICECHANGE
+// so Explorer displays the newly mounted drive immediately without reboot.
 func NotifyExplorerDriveAdded(drive string) {
 	notifyExplorerDrive(drive, true)
 }
@@ -203,6 +317,14 @@ func notifyExplorerDrive(drive string, added bool) {
 		procSHChangeNotify.Call(evt, shcnfPathW|shcnfFlush, uintptr(unsafe.Pointer(ptr)), 0)
 	}
 
+	// Also refresh the "This PC" (CSIDL_DRIVES) shell folder so open Explorer windows update immediately.
+	var pidl uintptr
+	if r, _, _ := procSHGetSpecialFolderLoc.Call(0, csidlDrives, uintptr(unsafe.Pointer(&pidl))); r == 0 && pidl != 0 {
+		procSHChangeNotify.Call(shcneUpdateDir, shcnfIdList|shcnfFlush, pidl, 0)
+		procCoTaskMemFree.Call(pidl)
+	}
+
+	// Use SendMessageTimeoutW (not SendNotifyMessageW) so DEV_BROADCAST_VOLUME pointer is properly marshaled across processes.
 	mask := uint32(1) << uint(d[0]-'A')
 	vol := devBroadcastVolume{
 		size:       uint32(unsafe.Sizeof(devBroadcastVolume{})),
@@ -213,7 +335,16 @@ func notifyExplorerDrive(drive string, added bool) {
 	if added {
 		wParam = uintptr(dbtDeviceArrival)
 	}
-	procSendNotifyMsgW.Call(hwndBroadcast, wmDeviceChange, wParam, uintptr(unsafe.Pointer(&vol)))
+	var res uintptr
+	procSendMessageTimeoutW.Call(
+		hwndBroadcast,
+		wmDeviceChange,
+		wParam,
+		uintptr(unsafe.Pointer(&vol)),
+		smtoAbortIfHung,
+		1000,
+		uintptr(unsafe.Pointer(&res)),
+	)
 }
 
 // ListAvailableDrives returns unused Windows drive letters (D:..Z:), always keeping includeCurrent selectable.
