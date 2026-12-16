@@ -43,12 +43,13 @@ func TestChunkCacheRandomSeekNoReadAmplificationAndCrossHandleReuse(t *testing.T
 		}
 	}
 
-	// Only 3 distinct 64KB blocks should have been fetched (block 0, block 6, block 12) = 192KB total
+	// Only 3 distinct 64KB blocks should have been fetched: block 0 (64KB), block 6 (64KB), and EOF tail block 12 (32KB) = 160KB total
 	if got := fetchCalls.Load(); got != 3 {
 		t.Fatalf("expected 3 aligned 64KB block fetches, got %d", got)
 	}
-	if got := fetchedBytes.Load(); got != 3*ChunkBlockSize {
-		t.Fatalf("expected %d fetched bytes (no 256KB amplification), got %d", 3*ChunkBlockSize, got)
+	wantBytes := int64(2*ChunkBlockSize + 32*1024)
+	if got := fetchedBytes.Load(); got != wantBytes {
+		t.Fatalf("expected %d fetched bytes (no 256KB amplification), got %d", wantBytes, got)
 	}
 
 	// Handle 2 (simulating PowerPoint opening after Defender/Explorer) re-reads same regions -> 0 network calls!
