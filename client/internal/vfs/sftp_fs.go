@@ -60,7 +60,7 @@ type SFTPFS struct {
 	byFH   map[uint64]*sftpHandle
 }
 
-func NewSFTPFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cacheSizeMB int) (*SFTPFS, error) {
+func NewSFTPFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cacheSizeMB int, disk *DiskCache) (*SFTPFS, error) {
 	port := cfg.Port
 	if port <= 0 {
 		port = 22
@@ -133,7 +133,7 @@ func NewSFTPFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cacheSiz
 	return &SFTPFS{
 		readySignal: newReadySignal(),
 		readOnly:    cfg.ReadOnly,
-		chunks:      NewChunkCache(cacheSizeMB, readAheadKB),
+		chunks:      NewChunkCacheWithDisk(cfg.ID, cacheSizeMB, readAheadKB, disk),
 		meta:        NewMetaCache(fileInfoTimeoutMs),
 		basePath:    base,
 		sshClient:   sshConn,
@@ -386,6 +386,9 @@ func (fs *SFTPFS) openCommon(p string, flags int) (int, uint64) {
 	var ver FileVersion
 	if (osFlags & (os.O_TRUNC | os.O_CREATE)) != 0 {
 		fs.invalidatePathCache(p)
+	} else if ca, exists, hit := fs.meta.GetAttr(p); hit && exists && !ca.IsDir {
+		ver = FileVersion{MtimeNs: ca.ModifyTimeNs, Size: ca.Size, Valid: true}
+		fs.chunks.ValidateFile(p, ver)
 	} else if fi, sErr := f.Stat(); sErr == nil && !fi.IsDir() {
 		ver = FileVersion{MtimeNs: fi.ModTime().UnixNano(), Size: fi.Size(), Valid: true}
 		fs.chunks.ValidateFile(p, ver)

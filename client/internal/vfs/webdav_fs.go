@@ -57,7 +57,7 @@ type WebDAVFS struct {
 	byFH   map[uint64]*davHandle
 }
 
-func NewWebDAVFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cacheSizeMB int) (*WebDAVFS, error) {
+func NewWebDAVFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cacheSizeMB int, disk *DiskCache) (*WebDAVFS, error) {
 	rawURL := strings.TrimSpace(cfg.BaseURL)
 	if rawURL == "" {
 		return nil, fmt.Errorf("请填写 WebDAV 服务地址（例如 http://192.168.1.10:5005/）")
@@ -83,7 +83,7 @@ func NewWebDAVFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cacheS
 		username:    cfg.Username,
 		password:    cfg.GetPassword(),
 		readOnly:    cfg.ReadOnly,
-		chunks:      NewChunkCache(cacheSizeMB, readAheadKB),
+		chunks:      NewChunkCacheWithDisk(cfg.ID, cacheSizeMB, readAheadKB, disk),
 		meta:        NewMetaCache(fileInfoTimeoutMs),
 		httpClient:  &http.Client{Transport: tr, Timeout: 60 * time.Second},
 		byFH:        make(map[uint64]*davHandle),
