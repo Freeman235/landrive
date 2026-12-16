@@ -58,6 +58,16 @@ jobs:
           if (-not (Test-Path $iscc)) { throw "ISCC.exe still missing" }
           Write-Host "Inno Setup 6 ready: $iscc"
 
+      - name: Generate HD Server & Client Icons
+        shell: pwsh
+        run: |
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\packaging\gen_icons.ps1 -PackagingDir .\packaging
+          if ($LASTEXITCODE -ne 0) { throw "gen_icons.ps1 failed" }
+          Copy-Item -Force .\packaging\landrive-server.ico .\server\cmd\landrive-server\icon.ico
+          Copy-Item -Force .\packaging\landrive-server.ico .\server\cmd\landrive-server-tray\icon.ico
+          Copy-Item -Force .\packaging\landrive-client.ico .\client\cmd\landrive-client\icon.ico
+          Copy-Item -Force .\packaging\landrive-client.ico .\client\internal\ui\icon.ico
+
       - name: Run Unit Tests (Shared Protocol, Notify Debouncer & Server NTFS Path Guard)
         shell: pwsh
         run: |
