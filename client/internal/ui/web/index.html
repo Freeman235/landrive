@@ -743,14 +743,23 @@
               <label class="check-line"><input type="checkbox" id="optMinTray" /> 关闭主窗口时保持后台挂载与托盘驻留</label>
             </div>
             <div class="field">
-              <label>WinFsp 元数据缓存时间 FileInfoTimeout（毫秒，推荐 500）</label>
-              <input id="optTimeout" type="number" min="0" max="5000" step="100" />
-              <div style="font-size:11.5px;color:#6b7280;margin-top:3px;">设置为 500ms 可启用 Windows 内核缓存与预读，大幅加速打开大 PPT/Office 文件且保持半秒内同步。</div>
+              <label>元数据与目录缓存时间 FileInfoTimeout（毫秒，推荐 1500）</label>
+              <input id="optTimeout" type="number" min="0" max="10000" step="100" />
+              <div style="font-size:11.5px;color:#6b7280;margin-top:3px;">减少 Office 打开文件时高频探测临时文件造成的网络往返；任何本地修改与重新打开均实时校验同步。</div>
             </div>
             <div class="field">
-              <label>单句柄读预读窗口 ReadAhead（KB，推荐 256）</label>
+              <label>顺序读取自适应预读突发（KB，推荐 256）</label>
               <input id="optReadAhead" type="number" min="0" max="2048" step="64" />
-              <div style="font-size:11.5px;color:#6b7280;margin-top:3px;">将 Office 4KB 随机小读合并为大块网络读取，任意写入即时失效不产生脏数据。</div>
+              <div style="font-size:11.5px;color:#6b7280;margin-top:3px;">随机读（如 PPT/ZIP 跳转）精确按 64KB 块拉取消除读放大，连续顺序读自动合并大块跑满带宽。</div>
+            </div>
+            <div class="field form-full">
+              <label>单盘跨句柄共享读缓存上限（MB，推荐 128，填 0 关闭）</label>
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                <input id="optCacheMB" type="number" min="0" max="2048" step="32" style="width:160px;" />
+                <button class="btn btn-outline btn-sm" onclick="clearClientCache()">立即清空内存缓存</button>
+                <span id="cacheStatsText" style="font-size:12px;color:#6b7280;">缓存统计加载中...</span>
+              </div>
+              <div style="font-size:11.5px;color:#6b7280;margin-top:3px;">按文件修改时间与大小强校验，资源管理器/杀毒扫描/PowerPoint 复用同一份 64KB 分片缓存，别人改过的文件会自动重新拉取最新版。</div>
             </div>
           </div>
           <div style="margin-top:16px;">
@@ -774,7 +783,7 @@
             <div class="proto-badge proto-landrive" style="width:56px;height:56px;border-radius:14px;font-size:15px;">LD</div>
             <div>
               <h2 style="font-size:18px;margin-bottom:2px;">LanDrive 多协议安全网络磁盘客户端</h2>
-              <div style="color:#6b7280;font-size:13px;">版本 v2.0.1 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
+              <div style="color:#6b7280;font-size:13px;">版本 v2.0.2 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
             </div>
           </div>
           <div style="font-size:13px;line-height:1.85;color:#374151;">
@@ -939,6 +948,7 @@ let state = {
   logs: [],
   winfsp: {},
   options: {},
+  cacheStats: {},
   modalProto: 'landrive',
   modalSMBShares: [], // [{share_name, alias, checked}]
 };
@@ -1002,7 +1012,7 @@ function switchView(v) {
   if (v === 'uploads') { syncUploadDriveSelector(); renderUploads(); }
   if (v === 'logs') loadLogs();
   if (v === 'locks') { syncLockDriveSelector(); loadLocks(); }
-  if (v === 'options') renderOptions();
+  if (v === 'options') refreshOptionsView();
 }
 
 async function refreshBootstrap() {
@@ -1013,6 +1023,7 @@ async function refreshBootstrap() {
     state.uploads = d.uploads || [];
     state.winfsp = d.winfsp || {};
     state.options = d.options || {};
+    state.cacheStats = d.cache_stats || {};
     renderDrives();
     renderStatusBar();
     renderUploads();
@@ -1651,12 +1662,39 @@ async function forceUnlock(driveId, handleId, relPath) {
 }
 
 /* Options & WinFsp Diagnostics */
+async function refreshOptionsView() {
+  try {
+    const d = await api('/api/options');
+    state.options = {
+      auto_start: d.auto_start,
+      minimize_to_tray: d.minimize_to_tray,
+      file_info_timeout_ms: d.file_info_timeout_ms,
+      read_ahead_kb: d.read_ahead_kb,
+      cache_size_mb: d.cache_size_mb,
+    };
+    state.cacheStats = d.cache_stats || {};
+    state.winfsp = d.winfsp || state.winfsp;
+  } catch (_) {}
+  renderOptions();
+}
+
+function renderCacheStats() {
+  const cs = state.cacheStats || {};
+  const el = document.getElementById('cacheStatsText');
+  if (!el) return;
+  const totalReq = Number(cs.hit_count || 0) + Number(cs.miss_count || 0);
+  const rate = totalReq > 0 ? ((Number(cs.hit_count || 0) / totalReq) * 100).toFixed(1) + '%' : '-';
+  el.textContent = `当前已用 ${fmtBytes(cs.used_bytes || 0)} / ${fmtBytes(cs.max_bytes || 0)} · 分片 ${cs.block_count || 0} 块 · 命中率 ${rate}（命中 ${cs.hit_count || 0} / 未中 ${cs.miss_count || 0}）`;
+}
+
 function renderOptions() {
   const o = state.options || {};
   document.getElementById('optAutoStart').checked = !!o.auto_start;
   document.getElementById('optMinTray').checked = o.minimize_to_tray !== false;
-  document.getElementById('optTimeout').value = o.file_info_timeout_ms ?? 500;
+  document.getElementById('optTimeout').value = o.file_info_timeout_ms ?? 1500;
   document.getElementById('optReadAhead').value = o.read_ahead_kb ?? 256;
+  document.getElementById('optCacheMB').value = o.cache_size_mb ?? 128;
+  renderCacheStats();
 
   const w = state.winfsp || {};
   document.getElementById('winfspDiagBox').innerHTML = `
@@ -1671,12 +1709,22 @@ async function saveOptions() {
   const body = {
     auto_start: document.getElementById('optAutoStart').checked,
     minimize_to_tray: document.getElementById('optMinTray').checked,
-    file_info_timeout_ms: Number(document.getElementById('optTimeout').value || 500),
-    read_ahead_kb: Number(document.getElementById('optReadAhead').value || 256),
+    file_info_timeout_ms: Number(document.getElementById('optTimeout').value || 0),
+    read_ahead_kb: Number(document.getElementById('optReadAhead').value || 0),
+    cache_size_mb: Number(document.getElementById('optCacheMB').value || 0),
   };
   await api('/api/options', { method: 'POST', body: JSON.stringify(body) });
   state.options = body;
-  toast('选项已保存');
+  toast('选项已保存（新连接磁盘生效）');
+}
+
+async function clearClientCache() {
+  try {
+    const r = await api('/api/cache/clear', { method: 'POST' });
+    state.cacheStats = r.cache_stats || {};
+    renderCacheStats();
+    toast('已清空全部已挂载磁盘的内存读缓存与元数据缓存');
+  } catch (e) { toast('清空失败: ' + e.message); }
 }
 
 async function repairWinFsp() {
