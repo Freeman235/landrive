@@ -105,6 +105,7 @@ func NewWebConsole(cfg *config.ClientConfig, mgr *vfs.DriveManager, uploader *up
 	mux.HandleFunc("/api/logs/export", wc.auth(wc.handleLogsExport))
 	mux.HandleFunc("/api/logs/clear", wc.auth(wc.handleLogsClear))
 	mux.HandleFunc("/api/options", wc.auth(wc.handleOptions))
+	mux.HandleFunc("/api/cache/clear", wc.auth(wc.handleCacheClear))
 	mux.HandleFunc("/api/winfsp/repair", wc.auth(wc.handleWinFspRepair))
 	mux.HandleFunc("/ws/events", wc.auth(wc.handleWSEvents))
 
@@ -213,18 +214,20 @@ func (wc *WebConsole) auth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (wc *WebConsole) handleBootstrap(w http.ResponseWriter, r *http.Request) {
-	autoStart, minTray, fiTimeout, raKB := wc.cfg.GetOptions()
+	autoStart, minTray, fiTimeout, raKB, cacheMB := wc.cfg.GetOptions()
 	writeJSONResp(w, http.StatusOK, map[string]interface{}{
-		"version":           "2.0.0",
+		"version":           "2.0.2",
 		"drives":            wc.mgr.ListViews(),
 		"available_letters": vfs.ListAvailableDrives(""),
 		"winfsp":            vfs.EnsureWinFspEnv(),
 		"uploads":           wc.uploader.List(),
+		"cache_stats":       wc.mgr.GetTotalCacheStats(),
 		"options": map[string]interface{}{
 			"auto_start":           autoStart,
 			"minimize_to_tray":     minTray,
 			"file_info_timeout_ms": fiTimeout,
 			"read_ahead_kb":        raKB,
+			"cache_size_mb":        cacheMB,
 		},
 	})
 }
@@ -599,12 +602,14 @@ func (wc *WebConsole) handleLogsClear(w http.ResponseWriter, r *http.Request) {
 func (wc *WebConsole) handleOptions(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		autoStart, minTray, fiTimeout, raKB := wc.cfg.GetOptions()
+		autoStart, minTray, fiTimeout, raKB, cacheMB := wc.cfg.GetOptions()
 		writeJSONResp(w, http.StatusOK, map[string]interface{}{
 			"auto_start":           autoStart,
 			"minimize_to_tray":     minTray,
 			"file_info_timeout_ms": fiTimeout,
 			"read_ahead_kb":        raKB,
+			"cache_size_mb":        cacheMB,
+			"cache_stats":          wc.mgr.GetTotalCacheStats(),
 			"winfsp":               vfs.EnsureWinFspEnv(),
 		})
 	case http.MethodPost:
@@ -613,21 +618,34 @@ func (wc *WebConsole) handleOptions(w http.ResponseWriter, r *http.Request) {
 			MinimizeToTray    bool `json:"minimize_to_tray"`
 			FileInfoTimeoutMs int  `json:"file_info_timeout_ms"`
 			ReadAheadKB       int  `json:"read_ahead_kb"`
+			CacheSizeMB       int  `json:"cache_size_mb"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "invalid json"})
 			return
 		}
-		if err := wc.cfg.UpdateOptions(body.AutoStart, body.MinimizeToTray, body.FileInfoTimeoutMs, body.ReadAheadKB); err != nil {
+		if err := wc.cfg.UpdateOptions(body.AutoStart, body.MinimizeToTray, body.FileInfoTimeoutMs, body.ReadAheadKB, body.CacheSizeMB); err != nil {
 			writeJSONResp(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
 			return
 		}
-		applog.Info("OPTIONS", "", "全局选项已保存（元数据缓存=%dms，预读缓冲=%dKB，开机自启=%v）",
-			body.FileInfoTimeoutMs, body.ReadAheadKB, body.AutoStart)
+		applog.Info("OPTIONS", "", "全局选项已保存（元数据缓存=%dms，顺序预读=%dKB，读缓存=%dMB，开机自启=%v）",
+			body.FileInfoTimeoutMs, body.ReadAheadKB, body.CacheSizeMB, body.AutoStart)
 		writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true})
 	default:
 		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
 	}
+}
+
+func (wc *WebConsole) handleCacheClear(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+		return
+	}
+	wc.mgr.ClearAllCaches()
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{
+		"ok":          true,
+		"cache_stats": wc.mgr.GetTotalCacheStats(),
+	})
 }
 
 func (wc *WebConsole) handleWinFspRepair(w http.ResponseWriter, r *http.Request) {

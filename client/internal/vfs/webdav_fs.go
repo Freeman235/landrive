@@ -29,18 +29,14 @@ type davEntry struct {
 	modTime time.Time
 }
 
-type davDirCache struct {
-	entries []davEntry
-	fetched time.Time
-}
-
 type davHandle struct {
 	mu       sync.Mutex
 	relPath  string
 	writable bool
 	dirty    bool
 	tmpFile  *os.File
-	ra       *ReadAheadBuf
+	ver      FileVersion
+	cursor   ReadCursor
 }
 
 // WebDAVFS implements a pure-Go WebDAV WinFsp/FUSE filesystem compatible with Synology, QNAP, Nextcloud, AList, etc.
@@ -48,22 +44,20 @@ type WebDAVFS struct {
 	fuse.FileSystemBase
 	readySignal
 
-	baseURL     *url.URL
-	username    string
-	password    string
-	readOnly    bool
-	readAheadKB int
-	httpClient  *http.Client
-
-	cacheMu  sync.RWMutex
-	dirCache map[string]davDirCache
+	baseURL    *url.URL
+	username   string
+	password   string
+	readOnly   bool
+	chunks     *ChunkCache
+	meta       *MetaCache
+	httpClient *http.Client
 
 	hMu    sync.RWMutex
 	nextFH atomic.Uint64
 	byFH   map[uint64]*davHandle
 }
 
-func NewWebDAVFS(cfg *config.DriveConfig, readAheadKB int) (*WebDAVFS, error) {
+func NewWebDAVFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cacheSizeMB int) (*WebDAVFS, error) {
 	rawURL := strings.TrimSpace(cfg.BaseURL)
 	if rawURL == "" {
 		return nil, fmt.Errorf("请填写 WebDAV 服务地址（例如 http://192.168.1.10:5005/）")
@@ -89,9 +83,9 @@ func NewWebDAVFS(cfg *config.DriveConfig, readAheadKB int) (*WebDAVFS, error) {
 		username:    cfg.Username,
 		password:    cfg.GetPassword(),
 		readOnly:    cfg.ReadOnly,
-		readAheadKB: readAheadKB,
+		chunks:      NewChunkCache(cacheSizeMB, readAheadKB),
+		meta:        NewMetaCache(fileInfoTimeoutMs),
 		httpClient:  &http.Client{Transport: tr, Timeout: 60 * time.Second},
-		dirCache:    make(map[string]davDirCache),
 		byFH:        make(map[uint64]*davHandle),
 	}
 
@@ -106,7 +100,17 @@ func (fs *WebDAVFS) Init() {
 	fs.signalReady()
 }
 
+func (fs *WebDAVFS) GetCacheStats() CacheStats {
+	return fs.chunks.Stats()
+}
+
+func (fs *WebDAVFS) ClearCache() {
+	fs.chunks.Clear()
+	fs.meta.Clear()
+}
+
 func (fs *WebDAVFS) CloseBackend() {
+	fs.ClearCache()
 	fs.hMu.Lock()
 	for id, h := range fs.byFH {
 		if h.tmpFile != nil {
@@ -279,28 +283,38 @@ func (fs *WebDAVFS) propfind(rel string, depth int) ([]davEntry, *SpaceInfo, err
 }
 
 func (fs *WebDAVFS) invalidateCache(rel string) {
-	parent := path.Dir(path.Clean("/" + strings.ReplaceAll(rel, `\`, "/")))
-	fs.cacheMu.Lock()
-	delete(fs.dirCache, parent)
-	delete(fs.dirCache, path.Clean("/"+strings.ReplaceAll(rel, `\`, "/")))
-	fs.cacheMu.Unlock()
+	fs.chunks.InvalidatePrefix(rel)
+	fs.meta.InvalidateTree(rel)
 }
 
 func (fs *WebDAVFS) listDirCached(rel string) ([]davEntry, error) {
 	clean := path.Clean("/" + strings.ReplaceAll(rel, `\`, "/"))
-	fs.cacheMu.RLock()
-	c, ok := fs.dirCache[clean]
-	fs.cacheMu.RUnlock()
-	if ok && time.Since(c.fetched) < 500*time.Millisecond {
-		return c.entries, nil
+	if cached, ok := fs.meta.GetDir(clean); ok {
+		out := make([]davEntry, 0, len(cached))
+		for _, c := range cached {
+			out = append(out, davEntry{
+				name:    c.Name,
+				isDir:   c.IsDir,
+				size:    c.Size,
+				modTime: time.Unix(0, c.ModifyTimeNs),
+			})
+		}
+		return out, nil
 	}
 	entries, _, err := fs.propfind(clean, 1)
 	if err != nil {
 		return nil, err
 	}
-	fs.cacheMu.Lock()
-	fs.dirCache[clean] = davDirCache{entries: entries, fetched: time.Now()}
-	fs.cacheMu.Unlock()
+	cached := make([]CachedAttr, 0, len(entries))
+	for _, e := range entries {
+		cached = append(cached, CachedAttr{
+			Name:         e.name,
+			IsDir:        e.isDir,
+			Size:         e.size,
+			ModifyTimeNs: e.modTime.UnixNano(),
+		})
+	}
+	fs.meta.PutDir(clean, cached)
 	return entries, nil
 }
 
@@ -355,6 +369,14 @@ func (fs *WebDAVFS) Getattr(p string, stat *fuse.Stat_t, fh uint64) int {
 		return 0
 	}
 
+	if ca, exists, hit := fs.meta.GetAttr(clean); hit {
+		if !exists {
+			return -fuse.ENOENT
+		}
+		fillPosixStat(stat, ca.IsDir, ca.Size, time.Unix(0, ca.ModifyTimeNs), fs.readOnly)
+		return 0
+	}
+
 	// Fast lookup in parent cached directory listing
 	parent := path.Dir(clean)
 	base := path.Base(clean)
@@ -365,6 +387,7 @@ func (fs *WebDAVFS) Getattr(p string, stat *fuse.Stat_t, fh uint64) int {
 				return 0
 			}
 		}
+		fs.meta.PutNotFound(clean)
 		return -fuse.ENOENT
 	}
 
@@ -460,10 +483,31 @@ func (fs *WebDAVFS) openCommon(p string, flags int) (int, uint64) {
 		return -fuse.EROFS, ^uint64(0)
 	}
 
+	cleanPath := path.Clean("/" + strings.ReplaceAll(p, `\`, "/"))
+	var ver FileVersion
+	if (flags & fuse.O_TRUNC) == 0 {
+		if ca, exists, hit := fs.meta.GetAttr(cleanPath); hit && exists && !ca.IsDir {
+			ver = FileVersion{MtimeNs: ca.ModifyTimeNs, Size: ca.Size, Valid: true}
+			fs.chunks.ValidateFile(cleanPath, ver)
+		} else if entries, _, err := fs.propfind(cleanPath, 0); err == nil && len(entries) > 0 && !entries[0].isDir {
+			ver = FileVersion{MtimeNs: entries[0].modTime.UnixNano(), Size: entries[0].size, Valid: true}
+			fs.chunks.ValidateFile(cleanPath, ver)
+			fs.meta.PutAttr(cleanPath, CachedAttr{
+				Name:         entries[0].name,
+				IsDir:        false,
+				Size:         entries[0].size,
+				ModifyTimeNs: ver.MtimeNs,
+			})
+		}
+	} else {
+		fs.chunks.InvalidateFile(cleanPath)
+		fs.meta.Invalidate(cleanPath)
+	}
+
 	h := &davHandle{
-		relPath:  path.Clean("/" + strings.ReplaceAll(p, `\`, "/")),
+		relPath:  cleanPath,
 		writable: writable,
-		ra:       NewReadAheadBuf(fs.readAheadKB),
+		ver:      ver,
 	}
 	if (flags & fuse.O_TRUNC) != 0 {
 		if err := fs.ensureTmpFile(h, true); err != nil {
@@ -551,7 +595,7 @@ func (fs *WebDAVFS) Read(p string, buff []byte, ofst int64, fh uint64) int {
 	}
 	h.mu.Unlock()
 
-	return h.ra.Read(buff, ofst, func(dst []byte, off int64) (int, int) {
+	return fs.chunks.Read(h.relPath, h.ver, buff, ofst, &h.cursor, func(dst []byte, off int64) (int, int) {
 		end := off + int64(len(dst)) - 1
 		resp, err := fs.doReq("GET", h.relPath, nil, map[string]string{
 			"Range": fmt.Sprintf("bytes=%d-%d", off, end),
@@ -608,7 +652,9 @@ func (fs *WebDAVFS) Write(p string, buff []byte, ofst int64, fh uint64) int {
 		return -fuse.EIO
 	}
 	h.dirty = true
-	h.ra.Invalidate()
+	h.ver.Valid = false
+	fs.chunks.InvalidateFile(h.relPath)
+	fs.meta.Invalidate(h.relPath)
 	return n
 }
 

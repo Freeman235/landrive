@@ -20,9 +20,27 @@ import (
 )
 
 type sftpHandle struct {
-	mu   sync.Mutex
-	file *sftp.File
-	ra   *ReadAheadBuf
+	mu       sync.Mutex
+	file     *sftp.File
+	fullPath string
+	dirty    bool
+
+	verMu  sync.RWMutex
+	ver    FileVersion
+	cursor ReadCursor
+}
+
+func (h *sftpHandle) getVer() FileVersion {
+	h.verMu.RLock()
+	v := h.ver
+	h.verMu.RUnlock()
+	return v
+}
+
+func (h *sftpHandle) invalidateVer() {
+	h.verMu.Lock()
+	h.ver.Valid = false
+	h.verMu.Unlock()
 }
 
 // SFTPFS implements a WinFsp/FUSE virtual filesystem over SSH/SFTP.
@@ -30,18 +48,19 @@ type SFTPFS struct {
 	fuse.FileSystemBase
 	readySignal
 
-	readOnly    bool
-	readAheadKB int
-	basePath    string
-	sshClient   *ssh.Client
-	client      *sftp.Client
+	readOnly  bool
+	chunks    *ChunkCache
+	meta      *MetaCache
+	basePath  string
+	sshClient *ssh.Client
+	client    *sftp.Client
 
 	hMu    sync.RWMutex
 	nextFH atomic.Uint64
 	byFH   map[uint64]*sftpHandle
 }
 
-func NewSFTPFS(cfg *config.DriveConfig, readAheadKB int) (*SFTPFS, error) {
+func NewSFTPFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cacheSizeMB int) (*SFTPFS, error) {
 	port := cfg.Port
 	if port <= 0 {
 		port = 22
@@ -114,7 +133,8 @@ func NewSFTPFS(cfg *config.DriveConfig, readAheadKB int) (*SFTPFS, error) {
 	return &SFTPFS{
 		readySignal: newReadySignal(),
 		readOnly:    cfg.ReadOnly,
-		readAheadKB: readAheadKB,
+		chunks:      NewChunkCache(cacheSizeMB, readAheadKB),
+		meta:        NewMetaCache(fileInfoTimeoutMs),
 		basePath:    base,
 		sshClient:   sshConn,
 		client:      sftpCli,
@@ -126,7 +146,30 @@ func (fs *SFTPFS) Init() {
 	fs.signalReady()
 }
 
+func (fs *SFTPFS) GetCacheStats() CacheStats {
+	return fs.chunks.Stats()
+}
+
+func (fs *SFTPFS) ClearCache() {
+	fs.chunks.Clear()
+	fs.meta.Clear()
+}
+
+func (fs *SFTPFS) invalidatePathCache(p string) {
+	norm := normalizeCachePath(p)
+	fs.chunks.InvalidateFile(p)
+	fs.meta.Invalidate(p)
+	fs.hMu.RLock()
+	for _, h := range fs.byFH {
+		if normalizeCachePath(h.fullPath) == norm {
+			h.invalidateVer()
+		}
+	}
+	fs.hMu.RUnlock()
+}
+
 func (fs *SFTPFS) CloseBackend() {
+	fs.ClearCache()
 	fs.hMu.Lock()
 	for id, h := range fs.byFH {
 		_ = h.file.Close()
@@ -195,25 +238,54 @@ func (fs *SFTPFS) Statfs(p string, stat *fuse.Statfs_t) int {
 }
 
 func (fs *SFTPFS) Getattr(p string, stat *fuse.Stat_t, fh uint64) int {
+	bypassCache := false
 	if fh != ^uint64(0) && fh != 0 {
 		fs.hMu.RLock()
 		h, ok := fs.byFH[fh]
 		fs.hMu.RUnlock()
 		if ok {
 			h.mu.Lock()
-			fi, err := h.file.Stat()
-			h.mu.Unlock()
-			if err == nil {
-				fillPosixStat(stat, fi.IsDir(), fi.Size(), fi.ModTime(), fs.readOnly)
-				return 0
+			if h.dirty {
+				bypassCache = true
+				fi, err := h.file.Stat()
+				h.mu.Unlock()
+				if err == nil {
+					fillPosixStat(stat, fi.IsDir(), fi.Size(), fi.ModTime(), fs.readOnly)
+					return 0
+				}
+			} else {
+				h.mu.Unlock()
 			}
+		}
+	}
+	if !bypassCache {
+		if ca, exists, hit := fs.meta.GetAttr(p); hit {
+			if !exists {
+				return -fuse.ENOENT
+			}
+			fillPosixStat(stat, ca.IsDir, ca.Size, time.Unix(0, ca.ModifyTimeNs), fs.readOnly)
+			return 0
 		}
 	}
 	fi, err := fs.client.Stat(fs.remotePath(p))
 	if err != nil {
-		return mapOSFileErr(err)
+		rc := mapOSFileErr(err)
+		if rc == -fuse.ENOENT {
+			fs.meta.PutNotFound(p)
+		}
+		return rc
 	}
-	fillPosixStat(stat, fi.IsDir(), fi.Size(), fi.ModTime(), fs.readOnly)
+	mt := fi.ModTime()
+	fs.meta.PutAttr(p, CachedAttr{
+		Name:         fi.Name(),
+		IsDir:        fi.IsDir(),
+		Size:         fi.Size(),
+		ModifyTimeNs: mt.UnixNano(),
+	})
+	if !fi.IsDir() {
+		fs.chunks.ValidateFile(p, FileVersion{MtimeNs: mt.UnixNano(), Size: fi.Size(), Valid: true})
+	}
+	fillPosixStat(stat, fi.IsDir(), fi.Size(), mt, fs.readOnly)
 	return 0
 }
 
@@ -232,21 +304,40 @@ func (fs *SFTPFS) Opendir(p string) (int, uint64) {
 func (fs *SFTPFS) Readdir(p string, fill func(name string, stat *fuse.Stat_t, ofst int64) bool, ofst int64, fh uint64) int {
 	fill(".", nil, 0)
 	fill("..", nil, 0)
+	if cached, ok := fs.meta.GetDir(p); ok {
+		for _, e := range cached {
+			var st fuse.Stat_t
+			fillPosixStat(&st, e.IsDir, e.Size, time.Unix(0, e.ModifyTimeNs), fs.readOnly)
+			if !fill(e.Name, &st, 0) {
+				return 0
+			}
+		}
+		return 0
+	}
 	entries, err := fs.client.ReadDir(fs.remotePath(p))
 	if err != nil {
 		return mapOSFileErr(err)
 	}
+	cached := make([]CachedAttr, 0, len(entries))
 	for _, e := range entries {
 		name := e.Name()
 		if name == "." || name == ".." {
 			continue
 		}
+		mt := e.ModTime()
+		cached = append(cached, CachedAttr{
+			Name:         name,
+			IsDir:        e.IsDir(),
+			Size:         e.Size(),
+			ModifyTimeNs: mt.UnixNano(),
+		})
 		var st fuse.Stat_t
-		fillPosixStat(&st, e.IsDir(), e.Size(), e.ModTime(), fs.readOnly)
+		fillPosixStat(&st, e.IsDir(), e.Size(), mt, fs.readOnly)
 		if !fill(name, &st, 0) {
 			return 0
 		}
 	}
+	fs.meta.PutDir(p, cached)
 	return 0
 }
 
@@ -256,14 +347,23 @@ func (fs *SFTPFS) Mkdir(p string, mode uint32) int {
 	if fs.readOnly {
 		return -fuse.EROFS
 	}
-	return mapOSFileErr(fs.client.Mkdir(fs.remotePath(p)))
+	rc := mapOSFileErr(fs.client.Mkdir(fs.remotePath(p)))
+	if rc == 0 {
+		fs.meta.Invalidate(p)
+	}
+	return rc
 }
 
 func (fs *SFTPFS) Rmdir(p string) int {
 	if fs.readOnly {
 		return -fuse.EROFS
 	}
-	return mapOSFileErr(fs.client.RemoveDirectory(fs.remotePath(p)))
+	rc := mapOSFileErr(fs.client.RemoveDirectory(fs.remotePath(p)))
+	if rc == 0 {
+		fs.chunks.InvalidatePrefix(p)
+		fs.meta.InvalidateTree(p)
+	}
+	return rc
 }
 
 func (fs *SFTPFS) Create(p string, flags int, mode uint32) (int, uint64) {
@@ -283,11 +383,25 @@ func (fs *SFTPFS) openCommon(p string, flags int) (int, uint64) {
 	if err != nil {
 		return mapOSFileErr(err), ^uint64(0)
 	}
+	var ver FileVersion
+	if (osFlags & (os.O_TRUNC | os.O_CREATE)) != 0 {
+		fs.invalidatePathCache(p)
+	} else if fi, sErr := f.Stat(); sErr == nil && !fi.IsDir() {
+		ver = FileVersion{MtimeNs: fi.ModTime().UnixNano(), Size: fi.Size(), Valid: true}
+		fs.chunks.ValidateFile(p, ver)
+		fs.meta.PutAttr(p, CachedAttr{
+			Name:         fi.Name(),
+			IsDir:        false,
+			Size:         fi.Size(),
+			ModifyTimeNs: ver.MtimeNs,
+		})
+	}
 	fh := fs.nextFH.Add(1)
 	fs.hMu.Lock()
 	fs.byFH[fh] = &sftpHandle{
-		file: f,
-		ra:   NewReadAheadBuf(fs.readAheadKB),
+		file:     f,
+		fullPath: p,
+		ver:      ver,
 	}
 	fs.hMu.Unlock()
 	return 0, fh
@@ -300,7 +414,7 @@ func (fs *SFTPFS) Read(p string, buff []byte, ofst int64, fh uint64) int {
 	if !ok {
 		return -fuse.EBADF
 	}
-	return h.ra.Read(buff, ofst, func(dst []byte, off int64) (int, int) {
+	return fs.chunks.Read(h.fullPath, h.getVer(), buff, ofst, &h.cursor, func(dst []byte, off int64) (int, int) {
 		h.mu.Lock()
 		n, err := h.file.ReadAt(dst, off)
 		h.mu.Unlock()
@@ -323,8 +437,11 @@ func (fs *SFTPFS) Write(p string, buff []byte, ofst int64, fh uint64) int {
 	}
 	h.mu.Lock()
 	n, err := h.file.WriteAt(buff, ofst)
+	if err == nil {
+		h.dirty = true
+	}
 	h.mu.Unlock()
-	h.ra.Invalidate()
+	fs.invalidatePathCache(h.fullPath)
 	if err != nil {
 		return mapOSFileErr(err)
 	}
@@ -360,11 +477,13 @@ func (fs *SFTPFS) Truncate(p string, size int64, fh uint64) int {
 		if ok {
 			h.mu.Lock()
 			err := h.file.Truncate(size)
+			h.dirty = true
 			h.mu.Unlock()
-			h.ra.Invalidate()
+			fs.invalidatePathCache(h.fullPath)
 			return mapOSFileErr(err)
 		}
 	}
+	fs.invalidatePathCache(p)
 	return mapOSFileErr(fs.client.Truncate(fs.remotePath(p), size))
 }
 
@@ -372,6 +491,12 @@ func (fs *SFTPFS) Rename(oldp, newp string) int {
 	if fs.readOnly {
 		return -fuse.EROFS
 	}
+	defer func() {
+		fs.chunks.InvalidatePrefix(oldp)
+		fs.chunks.InvalidatePrefix(newp)
+		fs.meta.InvalidateTree(oldp)
+		fs.meta.InvalidateTree(newp)
+	}()
 	o := fs.remotePath(oldp)
 	n := fs.remotePath(newp)
 	if err := fs.client.PosixRename(o, n); err != nil {
@@ -385,7 +510,11 @@ func (fs *SFTPFS) Unlink(p string) int {
 	if fs.readOnly {
 		return -fuse.EROFS
 	}
-	return mapOSFileErr(fs.client.Remove(fs.remotePath(p)))
+	rc := mapOSFileErr(fs.client.Remove(fs.remotePath(p)))
+	if rc == 0 {
+		fs.invalidatePathCache(p)
+	}
+	return rc
 }
 
 func (fs *SFTPFS) Utimens(p string, tmsp []fuse.Timespec) int {
@@ -408,6 +537,7 @@ func (fs *SFTPFS) Utimens(p string, tmsp []fuse.Timespec) int {
 		mtime = time.Now()
 	}
 	_ = fs.client.Chtimes(fs.remotePath(p), atime, mtime)
+	fs.meta.Invalidate(p)
 	return 0
 }
 

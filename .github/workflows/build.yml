@@ -82,6 +82,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "server tests failed" }
           Pop-Location
 
+          Push-Location client
+          $env:CGO_ENABLED = "0"
+          & $env:GO120_EXE test -v ./internal/vfs/...
+          if ($LASTEXITCODE -ne 0) { throw "client vfs tests failed on Go 1.20" }
+          Pop-Location
+
       - name: Build Binaries & Dual Installers (No UPX, Full PE Metadata)
         shell: pwsh
         run: |

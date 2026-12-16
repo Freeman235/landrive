@@ -26,11 +26,29 @@ type smbMountedShare struct {
 }
 
 type smbHandle struct {
-	mu      sync.Mutex
-	file    *smb2.File
-	alias   string
-	relPath string
-	ra      *ReadAheadBuf
+	mu       sync.Mutex
+	file     *smb2.File
+	alias    string
+	relPath  string
+	fullPath string
+	dirty    bool
+
+	verMu  sync.RWMutex
+	ver    FileVersion
+	cursor ReadCursor
+}
+
+func (h *smbHandle) getVer() FileVersion {
+	h.verMu.RLock()
+	v := h.ver
+	h.verMu.RUnlock()
+	return v
+}
+
+func (h *smbHandle) invalidateVer() {
+	h.verMu.Lock()
+	h.ver.Valid = false
+	h.verMu.Unlock()
 }
 
 // SMBUnionFS mounts one or multiple NAS SMB2/SMB3 shares under a single Windows drive letter.
@@ -40,8 +58,9 @@ type SMBUnionFS struct {
 	readySignal
 
 	readOnly        bool
-	readAheadKB     int
 	singleShareRoot bool
+	chunks          *ChunkCache
+	meta            *MetaCache
 	conn            net.Conn
 	session         *smb2.Session
 
@@ -94,7 +113,7 @@ func ProbeSMBShares(host string, port int, domain, username, password string) ([
 	return out, nil
 }
 
-func NewSMBUnionFS(cfg *config.DriveConfig, readAheadKB int) (*SMBUnionFS, error) {
+func NewSMBUnionFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cacheSizeMB int) (*SMBUnionFS, error) {
 	port := cfg.Port
 	if port <= 0 {
 		port = 445
@@ -162,8 +181,9 @@ func NewSMBUnionFS(cfg *config.DriveConfig, readAheadKB int) (*SMBUnionFS, error
 	return &SMBUnionFS{
 		readySignal:     newReadySignal(),
 		readOnly:        cfg.ReadOnly,
-		readAheadKB:     readAheadKB,
 		singleShareRoot: cfg.SingleShareRoot && len(mounted) == 1,
+		chunks:          NewChunkCache(cacheSizeMB, readAheadKB),
+		meta:            NewMetaCache(fileInfoTimeoutMs),
 		conn:            conn,
 		session:         sess,
 		shares:          mounted,
@@ -176,7 +196,30 @@ func (fs *SMBUnionFS) Init() {
 	fs.signalReady()
 }
 
+func (fs *SMBUnionFS) GetCacheStats() CacheStats {
+	return fs.chunks.Stats()
+}
+
+func (fs *SMBUnionFS) ClearCache() {
+	fs.chunks.Clear()
+	fs.meta.Clear()
+}
+
+func (fs *SMBUnionFS) invalidatePathCache(p string) {
+	norm := normalizeCachePath(p)
+	fs.chunks.InvalidateFile(p)
+	fs.meta.Invalidate(p)
+	fs.hMu.RLock()
+	for _, h := range fs.byFH {
+		if normalizeCachePath(h.fullPath) == norm {
+			h.invalidateVer()
+		}
+	}
+	fs.hMu.RUnlock()
+}
+
 func (fs *SMBUnionFS) CloseBackend() {
+	fs.ClearCache()
 	fs.hMu.Lock()
 	for id, h := range fs.byFH {
 		_ = h.file.Close()
@@ -280,17 +323,23 @@ func (fs *SMBUnionFS) Statfs(p string, stat *fuse.Statfs_t) int {
 }
 
 func (fs *SMBUnionFS) Getattr(p string, stat *fuse.Stat_t, fh uint64) int {
+	bypassCache := false
 	if fh != ^uint64(0) && fh != 0 {
 		fs.hMu.RLock()
 		h, ok := fs.byFH[fh]
 		fs.hMu.RUnlock()
 		if ok {
 			h.mu.Lock()
-			fi, err := h.file.Stat()
-			h.mu.Unlock()
-			if err == nil {
-				fillPosixStat(stat, fi.IsDir(), fi.Size(), fi.ModTime(), fs.readOnly)
-				return 0
+			if h.dirty {
+				bypassCache = true
+				fi, err := h.file.Stat()
+				h.mu.Unlock()
+				if err == nil {
+					fillPosixStat(stat, fi.IsDir(), fi.Size(), fi.ModTime(), fs.readOnly)
+					return 0
+				}
+			} else {
+				h.mu.Unlock()
 			}
 		}
 	}
@@ -307,11 +356,34 @@ func (fs *SMBUnionFS) Getattr(p string, stat *fuse.Stat_t, fh uint64) int {
 		fillPosixStat(stat, true, 0, time.Now(), fs.readOnly)
 		return 0
 	}
+	if !bypassCache {
+		if ca, exists, hit := fs.meta.GetAttr(p); hit {
+			if !exists {
+				return -fuse.ENOENT
+			}
+			fillPosixStat(stat, ca.IsDir, ca.Size, time.Unix(0, ca.ModifyTimeNs), fs.readOnly)
+			return 0
+		}
+	}
 	fi, err := ms.share.Stat(sub)
 	if err != nil {
-		return mapOSFileErr(err)
+		rc := mapOSFileErr(err)
+		if rc == -fuse.ENOENT {
+			fs.meta.PutNotFound(p)
+		}
+		return rc
 	}
-	fillPosixStat(stat, fi.IsDir(), fi.Size(), fi.ModTime(), fs.readOnly)
+	mt := fi.ModTime()
+	fs.meta.PutAttr(p, CachedAttr{
+		Name:         fi.Name(),
+		IsDir:        fi.IsDir(),
+		Size:         fi.Size(),
+		ModifyTimeNs: mt.UnixNano(),
+	})
+	if !fi.IsDir() {
+		fs.chunks.ValidateFile(p, FileVersion{MtimeNs: mt.UnixNano(), Size: fi.Size(), Valid: true})
+	}
+	fillPosixStat(stat, fi.IsDir(), fi.Size(), mt, fs.readOnly)
 	return 0
 }
 
@@ -347,21 +419,41 @@ func (fs *SMBUnionFS) Readdir(p string, fill func(name string, stat *fuse.Stat_t
 		return 0
 	}
 
+	if cached, ok := fs.meta.GetDir(p); ok {
+		for _, e := range cached {
+			var st fuse.Stat_t
+			fillPosixStat(&st, e.IsDir, e.Size, time.Unix(0, e.ModifyTimeNs), fs.readOnly)
+			if !fill(e.Name, &st, 0) {
+				return 0
+			}
+		}
+		return 0
+	}
+
 	entries, err := ms.share.ReadDir(sub)
 	if err != nil {
 		return mapOSFileErr(err)
 	}
+	cached := make([]CachedAttr, 0, len(entries))
 	for _, e := range entries {
 		name := e.Name()
 		if name == "." || name == ".." {
 			continue
 		}
+		mt := e.ModTime()
+		cached = append(cached, CachedAttr{
+			Name:         name,
+			IsDir:        e.IsDir(),
+			Size:         e.Size(),
+			ModifyTimeNs: mt.UnixNano(),
+		})
 		var st fuse.Stat_t
-		fillPosixStat(&st, e.IsDir(), e.Size(), e.ModTime(), fs.readOnly)
+		fillPosixStat(&st, e.IsDir(), e.Size(), mt, fs.readOnly)
 		if !fill(name, &st, 0) {
 			return 0
 		}
 	}
+	fs.meta.PutDir(p, cached)
 	return 0
 }
 
@@ -375,7 +467,11 @@ func (fs *SMBUnionFS) Mkdir(p string, mode uint32) int {
 	if !ok || isVRoot || sub == "." {
 		return -fuse.EACCES
 	}
-	return mapOSFileErr(ms.share.Mkdir(sub, 0755))
+	rc := mapOSFileErr(ms.share.Mkdir(sub, 0755))
+	if rc == 0 {
+		fs.meta.Invalidate(p)
+	}
+	return rc
 }
 
 func (fs *SMBUnionFS) Rmdir(p string) int {
@@ -386,7 +482,12 @@ func (fs *SMBUnionFS) Rmdir(p string) int {
 	if !ok || isVRoot || sub == "." {
 		return -fuse.EACCES
 	}
-	return mapOSFileErr(ms.share.Remove(sub))
+	rc := mapOSFileErr(ms.share.Remove(sub))
+	if rc == 0 {
+		fs.chunks.InvalidatePrefix(p)
+		fs.meta.InvalidateTree(p)
+	}
+	return rc
 }
 
 func (fs *SMBUnionFS) Create(p string, flags int, mode uint32) (int, uint64) {
@@ -413,13 +514,27 @@ func (fs *SMBUnionFS) openCommon(p string, flags int) (int, uint64) {
 	if err != nil {
 		return mapOSFileErr(err), ^uint64(0)
 	}
+	var ver FileVersion
+	if (osFlags & (os.O_TRUNC | os.O_CREATE)) != 0 {
+		fs.invalidatePathCache(p)
+	} else if fi, sErr := f.Stat(); sErr == nil && !fi.IsDir() {
+		ver = FileVersion{MtimeNs: fi.ModTime().UnixNano(), Size: fi.Size(), Valid: true}
+		fs.chunks.ValidateFile(p, ver)
+		fs.meta.PutAttr(p, CachedAttr{
+			Name:         fi.Name(),
+			IsDir:        false,
+			Size:         fi.Size(),
+			ModifyTimeNs: ver.MtimeNs,
+		})
+	}
 	fh := fs.nextFH.Add(1)
 	fs.hMu.Lock()
 	fs.byFH[fh] = &smbHandle{
-		file:    f,
-		alias:   ms.alias,
-		relPath: sub,
-		ra:      NewReadAheadBuf(fs.readAheadKB),
+		file:     f,
+		alias:    ms.alias,
+		relPath:  sub,
+		fullPath: p,
+		ver:      ver,
 	}
 	fs.hMu.Unlock()
 	return 0, fh
@@ -432,7 +547,7 @@ func (fs *SMBUnionFS) Read(p string, buff []byte, ofst int64, fh uint64) int {
 	if !ok {
 		return -fuse.EBADF
 	}
-	return h.ra.Read(buff, ofst, func(dst []byte, off int64) (int, int) {
+	return fs.chunks.Read(h.fullPath, h.getVer(), buff, ofst, &h.cursor, func(dst []byte, off int64) (int, int) {
 		h.mu.Lock()
 		n, err := h.file.ReadAt(dst, off)
 		h.mu.Unlock()
@@ -455,8 +570,11 @@ func (fs *SMBUnionFS) Write(p string, buff []byte, ofst int64, fh uint64) int {
 	}
 	h.mu.Lock()
 	n, err := h.file.WriteAt(buff, ofst)
+	if err == nil {
+		h.dirty = true
+	}
 	h.mu.Unlock()
-	h.ra.Invalidate()
+	fs.invalidatePathCache(h.fullPath)
 	if err != nil {
 		return mapOSFileErr(err)
 	}
@@ -492,8 +610,9 @@ func (fs *SMBUnionFS) Truncate(p string, size int64, fh uint64) int {
 		if ok {
 			h.mu.Lock()
 			err := h.file.Truncate(size)
+			h.dirty = true
 			h.mu.Unlock()
-			h.ra.Invalidate()
+			fs.invalidatePathCache(h.fullPath)
 			return mapOSFileErr(err)
 		}
 	}
@@ -501,6 +620,7 @@ func (fs *SMBUnionFS) Truncate(p string, size int64, fh uint64) int {
 	if !ok || isVRoot || sub == "." {
 		return -fuse.EACCES
 	}
+	fs.invalidatePathCache(p)
 	return mapOSFileErr(ms.share.Truncate(sub, size))
 }
 
@@ -513,6 +633,12 @@ func (fs *SMBUnionFS) Rename(oldp, newp string) int {
 	if !ok1 || !ok2 || oldVRoot || newVRoot || oldSub == "." || newSub == "." {
 		return -fuse.EACCES
 	}
+	defer func() {
+		fs.chunks.InvalidatePrefix(oldp)
+		fs.chunks.InvalidatePrefix(newp)
+		fs.meta.InvalidateTree(oldp)
+		fs.meta.InvalidateTree(newp)
+	}()
 	if oldMS == newMS {
 		if err := oldMS.share.Rename(oldSub, newSub); err != nil {
 			// Fallback overwrite for atomic Office saves when target exists
@@ -551,7 +677,11 @@ func (fs *SMBUnionFS) Unlink(p string) int {
 	if !ok || isVRoot || sub == "." {
 		return -fuse.EACCES
 	}
-	return mapOSFileErr(ms.share.Remove(sub))
+	rc := mapOSFileErr(ms.share.Remove(sub))
+	if rc == 0 {
+		fs.invalidatePathCache(p)
+	}
+	return rc
 }
 
 func (fs *SMBUnionFS) Utimens(p string, tmsp []fuse.Timespec) int {
@@ -578,6 +708,7 @@ func (fs *SMBUnionFS) Utimens(p string, tmsp []fuse.Timespec) int {
 		mtime = time.Now()
 	}
 	_ = ms.share.Chtimes(sub, atime, mtime)
+	fs.meta.Invalidate(p)
 	return 0
 }
 
