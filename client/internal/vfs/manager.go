@@ -47,9 +47,10 @@ type mountedEntry struct {
 
 // DriveManager manages concurrent multi-protocol mounts (LanDrive, SMB Union, SFTP, WebDAV).
 type DriveManager struct {
-	mu      sync.Mutex
-	cfg     *config.ClientConfig
-	entries map[string]*mountedEntry
+	mu        sync.Mutex
+	cfg       *config.ClientConfig
+	diskCache *DiskCache
+	entries   map[string]*mountedEntry
 
 	OnTOFU         transport.TOFUConfirmFunc
 	OnFPMismatch   transport.FingerprintMismatchFunc
@@ -58,9 +59,11 @@ type DriveManager struct {
 }
 
 func NewDriveManager(cfg *config.ClientConfig) *DriveManager {
+	_, _, _, _, _, diskMB := cfg.GetOptions()
 	return &DriveManager{
-		cfg:     cfg,
-		entries: make(map[string]*mountedEntry),
+		cfg:       cfg,
+		diskCache: NewDiskCache("", diskMB),
+		entries:   make(map[string]*mountedEntry),
 	}
 }
 
@@ -184,7 +187,23 @@ func (m *DriveManager) ClearAllCaches() {
 	for _, fsImpl := range list {
 		fsImpl.ClearCache()
 	}
-	applog.Info("CACHE", "", "已手动清空全部已挂载磁盘的内存读缓存与元数据缓存")
+	if m.diskCache != nil {
+		m.diskCache.Clear()
+	}
+	applog.Info("CACHE", "", "已手动清空全部已挂载磁盘的内存读缓存、元数据缓存与本地 SSD 磁盘缓存")
+}
+
+func (m *DriveManager) UpdateDiskCacheMB(mb int) {
+	if m.diskCache != nil {
+		m.diskCache.SetMaxMB(mb)
+	}
+}
+
+func (m *DriveManager) GetDiskCacheStats() DiskCacheStats {
+	if m.diskCache == nil {
+		return DiskCacheStats{}
+	}
+	return m.diskCache.Stats()
 }
 
 func (m *DriveManager) GetTotalCacheStats() CacheStats {
@@ -214,7 +233,7 @@ func (m *DriveManager) Connect(driveID string) error {
 	if !ok {
 		return fmt.Errorf("未找到磁盘配置 (%s)", driveID)
 	}
-	_, _, fileInfoTimeoutMs, readAheadKB, cacheSizeMB := m.cfg.GetOptions()
+	_, _, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, _ := m.cfg.GetOptions()
 
 	m.mu.Lock()
 	if cur, exists := m.entries[driveID]; exists && (cur.connected || cur.connecting) {
@@ -240,9 +259,13 @@ func (m *DriveManager) Connect(driveID string) error {
 	var volName string
 	var err error
 
+	volName = strings.TrimSpace(drv.Name)
+	if volName == "" {
+		volName = "LanDrive"
+	}
+
 	switch drv.Protocol {
 	case config.ProtoLanDrive:
-		volName = fmt.Sprintf("LanDrive (%s)", drv.Name)
 		serverAddr := strings.TrimSpace(drv.ServerAddr)
 		if serverAddr == "" && drv.Host != "" {
 			port := drv.Port
@@ -285,21 +308,18 @@ func (m *DriveManager) Connect(driveID string) error {
 			},
 		})
 		if err == nil {
-			ldFS = NewLanDriveFS(ldSess, fileInfoTimeoutMs, readAheadKB, cacheSizeMB)
+			ldFS = NewLanDriveFS(driveID, ldSess, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache)
 			fsImpl = ldFS
 		}
 
 	case config.ProtoSMB:
-		volName = fmt.Sprintf("SMB (%s)", drv.Name)
-		fsImpl, err = NewSMBUnionFS(drv, fileInfoTimeoutMs, readAheadKB, cacheSizeMB)
+		fsImpl, err = NewSMBUnionFS(drv, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache)
 
 	case config.ProtoSFTP:
-		volName = fmt.Sprintf("SFTP (%s)", drv.Name)
-		fsImpl, err = NewSFTPFS(drv, fileInfoTimeoutMs, readAheadKB, cacheSizeMB)
+		fsImpl, err = NewSFTPFS(drv, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache)
 
 	case config.ProtoWebDAV:
-		volName = fmt.Sprintf("WebDAV (%s)", drv.Name)
-		fsImpl, err = NewWebDAVFS(drv, fileInfoTimeoutMs, readAheadKB, cacheSizeMB)
+		fsImpl, err = NewWebDAVFS(drv, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache)
 
 	default:
 		err = fmt.Errorf("不支持的协议类型: %s", drv.Protocol)

@@ -90,6 +90,7 @@ func NewWebConsole(cfg *config.ClientConfig, mgr *vfs.DriveManager, uploader *up
 	mux.HandleFunc("/api/drives/connect", wc.auth(wc.handleDriveConnect))
 	mux.HandleFunc("/api/drives/disconnect", wc.auth(wc.handleDriveDisconnect))
 	mux.HandleFunc("/api/drives/letter", wc.auth(wc.handleDriveLetter))
+	mux.HandleFunc("/api/drives/rename", wc.auth(wc.handleDriveRename))
 	mux.HandleFunc("/api/drives/move", wc.auth(wc.handleDriveMove))
 	mux.HandleFunc("/api/drives/open", wc.auth(wc.handleDriveOpen))
 	mux.HandleFunc("/api/drives/available-letters", wc.auth(wc.handleAvailableLetters))
@@ -214,20 +215,22 @@ func (wc *WebConsole) auth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (wc *WebConsole) handleBootstrap(w http.ResponseWriter, r *http.Request) {
-	autoStart, minTray, fiTimeout, raKB, cacheMB := wc.cfg.GetOptions()
+	autoStart, minTray, fiTimeout, raKB, cacheMB, diskMB := wc.cfg.GetOptions()
 	writeJSONResp(w, http.StatusOK, map[string]interface{}{
-		"version":           "2.0.2",
+		"version":           "2.0.3",
 		"drives":            wc.mgr.ListViews(),
 		"available_letters": vfs.ListAvailableDrives(""),
 		"winfsp":            vfs.EnsureWinFspEnv(),
 		"uploads":           wc.uploader.List(),
 		"cache_stats":       wc.mgr.GetTotalCacheStats(),
+		"disk_cache_stats":  wc.mgr.GetDiskCacheStats(),
 		"options": map[string]interface{}{
 			"auto_start":           autoStart,
 			"minimize_to_tray":     minTray,
 			"file_info_timeout_ms": fiTimeout,
 			"read_ahead_kb":        raKB,
 			"cache_size_mb":        cacheMB,
+			"disk_cache_mb":        diskMB,
 		},
 	})
 }
@@ -369,6 +372,45 @@ func (wc *WebConsole) handleDriveLetter(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
+	wc.BroadcastDrives()
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "drives": wc.mgr.ListViews()})
+}
+
+func (wc *WebConsole) handleDriveRename(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+		return
+	}
+	var body struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ID == "" || strings.TrimSpace(body.Name) == "" {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "磁盘名称不能为空"})
+		return
+	}
+	newName := strings.TrimSpace(body.Name)
+	wasConnected := false
+	for _, v := range wc.mgr.ListViews() {
+		if v.ID == body.ID && v.Connected {
+			wasConnected = true
+			break
+		}
+	}
+	if wasConnected {
+		wc.mgr.Disconnect(body.ID)
+	}
+	if err := wc.cfg.SetDriveName(body.ID, newName); err != nil {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	if wasConnected {
+		if err := wc.mgr.Connect(body.ID); err != nil {
+			writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error(), "drives": wc.mgr.ListViews()})
+			return
+		}
+	}
+	applog.Info("CONFIG", body.ID, "已将磁盘重命名为「%s」", newName)
 	wc.BroadcastDrives()
 	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "drives": wc.mgr.ListViews()})
 }
@@ -602,14 +644,16 @@ func (wc *WebConsole) handleLogsClear(w http.ResponseWriter, r *http.Request) {
 func (wc *WebConsole) handleOptions(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		autoStart, minTray, fiTimeout, raKB, cacheMB := wc.cfg.GetOptions()
+		autoStart, minTray, fiTimeout, raKB, cacheMB, diskMB := wc.cfg.GetOptions()
 		writeJSONResp(w, http.StatusOK, map[string]interface{}{
 			"auto_start":           autoStart,
 			"minimize_to_tray":     minTray,
 			"file_info_timeout_ms": fiTimeout,
 			"read_ahead_kb":        raKB,
 			"cache_size_mb":        cacheMB,
+			"disk_cache_mb":        diskMB,
 			"cache_stats":          wc.mgr.GetTotalCacheStats(),
+			"disk_cache_stats":     wc.mgr.GetDiskCacheStats(),
 			"winfsp":               vfs.EnsureWinFspEnv(),
 		})
 	case http.MethodPost:
@@ -619,18 +663,20 @@ func (wc *WebConsole) handleOptions(w http.ResponseWriter, r *http.Request) {
 			FileInfoTimeoutMs int  `json:"file_info_timeout_ms"`
 			ReadAheadKB       int  `json:"read_ahead_kb"`
 			CacheSizeMB       int  `json:"cache_size_mb"`
+			DiskCacheMB       int  `json:"disk_cache_mb"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "invalid json"})
 			return
 		}
-		if err := wc.cfg.UpdateOptions(body.AutoStart, body.MinimizeToTray, body.FileInfoTimeoutMs, body.ReadAheadKB, body.CacheSizeMB); err != nil {
+		if err := wc.cfg.UpdateOptions(body.AutoStart, body.MinimizeToTray, body.FileInfoTimeoutMs, body.ReadAheadKB, body.CacheSizeMB, body.DiskCacheMB); err != nil {
 			writeJSONResp(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
 			return
 		}
-		applog.Info("OPTIONS", "", "全局选项已保存（元数据缓存=%dms，顺序预读=%dKB，读缓存=%dMB，开机自启=%v）",
-			body.FileInfoTimeoutMs, body.ReadAheadKB, body.CacheSizeMB, body.AutoStart)
-		writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true})
+		wc.mgr.UpdateDiskCacheMB(body.DiskCacheMB)
+		applog.Info("OPTIONS", "", "全局选项已保存（元数据缓存=%dms，顺序预读=%dKB，内存读缓存=%dMB，本地SSD缓存=%dMB，开机自启=%v）",
+			body.FileInfoTimeoutMs, body.ReadAheadKB, body.CacheSizeMB, body.DiskCacheMB, body.AutoStart)
+		writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "disk_cache_stats": wc.mgr.GetDiskCacheStats()})
 	default:
 		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
 	}
@@ -643,8 +689,9 @@ func (wc *WebConsole) handleCacheClear(w http.ResponseWriter, r *http.Request) {
 	}
 	wc.mgr.ClearAllCaches()
 	writeJSONResp(w, http.StatusOK, map[string]interface{}{
-		"ok":          true,
-		"cache_stats": wc.mgr.GetTotalCacheStats(),
+		"ok":               true,
+		"cache_stats":      wc.mgr.GetTotalCacheStats(),
+		"disk_cache_stats": wc.mgr.GetDiskCacheStats(),
 	})
 }
 
