@@ -134,7 +134,7 @@
     flex-shrink: 0;
     border-bottom: 1px solid #191f26;
   }
-  .topbar-title { font-size: 17px; font-weight: 700; margin-right: auto; letter-spacing: 0.2px; }
+  .topbar-title { font-size: 17px; font-weight: 700; margin-right: auto; letter-spacing: 0.2px; white-space: nowrap; flex-shrink: 0; }
   .dark-input {
     background: #1a2027;
     border: 1px solid var(--dark-border);
@@ -374,9 +374,12 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 12px;
     font-size: 12px;
     color: #64748b;
     flex-shrink: 0;
+    white-space: nowrap;
+    overflow: hidden;
   }
   .status-drv-ok { color: #15803d; font-weight: 500; }
   .status-drv-warn { color: #b45309; font-weight: 600; cursor: pointer; text-decoration: underline; }
@@ -713,6 +716,19 @@
             <tbody id="hostLocksTbody"></tbody>
           </table>
         </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>最近检测到的文件占用冲突记录</span>
+            <span style="font-size:12px;color:#6b7280;font-weight:400;">点击右侧「定位反查」可立即查看该文件当前的网络/宿主机占用</span>
+          </div>
+          <table>
+            <thead>
+              <tr><th>时间</th><th>文件</th><th>冲突类型</th><th>当前占用方</th><th>请求方</th><th>操作</th></tr>
+            </thead>
+            <tbody id="recentConflictsTbody"></tbody>
+          </table>
+        </div>
       </section>
 
       <!-- 5. Options Module -->
@@ -758,7 +774,7 @@
             <div class="proto-badge proto-landrive" style="width:56px;height:56px;border-radius:14px;font-size:15px;">LD</div>
             <div>
               <h2 style="font-size:18px;margin-bottom:2px;">LanDrive 多协议安全网络磁盘客户端</h2>
-              <div style="color:#6b7280;font-size:13px;">版本 v2.0.0 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
+              <div style="color:#6b7280;font-size:13px;">版本 v2.0.1 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
             </div>
           </div>
           <div style="font-size:13px;line-height:1.85;color:#374151;">
@@ -962,7 +978,11 @@ async function api(path, opts = {}) {
   }
   const res = await fetch(path, Object.assign({}, opts, { headers }));
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  if (!res.ok) {
+    const err = new Error(data.error || ('HTTP ' + res.status));
+    err.data = data;
+    throw err;
+  }
   return data;
 }
 
@@ -1541,6 +1561,7 @@ async function loadLocks() {
     roleBadge.className = 'tag tag-gray';
     netTb.innerHTML = '<tr><td colspan="7" style="text-align:center;color:#9ca3af;padding:22px;">请先在「磁盘」模块连接一个 LanDrive 专用协议磁盘</td></tr>';
     hostTb.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#9ca3af;padding:18px;">暂无数据</td></tr>';
+    api('/api/locks').then(d => renderRecentConflicts(d.recent_conflicts || [])).catch(() => renderRecentConflicts([]));
     return;
   }
 
@@ -1552,11 +1573,12 @@ async function loadLocks() {
   try {
     const d = await api(`/api/locks?drive_id=${encodeURIComponent(driveId)}&rel_path=${encodeURIComponent(relPath)}`);
     notice.classList.add('hidden');
-    const net = d.network_locks || [];
+    const net = d.handles || d.network_locks || [];
     const host = d.host_locks || [];
+    renderRecentConflicts(d.recent_conflicts || []);
 
     netTb.innerHTML = !net.length
-      ? '<tr><td colspan="7" style="text-align:center;color:#9ca3af;padding:22px;">当前没有活跃的网络文件占用</td></tr>'
+      ? '<tr><td colspan="7" style="text-align:center;color:#9ca3af;padding:22px;">当前没有活跃的网络文件占用（若其他客户端正在打开文件，将在此实时显示）</td></tr>'
       : net.map(h => `<tr>
           <td>#${h.handle_id}</td>
           <td><strong>${esc(h.rel_path)}</strong></td>
@@ -1564,7 +1586,7 @@ async function loadLocks() {
           <td>${esc(h.client_hostname || '-')} <span style="color:#6b7280;">(${esc(h.client_ip)})</span></td>
           <td><span class="tag ${h.access_mode.includes('WRITE') ? 'tag-amber' : 'tag-green'}">${esc(h.access_mode)}</span></td>
           <td>${fmtDuration(h.duration_sec)}</td>
-          <td><button class="btn btn-danger-solid btn-sm" onclick="forceUnlock('${driveId}', ${h.handle_id}, '${esc(h.rel_path)}')">强制解除</button></td>
+          <td><button class="btn btn-danger-solid btn-sm" onclick="forceUnlock('${driveId}', ${h.handle_id}, decodeURIComponent('${encodeURIComponent(h.rel_path || '')}'))">强制解除</button></td>
         </tr>`).join('');
 
     hostTb.innerHTML = !host.length
@@ -1580,8 +1602,44 @@ async function loadLocks() {
     notice.classList.remove('hidden');
     netTb.innerHTML = '<tr><td colspan="7" style="text-align:center;color:#9ca3af;padding:20px;">无权限或连接异常</td></tr>';
     hostTb.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#9ca3af;padding:16px;">-</td></tr>';
+    if (e.data && e.data.recent_conflicts) renderRecentConflicts(e.data.recent_conflicts);
   }
 }
+
+function renderRecentConflicts(items) {
+  const tb = document.getElementById('recentConflictsTbody');
+  if (!tb) return;
+  if (!items || !items.length) {
+    tb.innerHTML = '<tr><td colspan="6" style="text-align:center;color:#9ca3af;padding:16px;">暂无近期冲突记录</td></tr>';
+    return;
+  }
+  tb.innerHTML = items.map(ev => {
+    const ts = ev.timestamp ? new Date(ev.timestamp).toLocaleTimeString() : '-';
+    const holder = ev.conflict_type === 'LOCAL_HOST'
+      ? `宿主机 ${ev.local_process_name || '进程'} (PID:${ev.local_pid || '-'})`
+      : `${ev.holder_user || '-'} (${ev.holder_host || ev.holder_ip || '-'})`;
+    const typeTag = ev.conflict_type === 'LOCAL_HOST'
+      ? '<span class="tag tag-amber">宿主机占用</span>'
+      : '<span class="tag tag-blue">网络占用</span>';
+    return `<tr>
+      <td>${esc(ts)}</td>
+      <td><strong>${esc(ev.share_name || '')}:${esc(ev.rel_path || '')}</strong></td>
+      <td>${typeTag}</td>
+      <td>${esc(holder)}</td>
+      <td>${esc(ev.requester_user || '-')} (${esc(ev.requester_host || '-')})</td>
+      <td><button class="btn btn-outline btn-sm" onclick="inspectConflictPath(decodeURIComponent('${encodeURIComponent(ev.rel_path || '')}'))">定位反查</button></td>
+    </tr>`;
+  }).join('');
+}
+
+function inspectConflictPath(relPath) {
+  document.getElementById('lockPathInput').value = relPath;
+  loadLocks();
+}
+
+setInterval(() => {
+  if (state.view === 'locks') loadLocks();
+}, 3000);
 
 async function forceUnlock(driveId, handleId, relPath) {
   if (!confirm(`确认强制解除句柄 #${handleId}（${relPath}）？\n对应客户端未保存的写入可能会中断。`)) return;
