@@ -172,7 +172,12 @@ func (fs *SFTPFS) CloseBackend() {
 	fs.ClearCache()
 	fs.hMu.Lock()
 	for id, h := range fs.byFH {
-		_ = h.file.Close()
+		h.mu.Lock()
+		if h.file != nil {
+			_ = h.file.Close()
+			h.file = nil
+		}
+		h.mu.Unlock()
 		delete(fs.byFH, id)
 	}
 	fs.hMu.Unlock()
@@ -181,6 +186,24 @@ func (fs *SFTPFS) CloseBackend() {
 	}
 	if fs.sshClient != nil {
 		_ = fs.sshClient.Close()
+	}
+}
+
+func (fs *SFTPFS) closeHandlesForPath(p string) {
+	target := normalizeCachePath(p)
+	fs.hMu.RLock()
+	all := make([]*sftpHandle, 0, len(fs.byFH))
+	for _, h := range fs.byFH {
+		all = append(all, h)
+	}
+	fs.hMu.RUnlock()
+	for _, h := range all {
+		h.mu.Lock()
+		if normalizeCachePath(h.fullPath) == target && h.file != nil {
+			_ = h.file.Close()
+			h.file = nil
+		}
+		h.mu.Unlock()
 	}
 }
 
@@ -245,7 +268,7 @@ func (fs *SFTPFS) Getattr(p string, stat *fuse.Stat_t, fh uint64) int {
 		fs.hMu.RUnlock()
 		if ok {
 			h.mu.Lock()
-			if h.dirty {
+			if h.dirty && h.file != nil {
 				bypassCache = true
 				fi, err := h.file.Stat()
 				h.mu.Unlock()
@@ -419,6 +442,10 @@ func (fs *SFTPFS) Read(p string, buff []byte, ofst int64, fh uint64) int {
 	}
 	return fs.chunks.Read(h.fullPath, h.getVer(), buff, ofst, &h.cursor, func(dst []byte, off int64) (int, int) {
 		h.mu.Lock()
+		if h.file == nil {
+			h.mu.Unlock()
+			return 0, -fuse.EBADF
+		}
 		n, err := h.file.ReadAt(dst, off)
 		h.mu.Unlock()
 		if err != nil && err != io.EOF {
@@ -439,6 +466,10 @@ func (fs *SFTPFS) Write(p string, buff []byte, ofst int64, fh uint64) int {
 		return -fuse.EBADF
 	}
 	h.mu.Lock()
+	if h.file == nil {
+		h.mu.Unlock()
+		return -fuse.EBADF
+	}
 	n, err := h.file.WriteAt(buff, ofst)
 	if err == nil {
 		h.dirty = true
@@ -463,7 +494,10 @@ func (fs *SFTPFS) Release(p string, fh uint64) int {
 	fs.hMu.Unlock()
 	if ok {
 		h.mu.Lock()
-		_ = h.file.Close()
+		if h.file != nil {
+			_ = h.file.Close()
+			h.file = nil
+		}
 		h.mu.Unlock()
 	}
 	return 0
@@ -479,11 +513,14 @@ func (fs *SFTPFS) Truncate(p string, size int64, fh uint64) int {
 		fs.hMu.RUnlock()
 		if ok {
 			h.mu.Lock()
-			err := h.file.Truncate(size)
-			h.dirty = true
+			if h.file != nil {
+				err := h.file.Truncate(size)
+				h.dirty = true
+				h.mu.Unlock()
+				fs.invalidatePathCache(h.fullPath)
+				return mapOSFileErr(err)
+			}
 			h.mu.Unlock()
-			fs.invalidatePathCache(h.fullPath)
-			return mapOSFileErr(err)
 		}
 	}
 	fs.invalidatePathCache(p)
@@ -503,7 +540,10 @@ func (fs *SFTPFS) Rename(oldp, newp string) int {
 	o := fs.remotePath(oldp)
 	n := fs.remotePath(newp)
 	if err := fs.client.PosixRename(o, n); err != nil {
-		_ = fs.client.Remove(n)
+		fs.closeHandlesForPath(oldp)
+		if !strings.EqualFold(o, n) {
+			_ = fs.client.Remove(n)
+		}
 		return mapOSFileErr(fs.client.Rename(o, n))
 	}
 	return 0
@@ -513,7 +553,13 @@ func (fs *SFTPFS) Unlink(p string) int {
 	if fs.readOnly {
 		return -fuse.EROFS
 	}
-	rc := mapOSFileErr(fs.client.Remove(fs.remotePath(p)))
+	err := fs.client.Remove(fs.remotePath(p))
+	if err != nil {
+		// Some SFTP servers (e.g. Windows OpenSSH) reject unlink while WinFsp still holds an open handle.
+		fs.closeHandlesForPath(p)
+		err = fs.client.Remove(fs.remotePath(p))
+	}
+	rc := mapOSFileErr(err)
 	if rc == 0 {
 		fs.invalidatePathCache(p)
 	}

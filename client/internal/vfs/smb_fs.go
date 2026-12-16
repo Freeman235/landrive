@@ -16,6 +16,7 @@ import (
 
 	"github.com/billziss-gh/cgofuse/fuse"
 	"github.com/hirochachacha/go-smb2"
+	"landrive/client/internal/applog"
 	"landrive/client/internal/config"
 )
 
@@ -27,15 +28,41 @@ type smbMountedShare struct {
 
 type smbHandle struct {
 	mu       sync.Mutex
+	ms       *smbMountedShare
 	file     *smb2.File
 	alias    string
 	relPath  string
 	fullPath string
+	osFlags  int
 	dirty    bool
+	unlinked bool
 
 	verMu  sync.RWMutex
 	ver    FileVersion
 	cursor ReadCursor
+}
+
+func (h *smbHandle) closeFileLocked() {
+	if h.file != nil {
+		_ = h.file.Close()
+		h.file = nil
+	}
+}
+
+func (h *smbHandle) ensureOpenLocked() (*smb2.File, error) {
+	if h.file != nil {
+		return h.file, nil
+	}
+	if h.unlinked || h.ms == nil {
+		return nil, os.ErrNotExist
+	}
+	reopenFlags := h.osFlags &^ (os.O_CREATE | os.O_EXCL | os.O_TRUNC)
+	f, err := h.ms.share.OpenFile(h.relPath, reopenFlags, 0666)
+	if err != nil {
+		return nil, err
+	}
+	h.file = f
+	return f, nil
 }
 
 func (h *smbHandle) getVer() FileVersion {
@@ -57,6 +84,7 @@ type SMBUnionFS struct {
 	fuse.FileSystemBase
 	readySignal
 
+	driveID         string
 	readOnly        bool
 	singleShareRoot bool
 	chunks          *ChunkCache
@@ -180,6 +208,7 @@ func NewSMBUnionFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cach
 
 	return &SMBUnionFS{
 		readySignal:     newReadySignal(),
+		driveID:         cfg.ID,
 		readOnly:        cfg.ReadOnly,
 		singleShareRoot: cfg.SingleShareRoot && len(mounted) == 1,
 		chunks:          NewChunkCacheWithDisk(cfg.ID, cacheSizeMB, readAheadKB, disk),
@@ -210,19 +239,28 @@ func (fs *SMBUnionFS) invalidatePathCache(p string) {
 	fs.chunks.InvalidateFile(p)
 	fs.meta.Invalidate(p)
 	fs.hMu.RLock()
+	handles := make([]*smbHandle, 0, len(fs.byFH))
 	for _, h := range fs.byFH {
-		if normalizeCachePath(h.fullPath) == norm {
+		handles = append(handles, h)
+	}
+	fs.hMu.RUnlock()
+	for _, h := range handles {
+		h.mu.Lock()
+		match := normalizeCachePath(h.fullPath) == norm
+		h.mu.Unlock()
+		if match {
 			h.invalidateVer()
 		}
 	}
-	fs.hMu.RUnlock()
 }
 
 func (fs *SMBUnionFS) CloseBackend() {
 	fs.ClearCache()
 	fs.hMu.Lock()
 	for id, h := range fs.byFH {
-		_ = h.file.Close()
+		h.mu.Lock()
+		h.closeFileLocked()
+		h.mu.Unlock()
 		delete(fs.byFH, id)
 	}
 	fs.hMu.Unlock()
@@ -235,6 +273,60 @@ func (fs *SMBUnionFS) CloseBackend() {
 	}
 	if fs.conn != nil {
 		_ = fs.conn.Close()
+	}
+}
+
+// closeHandlesForPath closes any active SMB2 handles opened by this mount for path p.
+// Required because WinFsp FUSE calls Unlink/Rename BEFORE Release, while go-smb2 opens files
+// without FILE_SHARE_DELETE and calls Remove/Rename with ShareAccess=FILE_SHARE_DELETE only,
+// causing Samba/NAS servers to return STATUS_SHARING_VIOLATION against our own open handle.
+func (fs *SMBUnionFS) closeHandlesForPath(p string, markUnlinked bool) []*smbHandle {
+	target := normalizeCachePath(p)
+	fs.hMu.RLock()
+	all := make([]*smbHandle, 0, len(fs.byFH))
+	for _, h := range fs.byFH {
+		all = append(all, h)
+	}
+	fs.hMu.RUnlock()
+
+	var matched []*smbHandle
+	for _, h := range all {
+		h.mu.Lock()
+		if normalizeCachePath(h.fullPath) == target {
+			h.closeFileLocked()
+			if markUnlinked {
+				h.unlinked = true
+			}
+			matched = append(matched, h)
+		}
+		h.mu.Unlock()
+	}
+	return matched
+}
+
+func (fs *SMBUnionFS) closeHandlesUnderPrefix(p string, markUnlinked bool) {
+	target := normalizeCachePath(p)
+	prefix := target
+	if !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	fs.hMu.RLock()
+	all := make([]*smbHandle, 0, len(fs.byFH))
+	for _, h := range fs.byFH {
+		all = append(all, h)
+	}
+	fs.hMu.RUnlock()
+
+	for _, h := range all {
+		h.mu.Lock()
+		hp := normalizeCachePath(h.fullPath)
+		if hp == target || strings.HasPrefix(hp, prefix) {
+			h.closeFileLocked()
+			if markUnlinked {
+				h.unlinked = true
+			}
+		}
+		h.mu.Unlock()
 	}
 }
 
@@ -330,7 +422,7 @@ func (fs *SMBUnionFS) Getattr(p string, stat *fuse.Stat_t, fh uint64) int {
 		fs.hMu.RUnlock()
 		if ok {
 			h.mu.Lock()
-			if h.dirty {
+			if h.dirty && h.file != nil {
 				bypassCache = true
 				fi, err := h.file.Stat()
 				h.mu.Unlock()
@@ -482,10 +574,14 @@ func (fs *SMBUnionFS) Rmdir(p string) int {
 	if !ok || isVRoot || sub == "." {
 		return -fuse.EACCES
 	}
-	rc := mapOSFileErr(ms.share.Remove(sub))
+	fs.closeHandlesUnderPrefix(p, true)
+	err := ms.share.Remove(sub)
+	rc := mapOSFileErr(err)
 	if rc == 0 {
 		fs.chunks.InvalidatePrefix(p)
 		fs.meta.InvalidateTree(p)
+	} else {
+		applog.Warn("SMB", fs.driveID, "删除目录 %s 失败: %v", p, err)
 	}
 	return rc
 }
@@ -534,10 +630,12 @@ func (fs *SMBUnionFS) openCommon(p string, flags int) (int, uint64) {
 	fh := fs.nextFH.Add(1)
 	fs.hMu.Lock()
 	fs.byFH[fh] = &smbHandle{
+		ms:       ms,
 		file:     f,
 		alias:    ms.alias,
 		relPath:  sub,
 		fullPath: p,
+		osFlags:  osFlags,
 		ver:      ver,
 	}
 	fs.hMu.Unlock()
@@ -551,9 +649,17 @@ func (fs *SMBUnionFS) Read(p string, buff []byte, ofst int64, fh uint64) int {
 	if !ok {
 		return -fuse.EBADF
 	}
-	return fs.chunks.Read(h.fullPath, h.getVer(), buff, ofst, &h.cursor, func(dst []byte, off int64) (int, int) {
+	h.mu.Lock()
+	fullPath := h.fullPath
+	h.mu.Unlock()
+	return fs.chunks.Read(fullPath, h.getVer(), buff, ofst, &h.cursor, func(dst []byte, off int64) (int, int) {
 		h.mu.Lock()
-		n, err := h.file.ReadAt(dst, off)
+		f, oErr := h.ensureOpenLocked()
+		if oErr != nil {
+			h.mu.Unlock()
+			return 0, mapOSFileErr(oErr)
+		}
+		n, err := f.ReadAt(dst, off)
 		h.mu.Unlock()
 		if err != nil && err != io.EOF {
 			return 0, mapOSFileErr(err)
@@ -573,19 +679,25 @@ func (fs *SMBUnionFS) Write(p string, buff []byte, ofst int64, fh uint64) int {
 		return -fuse.EBADF
 	}
 	h.mu.Lock()
-	n, err := h.file.WriteAt(buff, ofst)
+	f, oErr := h.ensureOpenLocked()
+	if oErr != nil {
+		h.mu.Unlock()
+		return mapOSFileErr(oErr)
+	}
+	n, err := f.WriteAt(buff, ofst)
 	if err == nil {
 		h.dirty = true
 	}
+	fullPath := h.fullPath
 	h.mu.Unlock()
-	fs.invalidatePathCache(h.fullPath)
+	fs.invalidatePathCache(fullPath)
 	if err != nil {
 		return mapOSFileErr(err)
 	}
 	return n
 }
 
-func (fs *SMBUnionFS) Flush(p string, fh uint64) int { return 0 }
+func (fs *SMBUnionFS) Flush(p string, fh uint64) int               { return 0 }
 func (fs *SMBUnionFS) Fsync(p string, datasync bool, fh uint64) int { return 0 }
 
 func (fs *SMBUnionFS) Release(p string, fh uint64) int {
@@ -597,7 +709,7 @@ func (fs *SMBUnionFS) Release(p string, fh uint64) int {
 	fs.hMu.Unlock()
 	if ok {
 		h.mu.Lock()
-		_ = h.file.Close()
+		h.closeFileLocked()
 		h.mu.Unlock()
 	}
 	return 0
@@ -613,10 +725,16 @@ func (fs *SMBUnionFS) Truncate(p string, size int64, fh uint64) int {
 		fs.hMu.RUnlock()
 		if ok {
 			h.mu.Lock()
-			err := h.file.Truncate(size)
+			f, oErr := h.ensureOpenLocked()
+			if oErr != nil {
+				h.mu.Unlock()
+				return mapOSFileErr(oErr)
+			}
+			err := f.Truncate(size)
 			h.dirty = true
+			fullPath := h.fullPath
 			h.mu.Unlock()
-			fs.invalidatePathCache(h.fullPath)
+			fs.invalidatePathCache(fullPath)
 			return mapOSFileErr(err)
 		}
 	}
@@ -637,6 +755,24 @@ func (fs *SMBUnionFS) Rename(oldp, newp string) int {
 	if !ok1 || !ok2 || oldVRoot || newVRoot || oldSub == "." || newSub == "." {
 		return -fuse.EACCES
 	}
+	// Close any local open SMB2 handles on source/target before Rename to prevent go-smb2 sharing violation.
+	movedHandles := fs.closeHandlesForPath(oldp, false)
+	fs.closeHandlesUnderPrefix(oldp, false)
+	if !strings.EqualFold(oldp, newp) {
+		fs.closeHandlesForPath(newp, false)
+	}
+
+	updateMovedHandles := func() {
+		for _, h := range movedHandles {
+			h.mu.Lock()
+			h.ms = newMS
+			h.alias = newMS.alias
+			h.relPath = newSub
+			h.fullPath = newp
+			h.mu.Unlock()
+		}
+	}
+
 	defer func() {
 		fs.chunks.InvalidatePrefix(oldp)
 		fs.chunks.InvalidatePrefix(newp)
@@ -648,32 +784,47 @@ func (fs *SMBUnionFS) Rename(oldp, newp string) int {
 			// Fallback overwrite for atomic Office saves when target exists (never delete source on case-only rename!)
 			if !strings.EqualFold(oldSub, newSub) {
 				_ = oldMS.share.Remove(newSub)
-				return mapOSFileErr(oldMS.share.Rename(oldSub, newSub))
+				if err2 := oldMS.share.Rename(oldSub, newSub); err2 != nil {
+					applog.Warn("SMB", fs.driveID, "重命名 %s -> %s 失败: %v", oldp, newp, err2)
+					return mapOSFileErr(err2)
+				}
+				updateMovedHandles()
+				return 0
 			}
+			applog.Warn("SMB", fs.driveID, "重命名 %s -> %s 失败: %v", oldp, newp, err)
 			return mapOSFileErr(err)
 		}
+		updateMovedHandles()
 		return 0
 	}
 	// Cross-share move inside aggregated SMB drive: stream copy + verify + remove source.
 	src, err := oldMS.share.Open(oldSub)
 	if err != nil {
+		applog.Warn("SMB", fs.driveID, "跨共享移动打开源文件 %s 失败: %v", oldp, err)
 		return mapOSFileErr(err)
 	}
 	defer src.Close()
 	dst, err := newMS.share.OpenFile(newSub, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0666)
 	if err != nil {
+		applog.Warn("SMB", fs.driveID, "跨共享移动创建目标文件 %s 失败: %v", newp, err)
 		return mapOSFileErr(err)
 	}
 	if _, err := io.Copy(dst, src); err != nil {
 		_ = dst.Close()
 		_ = newMS.share.Remove(newSub)
+		applog.Warn("SMB", fs.driveID, "跨共享移动复制 %s -> %s 失败: %v", oldp, newp, err)
 		return mapOSFileErr(err)
 	}
 	if err := dst.Close(); err != nil {
 		return mapOSFileErr(err)
 	}
 	_ = src.Close()
-	return mapOSFileErr(oldMS.share.Remove(oldSub))
+	if err := oldMS.share.Remove(oldSub); err != nil {
+		applog.Warn("SMB", fs.driveID, "跨共享移动后删除源文件 %s 失败: %v", oldp, err)
+		return mapOSFileErr(err)
+	}
+	updateMovedHandles()
+	return 0
 }
 
 func (fs *SMBUnionFS) Unlink(p string) int {
@@ -684,9 +835,20 @@ func (fs *SMBUnionFS) Unlink(p string) int {
 	if !ok || isVRoot || sub == "." {
 		return -fuse.EACCES
 	}
-	rc := mapOSFileErr(ms.share.Remove(sub))
+	// Close any local open SMB2 handles on this path first because WinFsp invokes Unlink()
+	// during Cleanup BEFORE Release(), and go-smb2 OpenFile omits FILE_SHARE_DELETE.
+	closedHandles := fs.closeHandlesForPath(p, true)
+	err := ms.share.Remove(sub)
+	rc := mapOSFileErr(err)
 	if rc == 0 {
 		fs.invalidatePathCache(p)
+	} else {
+		for _, h := range closedHandles {
+			h.mu.Lock()
+			h.unlinked = false
+			h.mu.Unlock()
+		}
+		applog.Warn("SMB", fs.driveID, "删除文件 %s 失败: %v", p, err)
 	}
 	return rc
 }
