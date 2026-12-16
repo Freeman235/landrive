@@ -1,0 +1,660 @@
+//go:build windows
+
+package ui
+
+import (
+	"crypto/rand"
+	"embed"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"landrive/client/internal/applog"
+	"landrive/client/internal/config"
+	"landrive/client/internal/upload"
+	"landrive/client/internal/vfs"
+	"landrive/shared/protocol"
+)
+
+//go:embed web/*
+var embeddedClientWeb embed.FS
+
+// WebConsole serves the embedded AirLiveDrive-style SPA and local JSON/WS API over 127.0.0.1.
+type WebConsole struct {
+	cfg      *config.ClientConfig
+	mgr      *vfs.DriveManager
+	uploader *upload.Manager
+	token    string
+	baseURL  string
+	ln       net.Listener
+	srv      *http.Server
+
+	wsMu      sync.RWMutex
+	wsClients map[*wsSub]struct{}
+	upgrader  websocket.Upgrader
+}
+
+type wsSub struct {
+	conn *websocket.Conn
+	send chan []byte
+	once sync.Once
+}
+
+func (c *wsSub) close() {
+	c.once.Do(func() {
+		close(c.send)
+		_ = c.conn.Close()
+	})
+}
+
+func NewWebConsole(cfg *config.ClientConfig, mgr *vfs.DriveManager, uploader *upload.Manager) (*WebConsole, error) {
+	var raw [16]byte
+	_, _ = rand.Read(raw[:])
+	token := hex.EncodeToString(raw[:])
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+
+	wc := &WebConsole{
+		cfg:       cfg,
+		mgr:       mgr,
+		uploader:  uploader,
+		token:     token,
+		baseURL:   fmt.Sprintf("http://%s/?token=%s", ln.Addr().String(), token),
+		ln:        ln,
+		wsClients: make(map[*wsSub]struct{}),
+		upgrader: websocket.Upgrader{
+			ReadBufferSize:  1024,
+			WriteBufferSize: 8192,
+			CheckOrigin: func(r *http.Request) bool {
+				return strings.HasPrefix(r.RemoteAddr, "127.0.0.1:") || strings.HasPrefix(r.RemoteAddr, "[::1]:")
+			},
+		},
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/bootstrap", wc.auth(wc.handleBootstrap))
+	mux.HandleFunc("/api/drives", wc.auth(wc.handleDrives))
+	mux.HandleFunc("/api/drives/connect", wc.auth(wc.handleDriveConnect))
+	mux.HandleFunc("/api/drives/disconnect", wc.auth(wc.handleDriveDisconnect))
+	mux.HandleFunc("/api/drives/letter", wc.auth(wc.handleDriveLetter))
+	mux.HandleFunc("/api/drives/move", wc.auth(wc.handleDriveMove))
+	mux.HandleFunc("/api/drives/open", wc.auth(wc.handleDriveOpen))
+	mux.HandleFunc("/api/drives/available-letters", wc.auth(wc.handleAvailableLetters))
+	mux.HandleFunc("/api/smb/probe", wc.auth(wc.handleSMBProbe))
+	mux.HandleFunc("/api/locks", wc.auth(wc.handleLocks))
+	mux.HandleFunc("/api/locks/unlock", wc.auth(wc.handleForceUnlock))
+	mux.HandleFunc("/api/uploads", wc.auth(wc.handleUploads))
+	mux.HandleFunc("/api/uploads/stream", wc.auth(wc.handleUploadStream))
+	mux.HandleFunc("/api/uploads/cancel", wc.auth(wc.handleUploadCancel))
+	mux.HandleFunc("/api/uploads/clear", wc.auth(wc.handleUploadClear))
+	mux.HandleFunc("/api/browse-dirs", wc.auth(wc.handleBrowseDirs))
+	mux.HandleFunc("/api/logs", wc.auth(wc.handleLogs))
+	mux.HandleFunc("/api/logs/export", wc.auth(wc.handleLogsExport))
+	mux.HandleFunc("/api/logs/clear", wc.auth(wc.handleLogsClear))
+	mux.HandleFunc("/api/options", wc.auth(wc.handleOptions))
+	mux.HandleFunc("/api/winfsp/repair", wc.auth(wc.handleWinFspRepair))
+	mux.HandleFunc("/ws/events", wc.auth(wc.handleWSEvents))
+
+	sub, err := fs.Sub(embeddedClientWeb, "web")
+	if err != nil {
+		_ = ln.Close()
+		return nil, err
+	}
+	fileSrv := http.FileServer(http.FS(sub))
+	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" && r.URL.Query().Get("token") == wc.token {
+			http.SetCookie(w, &http.Cookie{
+				Name:     "ld_ui_token",
+				Value:    wc.token,
+				Path:     "/",
+				HttpOnly: true,
+				SameSite: http.SameSiteStrictMode,
+			})
+		}
+		fileSrv.ServeHTTP(w, r)
+	}))
+
+	wc.srv = &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	applog.Default.Subscribe(func(e applog.Entry) {
+		wc.broadcast("log", e)
+	})
+
+	go func() {
+		_ = wc.srv.Serve(ln)
+	}()
+
+	// Periodic disk space refresh every 20 seconds for connected drives.
+	go func() {
+		ticker := time.NewTicker(20 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			wc.mgr.RefreshAllSpaces()
+		}
+	}()
+
+	return wc, nil
+}
+
+func (wc *WebConsole) URL() string {
+	return wc.baseURL
+}
+
+func (wc *WebConsole) Close() {
+	if wc.srv != nil {
+		_ = wc.srv.Close()
+	}
+}
+
+func (wc *WebConsole) BroadcastDrives() {
+	wc.broadcast("drives", wc.mgr.ListViews())
+}
+
+func (wc *WebConsole) BroadcastUploads() {
+	wc.broadcast("uploads", wc.uploader.List())
+}
+
+func (wc *WebConsole) broadcast(eventType string, data interface{}) {
+	raw, err := json.Marshal(map[string]interface{}{
+		"type": eventType,
+		"data": data,
+	})
+	if err != nil {
+		return
+	}
+	wc.wsMu.RLock()
+	targets := make([]*wsSub, 0, len(wc.wsClients))
+	for c := range wc.wsClients {
+		targets = append(targets, c)
+	}
+	wc.wsMu.RUnlock()
+	for _, c := range targets {
+		select {
+		case c.send <- raw:
+		default:
+		}
+	}
+}
+
+func (wc *WebConsole) auth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		tok := r.Header.Get("X-LD-Token")
+		if tok == "" {
+			tok = r.URL.Query().Get("token")
+		}
+		if tok == "" {
+			if c, err := r.Cookie("ld_ui_token"); err == nil {
+				tok = c.Value
+			}
+		}
+		if tok != wc.token {
+			writeJSONResp(w, http.StatusUnauthorized, map[string]interface{}{"error": "unauthorized"})
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (wc *WebConsole) handleBootstrap(w http.ResponseWriter, r *http.Request) {
+	autoStart, minTray, fiTimeout, raKB := wc.cfg.GetOptions()
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{
+		"version":           "2.0.0",
+		"drives":            wc.mgr.ListViews(),
+		"available_letters": vfs.ListAvailableDrives(""),
+		"winfsp":            vfs.EnsureWinFspEnv(),
+		"uploads":           wc.uploader.List(),
+		"options": map[string]interface{}{
+			"auto_start":           autoStart,
+			"minimize_to_tray":     minTray,
+			"file_info_timeout_ms": fiTimeout,
+			"read_ahead_kb":        raKB,
+		},
+	})
+}
+
+func (wc *WebConsole) handleDrives(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSONResp(w, http.StatusOK, map[string]interface{}{
+			"drives":            wc.mgr.ListViews(),
+			"available_letters": vfs.ListAvailableDrives(""),
+		})
+
+	case http.MethodPost:
+		var body struct {
+			Drive           config.DriveConfig `json:"drive"`
+			Password        string             `json:"password"`
+			ClearPassword   bool               `json:"clear_password"`
+			Passphrase      string             `json:"passphrase"`
+			ClearPassphrase bool               `json:"clear_passphrase"`
+			ConnectNow      bool               `json:"connect_now"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "配置参数格式无效"})
+			return
+		}
+		// If editing an already mounted drive, disconnect first so changes take effect cleanly.
+		if body.Drive.ID != "" && body.ConnectNow {
+			wc.mgr.Disconnect(body.Drive.ID)
+		}
+		saved, err := wc.cfg.UpsertDrive(body.Drive, body.Password, body.ClearPassword, body.Passphrase, body.ClearPassphrase)
+		if err != nil {
+			writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+			return
+		}
+		applog.Info("CONFIG", saved.ID, "已保存磁盘配置「%s」(%s -> %s)", saved.Name, strings.ToUpper(saved.Protocol), saved.DriveLetter)
+		wc.BroadcastDrives()
+		if body.ConnectNow {
+			if err := wc.mgr.Connect(saved.ID); err != nil {
+				writeJSONResp(w, http.StatusOK, map[string]interface{}{
+					"ok":            true,
+					"drive":         saved,
+					"connect_error": err.Error(),
+					"drives":        wc.mgr.ListViews(),
+				})
+				return
+			}
+		}
+		writeJSONResp(w, http.StatusOK, map[string]interface{}{
+			"ok":     true,
+			"drive":  saved,
+			"drives": wc.mgr.ListViews(),
+		})
+
+	case http.MethodDelete:
+		id := r.URL.Query().Get("id")
+		if id == "" {
+			writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "missing id"})
+			return
+		}
+		wc.mgr.Disconnect(id)
+		if err := wc.cfg.DeleteDrive(id); err != nil {
+			writeJSONResp(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
+			return
+		}
+		applog.Info("CONFIG", id, "已删除磁盘配置")
+		wc.BroadcastDrives()
+		writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "drives": wc.mgr.ListViews()})
+
+	default:
+		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+	}
+}
+
+func (wc *WebConsole) handleDriveConnect(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+		return
+	}
+	var body struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ID == "" {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "missing id"})
+		return
+	}
+	if err := wc.mgr.Connect(body.ID); err != nil {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error(), "drives": wc.mgr.ListViews()})
+		return
+	}
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "drives": wc.mgr.ListViews()})
+}
+
+func (wc *WebConsole) handleDriveDisconnect(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+		return
+	}
+	var body struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ID == "" {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "missing id"})
+		return
+	}
+	wc.mgr.Disconnect(body.ID)
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "drives": wc.mgr.ListViews()})
+}
+
+func (wc *WebConsole) handleDriveLetter(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+		return
+	}
+	var body struct {
+		ID          string `json:"id"`
+		DriveLetter string `json:"drive_letter"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ID == "" {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "invalid body"})
+		return
+	}
+	wasConnected := false
+	for _, v := range wc.mgr.ListViews() {
+		if v.ID == body.ID && v.Connected {
+			wasConnected = true
+			break
+		}
+	}
+	if wasConnected {
+		wc.mgr.Disconnect(body.ID)
+	}
+	if err := wc.cfg.SetDriveLetter(body.ID, body.DriveLetter); err != nil {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	if wasConnected {
+		if err := wc.mgr.Connect(body.ID); err != nil {
+			writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error(), "drives": wc.mgr.ListViews()})
+			return
+		}
+	}
+	wc.BroadcastDrives()
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "drives": wc.mgr.ListViews()})
+}
+
+func (wc *WebConsole) handleDriveMove(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+		return
+	}
+	var body struct {
+		ID    string `json:"id"`
+		Delta int    `json:"delta"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "invalid body"})
+		return
+	}
+	_ = wc.cfg.MoveDrive(body.ID, body.Delta)
+	wc.BroadcastDrives()
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "drives": wc.mgr.ListViews()})
+}
+
+func (wc *WebConsole) handleDriveOpen(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+		return
+	}
+	var body struct {
+		DriveLetter string `json:"drive_letter"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.DriveLetter == "" {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "missing drive_letter"})
+		return
+	}
+	d := config.NormalizeDriveLetter(body.DriveLetter)
+	OpenShellTarget(d + `\`)
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true})
+}
+
+func (wc *WebConsole) handleAvailableLetters(w http.ResponseWriter, r *http.Request) {
+	cur := r.URL.Query().Get("current")
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{
+		"letters": vfs.ListAvailableDrives(cur),
+	})
+}
+
+func (wc *WebConsole) handleSMBProbe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+		return
+	}
+	var body struct {
+		DriveID  string `json:"drive_id"`
+		Host     string `json:"host"`
+		Port     int    `json:"port"`
+		Domain   string `json:"domain"`
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "invalid json"})
+		return
+	}
+	pwd := body.Password
+	if pwd == "" && body.DriveID != "" {
+		if existing, ok := wc.cfg.GetDrive(body.DriveID); ok {
+			pwd = existing.GetPassword()
+		}
+	}
+	shares, err := vfs.ProbeSMBShares(body.Host, body.Port, body.Domain, body.Username, pwd)
+	if err != nil {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	applog.Info("SMB", body.DriveID, "成功探测到 %s 上的 %d 个共享目录", body.Host, len(shares))
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{"shares": shares})
+}
+
+func (wc *WebConsole) handleLocks(w http.ResponseWriter, r *http.Request) {
+	driveID := r.URL.Query().Get("drive_id")
+	relPath := r.URL.Query().Get("rel_path")
+	if driveID == "" {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "请选择一个已连接的 LanDrive 磁盘"})
+		return
+	}
+	resp, err := wc.mgr.ListLanDriveLocks(driveID, relPath)
+	if err != nil {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	if resp.Code != protocol.ErrOK {
+		writeJSONResp(w, http.StatusForbidden, map[string]interface{}{"error": resp.Message, "code": resp.Code})
+		return
+	}
+	writeJSONResp(w, http.StatusOK, resp)
+}
+
+func (wc *WebConsole) handleForceUnlock(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+		return
+	}
+	var body struct {
+		DriveID  string `json:"drive_id"`
+		HandleID uint64 `json:"handle_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.DriveID == "" || body.HandleID == 0 {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "参数不完整"})
+		return
+	}
+	resp, err := wc.mgr.ForceUnlockLanDrive(body.DriveID, body.HandleID)
+	if err != nil {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	if resp.Code != protocol.ErrOK {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": resp.Message})
+		return
+	}
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "message": resp.Message})
+}
+
+func (wc *WebConsole) handleUploads(w http.ResponseWriter, r *http.Request) {
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{"tasks": wc.uploader.List()})
+}
+
+// handleUploadStream accepts raw binary request body with headers/query params for zero-copy streaming upload of arbitrary file sizes.
+func (wc *WebConsole) handleUploadStream(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+		return
+	}
+	drive := r.URL.Query().Get("drive")
+	subDir := r.URL.Query().Get("subdir")
+	fileName := r.URL.Query().Get("filename")
+	sizeVal, _ := strconv.ParseInt(r.URL.Query().Get("size"), 10, 64)
+	if sizeVal <= 0 && r.ContentLength > 0 {
+		sizeVal = r.ContentLength
+	}
+	task, err := wc.uploader.StreamUpload(r.Context(), drive, subDir, fileName, sizeVal, r.Body)
+	if err != nil {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error(), "task": task})
+		return
+	}
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "task": task})
+}
+
+func (wc *WebConsole) handleUploadCancel(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID string `json:"id"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	wc.uploader.Cancel(body.ID)
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true})
+}
+
+func (wc *WebConsole) handleUploadClear(w http.ResponseWriter, r *http.Request) {
+	wc.uploader.ClearCompleted()
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "tasks": wc.uploader.List()})
+}
+
+func (wc *WebConsole) handleBrowseDirs(w http.ResponseWriter, r *http.Request) {
+	drive := config.NormalizeDriveLetter(r.URL.Query().Get("drive"))
+	sub := strings.TrimLeft(strings.ReplaceAll(r.URL.Query().Get("subdir"), "/", `\`), `\`)
+	if strings.Contains(sub, "..") {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "invalid path"})
+		return
+	}
+	full := filepath.Join(drive+`\`, sub)
+	entries, err := os.ReadDir(full)
+	if err != nil {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	dirs := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() {
+			dirs = append(dirs, e.Name())
+		}
+	}
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{"dirs": dirs})
+}
+
+func (wc *WebConsole) handleLogs(w http.ResponseWriter, r *http.Request) {
+	lvl := r.URL.Query().Get("level")
+	drv := r.URL.Query().Get("drive_id")
+	q := r.URL.Query().Get("q")
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{
+		"logs": applog.Default.List(lvl, drv, q),
+	})
+}
+
+func (wc *WebConsole) handleLogsExport(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="landrive-client-%s.log"`, time.Now().Format("20060102-150405")))
+	_, _ = w.Write([]byte(applog.Default.ExportText()))
+}
+
+func (wc *WebConsole) handleLogsClear(w http.ResponseWriter, r *http.Request) {
+	applog.Default.Clear()
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true})
+}
+
+func (wc *WebConsole) handleOptions(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		autoStart, minTray, fiTimeout, raKB := wc.cfg.GetOptions()
+		writeJSONResp(w, http.StatusOK, map[string]interface{}{
+			"auto_start":           autoStart,
+			"minimize_to_tray":     minTray,
+			"file_info_timeout_ms": fiTimeout,
+			"read_ahead_kb":        raKB,
+			"winfsp":               vfs.EnsureWinFspEnv(),
+		})
+	case http.MethodPost:
+		var body struct {
+			AutoStart         bool `json:"auto_start"`
+			MinimizeToTray    bool `json:"minimize_to_tray"`
+			FileInfoTimeoutMs int  `json:"file_info_timeout_ms"`
+			ReadAheadKB       int  `json:"read_ahead_kb"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "invalid json"})
+			return
+		}
+		if err := wc.cfg.UpdateOptions(body.AutoStart, body.MinimizeToTray, body.FileInfoTimeoutMs, body.ReadAheadKB); err != nil {
+			writeJSONResp(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
+			return
+		}
+		applog.Info("OPTIONS", "", "全局选项已保存（元数据缓存=%dms，预读缓冲=%dKB，开机自启=%v）",
+			body.FileInfoTimeoutMs, body.ReadAheadKB, body.AutoStart)
+		writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true})
+	default:
+		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+	}
+}
+
+func (wc *WebConsole) handleWinFspRepair(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+		return
+	}
+	st, err := vfs.RepairWinFspService()
+	if err != nil {
+		applog.Error("WINFSP", "", "WinFsp 驱动检测修复失败: %v", err)
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error(), "winfsp": st})
+		return
+	}
+	applog.Info("WINFSP", "", "WinFsp 驱动检查完成：%s", st.DiagnosticMsg)
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "winfsp": st})
+}
+
+func (wc *WebConsole) handleWSEvents(w http.ResponseWriter, r *http.Request) {
+	conn, err := wc.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	sub := &wsSub{conn: conn, send: make(chan []byte, 128)}
+	wc.wsMu.Lock()
+	wc.wsClients[sub] = struct{}{}
+	wc.wsMu.Unlock()
+
+	go func() {
+		defer func() {
+			wc.wsMu.Lock()
+			delete(wc.wsClients, sub)
+			wc.wsMu.Unlock()
+			sub.close()
+		}()
+		for msg := range sub.send {
+			_ = sub.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			if err := sub.conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+				return
+			}
+		}
+	}()
+
+	for {
+		if _, _, err := conn.ReadMessage(); err != nil {
+			wc.wsMu.Lock()
+			delete(wc.wsClients, sub)
+			wc.wsMu.Unlock()
+			sub.close()
+			return
+		}
+	}
+}
+
+func writeJSONResp(w http.ResponseWriter, status int, v interface{}) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}

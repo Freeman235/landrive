@@ -3,8 +3,10 @@
 package ui
 
 import (
+	"encoding/binary"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -15,9 +17,14 @@ import (
 )
 
 var (
-	modShell32          = windows.NewLazySystemDLL("shell32.dll")
-	procShellNotifyIcon = modShell32.NewProc("Shell_NotifyIconW")
-	procLoadIconW       = modUser32.NewProc("LoadIconW")
+	modShell32              = windows.NewLazySystemDLL("shell32.dll")
+	procShellNotifyIcon     = modShell32.NewProc("Shell_NotifyIconW")
+	procShellExecuteW       = modShell32.NewProc("ShellExecuteW")
+	procLoadIconW           = modUser32.NewProc("LoadIconW")
+	procCreateIconFromResEx = modUser32.NewProc("CreateIconFromResourceEx")
+	procGetSystemMetricsUI  = modUser32.NewProc("GetSystemMetrics")
+	procPostMessageUI       = modUser32.NewProc("PostMessageW")
+	procPostQuitMessageUI   = modUser32.NewProc("PostQuitMessage")
 )
 
 const (
@@ -25,12 +32,14 @@ const (
 	nimModify = 0x00000001
 	nimDelete = 0x00000002
 
-	nifMessage = 0x00000001
-	nifIcon    = 0x00000002
-	nifTip     = 0x00000004
-	nifInfo    = 0x00000010
+	nifIcon = 0x00000002
+	nifTip  = 0x00000004
+	nifInfo = 0x00000010
 
 	niifWarning = 0x00000002
+
+	wmNotifyBalloon = 0x0400 + 88
+	wmNotifyQuit    = 0x0400 + 89
 )
 
 type notifyIconDataW struct {
@@ -51,15 +60,22 @@ type notifyIconDataW struct {
 	hBalloonIcon     uintptr
 }
 
+type balloonPayload struct {
+	title string
+	body  string
+}
+
 var (
-	balloonMu       sync.Mutex
-	balloonHwnd     uintptr
-	balloonIcon     uintptr
+	notifyInitOnce  sync.Once
+	notifyHwnd      uintptr
+	notifyIconH     uintptr
+	notifyQueueMu   sync.Mutex
+	notifyQueue     []balloonPayload
 	conflictLogMu   sync.Mutex
 	recentConflicts []protocol.LockConflictNotifyPush
 )
 
-// RecordConflict stores recent lock conflict pushes so non-admin users can inspect recent holders via right-click.
+// RecordConflict stores recent lock conflict pushes for inspection.
 func RecordConflict(ev protocol.LockConflictNotifyPush) {
 	conflictLogMu.Lock()
 	defer conflictLogMu.Unlock()
@@ -82,7 +98,7 @@ func FindRecentConflict(relPath string) (protocol.LockConflictNotifyPush, bool) 
 	return protocol.LockConflictNotifyPush{}, false
 }
 
-// ShowLockConflictBalloon formats CR-01 section 3.2.4 bidirectional conflict notices and pops a native Shell_NotifyIconW balloon.
+// ShowLockConflictBalloon formats bidirectional conflict notices and queues a native Shell_NotifyIconW balloon.
 func ShowLockConflictBalloon(currentUser string, ev protocol.LockConflictNotifyPush) {
 	RecordConflict(ev)
 
@@ -106,22 +122,61 @@ func ShowLockConflictBalloon(currentUser string, ev protocol.LockConflictNotifyP
 	ShowBalloonNotification(title, body)
 }
 
-// ShowBalloonNotification displays a Windows 7/10/11 native Shell_NotifyIconW balloon/toast notification.
-func ShowBalloonNotification(title, body string) {
-	balloonMu.Lock()
-	defer balloonMu.Unlock()
+func startNotifyPump() {
+	ready := make(chan struct{})
+	go func() {
+		// Dedicated OS thread with a real Win32 message loop so the hidden window NEVER blocks HWND_BROADCAST messages from Office/Explorer.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
 
-	if balloonHwnd == 0 {
 		hInst, _, _ := procGetModuleHandleW.Call(0)
-		balloonIcon, _, _ = procLoadIconW.Call(hInst, 1)
-		if balloonIcon == 0 {
-			balloonIcon, _, _ = procLoadIconW.Call(0, 32515) // IDI_WARNING
+		notifyIconH = loadHIconFromICO(AppIconBytes(), 32)
+		if notifyIconH == 0 {
+			notifyIconH, _, _ = procLoadIconW.Call(0, 32515)
 		}
-		className, _ := windows.UTF16PtrFromString("LanDriveNotifyHiddenWnd")
+
+		className, _ := windows.UTF16PtrFromString("LanDriveNotifyPumpWnd")
 		wndProc := windows.NewCallback(func(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
+			switch msg {
+			case wmNotifyBalloon:
+				for {
+					notifyQueueMu.Lock()
+					if len(notifyQueue) == 0 {
+						notifyQueueMu.Unlock()
+						break
+					}
+					item := notifyQueue[0]
+					notifyQueue = notifyQueue[1:]
+					notifyQueueMu.Unlock()
+
+					var nid notifyIconDataW
+					nid.cbSize = uint32(unsafe.Sizeof(nid))
+					nid.hWnd = hwnd
+					nid.uID = 2
+					nid.uFlags = nifInfo | nifIcon | nifTip
+					nid.hIcon = notifyIconH
+					nid.uTimeout = 6000
+					nid.dwInfoFlags = niifWarning
+					copyUTF16(nid.szTip[:], "LanDrive 通知服务")
+					copyUTF16(nid.szInfoTitle[:], item.title)
+					copyUTF16(nid.szInfo[:], item.body)
+					procShellNotifyIcon.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+				}
+				return 0
+			case wmNotifyQuit:
+				var nid notifyIconDataW
+				nid.cbSize = uint32(unsafe.Sizeof(nid))
+				nid.hWnd = hwnd
+				nid.uID = 2
+				procShellNotifyIcon.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+				procDestroyWindow.Call(hwnd)
+				procPostQuitMessageUI.Call(0)
+				return 0
+			}
 			ret, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
 			return ret
 		})
+
 		wc := wndClassExW{
 			cbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
 			lpfnWndProc:   wndProc,
@@ -129,52 +184,122 @@ func ShowBalloonNotification(title, body string) {
 			lpszClassName: className,
 		}
 		procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+
+		// HWND_MESSAGE (-3) message-only window does not even receive top-level HWND_BROADCAST stalls!
+		hwndMessage := ^uintptr(2)
 		hwnd, _, _ := procCreateWindowExW.Call(
 			0, uintptr(unsafe.Pointer(className)), uintptr(unsafe.Pointer(className)),
-			0, 0, 0, 0, 0, 0, 0, hInst, 0,
+			0, 0, 0, 0, 0, hwndMessage, 0, hInst, 0,
 		)
+		notifyHwnd = hwnd
+		if hwnd != 0 {
+			var addNid notifyIconDataW
+			addNid.cbSize = uint32(unsafe.Sizeof(addNid))
+			addNid.hWnd = hwnd
+			addNid.uID = 2
+			addNid.uFlags = nifIcon | nifTip
+			addNid.hIcon = notifyIconH
+			copyUTF16(addNid.szTip[:], "LanDrive 通知服务")
+			procShellNotifyIcon.Call(nimAdd, uintptr(unsafe.Pointer(&addNid)))
+		}
+		close(ready)
+
 		if hwnd == 0 {
 			return
 		}
-		balloonHwnd = hwnd
+		var m msgStruct
+		for {
+			r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
+			if int32(r) <= 0 {
+				break
+			}
+			procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+			procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+		}
+	}()
+	<-ready
+}
 
-		var addNid notifyIconDataW
-		addNid.cbSize = uint32(unsafe.Sizeof(addNid))
-		addNid.hWnd = balloonHwnd
-		addNid.uID = 2
-		addNid.uFlags = nifIcon | nifTip
-		addNid.hIcon = balloonIcon
-		copyUTF16(addNid.szTip[:], "LanDrive 通知服务")
-		procShellNotifyIcon.Call(nimAdd, uintptr(unsafe.Pointer(&addNid)))
+// ShowBalloonNotification displays a Windows 7/10/11 native Shell_NotifyIconW balloon without blocking caller threads.
+func ShowBalloonNotification(title, body string) {
+	notifyInitOnce.Do(startNotifyPump)
+	if notifyHwnd == 0 {
+		return
 	}
-
-	var nid notifyIconDataW
-	nid.cbSize = uint32(unsafe.Sizeof(nid))
-	nid.hWnd = balloonHwnd
-	nid.uID = 2
-	nid.uFlags = nifInfo | nifIcon | nifTip
-	nid.hIcon = balloonIcon
-	nid.uTimeout = 6000
-	nid.dwInfoFlags = niifWarning
-	copyUTF16(nid.szTip[:], "LanDrive 通知服务")
-	copyUTF16(nid.szInfoTitle[:], title)
-	copyUTF16(nid.szInfo[:], body)
-	procShellNotifyIcon.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+	notifyQueueMu.Lock()
+	notifyQueue = append(notifyQueue, balloonPayload{title: title, body: body})
+	notifyQueueMu.Unlock()
+	procPostMessageUI.Call(notifyHwnd, wmNotifyBalloon, 0, 0)
 }
 
 // CleanupBalloonIcon removes the transient notification icon on application exit.
 func CleanupBalloonIcon() {
-	balloonMu.Lock()
-	defer balloonMu.Unlock()
-	if balloonHwnd != 0 {
-		var nid notifyIconDataW
-		nid.cbSize = uint32(unsafe.Sizeof(nid))
-		nid.hWnd = balloonHwnd
-		nid.uID = 2
-		procShellNotifyIcon.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
-		procDestroyWindow.Call(balloonHwnd)
-		balloonHwnd = 0
+	if notifyHwnd != 0 {
+		procPostMessageUI.Call(notifyHwnd, wmNotifyQuit, 0, 0)
+		notifyHwnd = 0
 	}
+}
+
+func loadHIconFromICO(ico []byte, desiredPx int) uintptr {
+	if len(ico) < 22 {
+		return 0
+	}
+	count := int(binary.LittleEndian.Uint16(ico[4:6]))
+	if count <= 0 || len(ico) < 6+count*16 {
+		return 0
+	}
+	if desiredPx <= 0 {
+		m, _, _ := procGetSystemMetricsUI.Call(49)
+		desiredPx = int(m)
+		if desiredPx <= 0 {
+			desiredPx = 32
+		}
+	}
+	bestIdx := -1
+	bestDiff := 1 << 30
+	for i := 0; i < count; i++ {
+		off := 6 + i*16
+		w := int(ico[off])
+		if w == 0 {
+			w = 256
+		}
+		sz := int(binary.LittleEndian.Uint32(ico[off+8 : off+12]))
+		imgOff := int(binary.LittleEndian.Uint32(ico[off+12 : off+16]))
+		if imgOff < 0 || sz <= 0 || imgOff+sz > len(ico) {
+			continue
+		}
+		diff := w - desiredPx
+		if diff < 0 {
+			diff = -diff + 1000
+		}
+		if diff < bestDiff {
+			bestDiff = diff
+			bestIdx = i
+		}
+	}
+	if bestIdx < 0 {
+		return 0
+	}
+	off := 6 + bestIdx*16
+	sz := int(binary.LittleEndian.Uint32(ico[off+8 : off+12]))
+	imgOff := int(binary.LittleEndian.Uint32(ico[off+12 : off+16]))
+	frame := ico[imgOff : imgOff+sz]
+	h, _, _ := procCreateIconFromResEx.Call(
+		uintptr(unsafe.Pointer(&frame[0])),
+		uintptr(len(frame)),
+		1,
+		0x00030000,
+		uintptr(desiredPx),
+		uintptr(desiredPx),
+		0,
+	)
+	return h
+}
+
+func OpenShellTarget(target string) {
+	verb, _ := windows.UTF16PtrFromString("open")
+	tgt, _ := windows.UTF16PtrFromString(target)
+	procShellExecuteW.Call(0, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(tgt)), 0, 0, 1)
 }
 
 func copyUTF16(dst []uint16, s string) {
