@@ -1,8 +1,8 @@
-; LanDrive Client Inno Setup 6 Script (Windows 7 SP1 / Windows 10 / Windows 11 x64)
-; Compliant with SPEC Section 9.2, 9.3 & CR-01 (Go 1.20 binary + signed winfsp.msi + Explorer right-click menu)
+; LanDrive Client v2.0 Inno Setup 6 Script (Windows 7 SP1 / Windows 10 / Windows 11 x64)
+; Go 1.20 binary + signed winfsp.msi + immediate WinFsp service activation (mount without reboot)
 
 #define MyAppName "LanDrive Client"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "2.0.0"
 #define MyAppPublisher "LanDrive Project"
 #define MyAppExeName "landrive-client.exe"
 
@@ -19,7 +19,7 @@ MinVersion=6.1sp1
 PrivilegesRequired=admin
 DisablePrecompiledFileVerifications=setupldr setupcustomstyle
 UsedUserAreasWarning=no
-SetupIconFile=landrive.ico
+SetupIconFile=landrive-client.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 CloseApplications=yes
 Compression=lzma2
@@ -33,24 +33,20 @@ Name: "default"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式 (&D)"; GroupDescription: "附加选项:"
-Name: "autostart"; Description: "开机自动启动 LanDrive 客户端 (&A)"; GroupDescription: "附加选项:"
-Name: "ctxmenu"; Description: "添加资源管理器右键菜单「LanDrive：查看/解除占用」 (&M)"; GroupDescription: "附加选项:"
+Name: "autostart"; Description: "开机自动启动 LanDrive 客户端（最小化至托盘） (&A)"; GroupDescription: "附加选项:"
 
 [Files]
 Source: "..\dist\landrive-client.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "landrive.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "landrive-client.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\build_cache\winfsp.msi"; DestDir: "{tmp}"; Flags: ignoreversion deleteafterinstall
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\landrive-client.ico"
 Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\landrive-client.ico"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "LanDriveClient"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
-Root: HKCU; Subkey: "Software\Classes\*\shell\LanDriveInspectLock"; ValueType: string; ValueData: "LanDrive：查看/解除占用"; Flags: uninsdeletekey; Tasks: ctxmenu
-Root: HKCU; Subkey: "Software\Classes\*\shell\LanDriveInspectLock"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#MyAppExeName}"",0"; Tasks: ctxmenu
-Root: HKCU; Subkey: "Software\Classes\*\shell\LanDriveInspectLock\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" --inspect-lock ""%1"""; Tasks: ctxmenu
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "LanDriveClient"; ValueData: """{app}\{#MyAppExeName}"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "立即启动 LanDrive 客户端"; Flags: nowait postinstall skipifsilent runasoriginaluser
@@ -67,19 +63,38 @@ begin
             FileExists(ExpandConstant('{pf64}\WinFsp\bin\winfsp-x64.dll'));
 end;
 
+procedure ActivateWinFspServices();
+var
+  ResultCode: Integer;
+begin
+  { Activate WinFsp kernel driver and launcher service immediately so drives mount without rebooting PC }
+  Exec(ExpandConstant('{sys}\sc.exe'), 'start WinFsp', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\sc.exe'), 'start WinFsp.Launcher', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
 begin
-  if CurStep = ssPostInstall then
+  if CurStep = ssInstall then
   begin
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM landrive-client.exe', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+    Sleep(500);
+  end
+  else if CurStep = ssPostInstall then
+  begin
+    { Clean up legacy v1 Explorer right-click menu entry if upgrading from v1.0 }
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\*\shell\LanDriveInspectLock');
+
     if not IsWinFspInstalled() then
     begin
-      { SPEC 9.2.1: Standard elevated msiexec /qb with visible progress bar (never hidden window) }
+      { Standard elevated msiexec /qb with visible progress bar (never hidden window) }
       Exec(ExpandConstant('{sys}\msiexec.exe'),
         '/i "' + ExpandConstant('{tmp}\winfsp.msi') + '" /qb /norestart',
         '', SW_SHOWNORMAL, ewWaitUntilTerminated, ResultCode);
+      Sleep(800);
     end;
+    ActivateWinFspServices();
   end;
 end;
 
@@ -89,7 +104,6 @@ var
 begin
   if CurUninstallStep = usUninstall then
   begin
-    { Safely terminate tray process so WinFsp virtual drive unmounts cleanly before file removal }
     Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM landrive-client.exe', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
     Sleep(800);
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'LanDriveClient');

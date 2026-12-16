@@ -1,13 +1,13 @@
 {
   "FixedFileInfo": {
     "FileVersion": {
-      "Major": 1,
+      "Major": 2,
       "Minor": 0,
       "Patch": 0,
       "Build": 0
     },
     "ProductVersion": {
-      "Major": 1,
+      "Major": 2,
       "Minor": 0,
       "Patch": 0,
       "Build": 0
@@ -22,14 +22,14 @@
     "Comments": "LanDrive WinFsp Virtual Network Drive Client (Windows 7/10/11)",
     "CompanyName": "LanDrive Project",
     "FileDescription": "LanDrive Secure LAN Drive Client",
-    "FileVersion": "1.0.0.0",
+    "FileVersion": "2.0.0.0",
     "InternalName": "landrive-client",
     "LegalCopyright": "Copyright (c) 2026 LanDrive Project. All rights reserved.",
     "LegalTrademarks": "",
     "OriginalFilename": "landrive-client.exe",
     "PrivateBuild": "",
     "ProductName": "LanDrive Client",
-    "ProductVersion": "1.0.0.0",
+    "ProductVersion": "2.0.0.0",
     "SpecialBuild": ""
   },
   "VarFileInfo": {
@@ -38,6 +38,6 @@
       "CharsetID": "04B0"
     }
   },
-  "IconPath": "landrive.ico",
+  "IconPath": "icon.ico",
   "ManifestPath": "app.manifest"
 }

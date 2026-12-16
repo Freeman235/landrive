@@ -61,27 +61,29 @@ type Frame struct {
 	Payload []byte
 }
 
-// WriteFrame writes a single binary frame to w.
+// WriteFrame writes a single binary frame to w in one write call to avoid splitting yamux/TLS records.
 func WriteFrame(w io.Writer, op OpCode, reqID uint32, payload []byte) error {
 	if uint32(len(payload)) > MaxPayloadSize {
 		return fmt.Errorf("%w: %d bytes", ErrPayloadTooLarge, len(payload))
 	}
-	var hdr [FrameHeaderSize]byte
-	binary.BigEndian.PutUint16(hdr[0:2], FrameMagic)
-	hdr[2] = ProtocolVersion
-	hdr[3] = uint8(op)
-	binary.BigEndian.PutUint32(hdr[4:8], reqID)
-	binary.BigEndian.PutUint32(hdr[8:12], uint32(len(payload)))
-
-	if _, err := w.Write(hdr[:]); err != nil {
-		return err
+	totalLen := FrameHeaderSize + len(payload)
+	var stackBuf [4096]byte
+	var buf []byte
+	if totalLen <= len(stackBuf) {
+		buf = stackBuf[:totalLen]
+	} else {
+		buf = make([]byte, totalLen)
 	}
+	binary.BigEndian.PutUint16(buf[0:2], FrameMagic)
+	buf[2] = ProtocolVersion
+	buf[3] = uint8(op)
+	binary.BigEndian.PutUint32(buf[4:8], reqID)
+	binary.BigEndian.PutUint32(buf[8:12], uint32(len(payload)))
 	if len(payload) > 0 {
-		if _, err := w.Write(payload); err != nil {
-			return err
-		}
+		copy(buf[FrameHeaderSize:], payload)
 	}
-	return nil
+	_, err := w.Write(buf)
+	return err
 }
 
 // ReadFrame reads a single binary frame from r.

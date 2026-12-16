@@ -24,52 +24,24 @@ $CacheDir = Join-Path $RepoRoot "build_cache"
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 New-Item -ItemType Directory -Force -Path $CacheDir | Out-Null
 
-Write-Host "=== [1/6] Syncing Web Admin SPA & Generating Clean PE Icons ==="
+Write-Host "=== [1/6] Syncing Web Admin SPA & HD Server/Client Icons ==="
 Copy-Item -Force (Join-Path $RepoRoot "web\index.html") (Join-Path $RepoRoot "server\internal\admin\ui\index.html")
 
-function Write-LanDriveIco([string]$DestPath) {
-  $w = 32; $h = 32
-  $pixelBytes = $w * $h * 4
-  $maskBytes = 4 * $h
-  $dibSize = 40 + $pixelBytes + $maskBytes
-  $ms = New-Object System.IO.MemoryStream
-  $bw = New-Object System.IO.BinaryWriter($ms)
-  $bw.Write([uint16]0); $bw.Write([uint16]1); $bw.Write([uint16]1)
-  $bw.Write([byte]$w); $bw.Write([byte]$h); $bw.Write([byte]0); $bw.Write([byte]0)
-  $bw.Write([uint16]1); $bw.Write([uint16]32)
-  $bw.Write([uint32]$dibSize); $bw.Write([uint32]22)
-  $bw.Write([uint32]40); $bw.Write([int32]$w); $bw.Write([int32]($h * 2))
-  $bw.Write([uint16]1); $bw.Write([uint16]32); $bw.Write([uint32]0)
-  $bw.Write([uint32]($pixelBytes + $maskBytes))
-  $bw.Write([int32]0); $bw.Write([int32]0); $bw.Write([uint32]0); $bw.Write([uint32]0)
-  for ($y = 0; $y -lt $h; $y++) {
-    $invY = $h - 1 - $y
-    for ($x = 0; $x -lt $w; $x++) {
-      if ($x -ge 2 -and $x -lt 30 -and $invY -ge 4 -and $invY -lt 28) {
-        [byte]$b = 0xEB; [byte]$g = 0x63; [byte]$r = 0x25; [byte]$a = 0xFF
-        if ($invY -ge 20 -and $invY -le 25 -and $x -ge 5 -and $x -le 26) {
-          $b = 0x2A; $g = 0x17; $r = 0x0F
-          if ($x -ge 21 -and $x -le 24 -and $invY -ge 21 -and $invY -le 24) {
-            $b = 0x81; $g = 0xB9; $r = 0x10
-          }
-        } elseif ($invY -ge 9 -and $invY -le 15 -and $x -ge 11 -and $x -le 20) {
-          $b = 0xFF; $g = 0xF8; $r = 0xF1
-        }
-        $bw.Write($b); $bw.Write($g); $bw.Write($r); $bw.Write($a)
-      } else {
-        $bw.Write([uint32]0)
-      }
-    }
-  }
-  $bw.Write((New-Object byte[] $maskBytes))
-  $bw.Flush()
-  [System.IO.File]::WriteAllBytes($DestPath, $ms.ToArray())
+$serverIco = Join-Path $RepoRoot "packaging\landrive-server.ico"
+$clientIco = Join-Path $RepoRoot "packaging\landrive-client.ico"
+$genIconsScript = Join-Path $PSScriptRoot "gen_icons.ps1"
+if (Test-Path $genIconsScript) {
+  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $genIconsScript -PackagingDir $PSScriptRoot
+  if ($LASTEXITCODE -ne 0) { throw "gen_icons.ps1 failed with exit code $LASTEXITCODE" }
 }
+if (-not (Test-Path $serverIco)) { throw "Missing HD server icon: $serverIco" }
+if (-not (Test-Path $clientIco)) { throw "Missing HD client icon: $clientIco" }
 
-Write-LanDriveIco (Join-Path $RepoRoot "packaging\landrive.ico")
-Write-LanDriveIco (Join-Path $RepoRoot "server\cmd\landrive-server\landrive.ico")
-Write-LanDriveIco (Join-Path $RepoRoot "server\cmd\landrive-server-tray\landrive.ico")
-Write-LanDriveIco (Join-Path $RepoRoot "client\cmd\landrive-client\landrive.ico")
+Copy-Item -Force $serverIco (Join-Path $RepoRoot "server\cmd\landrive-server\icon.ico")
+Copy-Item -Force $serverIco (Join-Path $RepoRoot "server\cmd\landrive-server-tray\icon.ico")
+Copy-Item -Force $clientIco (Join-Path $RepoRoot "client\cmd\landrive-client\icon.ico")
+Copy-Item -Force $clientIco (Join-Path $RepoRoot "client\internal\ui\icon.ico")
+Copy-Item -Force $clientIco (Join-Path $RepoRoot "packaging\landrive.ico")
 
 Write-Host "=== [2/6] Verifying Go Toolchains (Server: Go 1.22+, Client: Go 1.20 strict) ==="
 $srvVer = & $ServerGoExe version

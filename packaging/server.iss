@@ -2,7 +2,7 @@
 ; Compliant with SPEC Section 9.1, 9.3 & CR-01 (No UPX, No hidden PowerShell Defender tampering)
 
 #define MyAppName "LanDrive Server"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "2.0.0"
 #define MyAppPublisher "LanDrive Project"
 #define MyAppExeName "landrive-server.exe"
 #define MyTrayExeName "landrive-server-tray.exe"
@@ -19,7 +19,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 PrivilegesRequired=admin
 DisablePrecompiledFileVerifications=setupldr setupcustomstyle
-SetupIconFile=landrive.ico
+SetupIconFile=landrive-server.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2
 SolidCompression=yes
@@ -35,7 +35,7 @@ Name: "default"; MessagesFile: "compiler:Default.isl"
 Source: "..\dist\landrive-server.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\landrive-server-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "config.template.yaml"; DestDir: "{app}"; Flags: ignoreversion
-Source: "landrive.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "landrive-server.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "tools\lock_share_acl.ps1"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "tools\restore_share_acl.ps1"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "..\build_cache\pgsql\*"; DestDir: "{app}\pgsql"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -44,9 +44,9 @@ Source: "..\build_cache\pgsql\*"; DestDir: "{app}\pgsql"; Flags: ignoreversion r
 Name: "{commonappdata}\LanDrive Server"; Permissions: users-modify
 
 [Icons]
-Name: "{group}\LanDrive Web Admin"; Filename: "http://127.0.0.1:8443"; IconFilename: "{app}\landrive.ico"
-Name: "{group}\LanDrive Server Tray"; Filename: "{app}\{#MyTrayExeName}"
-Name: "{autodesktop}\LanDrive 管理后台"; Filename: "http://127.0.0.1:8443"; IconFilename: "{app}\landrive.ico"
+Name: "{group}\LanDrive Web Admin"; Filename: "http://127.0.0.1:8443"; IconFilename: "{app}\landrive-server.ico"
+Name: "{group}\LanDrive Server Tray"; Filename: "{app}\{#MyTrayExeName}"; IconFilename: "{app}\landrive-server.ico"
+Name: "{autodesktop}\LanDrive 管理后台"; Filename: "http://127.0.0.1:8443"; IconFilename: "{app}\landrive-server.ico"
 Name: "{group}\Uninstall LanDrive Server"; Filename: "{uninstallexe}"
 
 [Registry]

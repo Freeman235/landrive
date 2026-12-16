@@ -3,6 +3,8 @@
 package main
 
 import (
+	_ "embed"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -19,6 +21,9 @@ import (
 	"landrive/shared/protocol"
 )
 
+//go:embed icon.ico
+var embeddedServerIcon []byte
+
 var (
 	modUser32   = windows.NewLazySystemDLL("user32.dll")
 	modShell32  = windows.NewLazySystemDLL("shell32.dll")
@@ -31,9 +36,11 @@ var (
 	procGetMessageW       = modUser32.NewProc("GetMessageW")
 	procTranslateMessage  = modUser32.NewProc("TranslateMessage")
 	procDispatchMessageW  = modUser32.NewProc("DispatchMessageW")
-	procPostQuitMessage   = modUser32.NewProc("PostQuitMessage")
-	procLoadIconW         = modUser32.NewProc("LoadIconW")
-	procCreatePopupMenu   = modUser32.NewProc("CreatePopupMenu")
+	procPostQuitMessage       = modUser32.NewProc("PostQuitMessage")
+	procLoadIconW             = modUser32.NewProc("LoadIconW")
+	procCreateIconFromResEx   = modUser32.NewProc("CreateIconFromResourceEx")
+	procGetSystemMetrics      = modUser32.NewProc("GetSystemMetrics")
+	procCreatePopupMenu       = modUser32.NewProc("CreatePopupMenu")
 	procAppendMenuW       = modUser32.NewProc("AppendMenuW")
 	procTrackPopupMenu    = modUser32.NewProc("TrackPopupMenu")
 	procDestroyMenu       = modUser32.NewProc("DestroyMenu")
@@ -138,8 +145,11 @@ func main() {
 	adminBaseURL = resolveAdminURL()
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
-	// Resource ID 1 is the primary icon embedded by goversioninfo
-	trayIconH, _, _ = procLoadIconW.Call(hInst, 1)
+	// Load crisp embedded multi-resolution server icon first so tray icon always renders sharply at any DPI.
+	trayIconH = loadEmbeddedTrayIcon(embeddedServerIcon)
+	if trayIconH == 0 {
+		trayIconH, _, _ = procLoadIconW.Call(hInst, 1)
+	}
 	if trayIconH == 0 {
 		trayIconH, _, _ = procLoadIconW.Call(0, 32512)
 	}
@@ -353,4 +363,61 @@ func copyUTF16(dst []uint16, s string) {
 		return
 	}
 	copy(dst, u)
+}
+
+// loadEmbeddedTrayIcon picks the best-fitting PNG/BMP icon frame from an embedded .ico and creates a native HICON.
+func loadEmbeddedTrayIcon(ico []byte) uintptr {
+	if len(ico) < 22 {
+		return 0
+	}
+	count := int(binary.LittleEndian.Uint16(ico[4:6]))
+	if count <= 0 || len(ico) < 6+count*16 {
+		return 0
+	}
+	desired, _, _ := procGetSystemMetrics.Call(49) // SM_CXSMICON (DPI-aware small tray icon width)
+	targetSize := int(desired)
+	if targetSize <= 0 {
+		targetSize = 32
+	}
+
+	bestIdx := -1
+	bestDiff := 1 << 30
+	for i := 0; i < count; i++ {
+		off := 6 + i*16
+		w := int(ico[off])
+		if w == 0 {
+			w = 256
+		}
+		size := int(binary.LittleEndian.Uint32(ico[off+8 : off+12]))
+		imgOff := int(binary.LittleEndian.Uint32(ico[off+12 : off+16]))
+		if imgOff < 0 || size <= 0 || imgOff+size > len(ico) {
+			continue
+		}
+		diff := w - targetSize
+		if diff < 0 {
+			diff = -diff + 1000 // prefer >= targetSize so downscaling stays crisp
+		}
+		if diff < bestDiff {
+			bestDiff = diff
+			bestIdx = i
+		}
+	}
+	if bestIdx < 0 {
+		return 0
+	}
+	off := 6 + bestIdx*16
+	size := int(binary.LittleEndian.Uint32(ico[off+8 : off+12]))
+	imgOff := int(binary.LittleEndian.Uint32(ico[off+12 : off+16]))
+	frame := ico[imgOff : imgOff+size]
+
+	hIcon, _, _ := procCreateIconFromResEx.Call(
+		uintptr(unsafe.Pointer(&frame[0])),
+		uintptr(len(frame)),
+		1, // fIcon = TRUE
+		0x00030000,
+		uintptr(targetSize),
+		uintptr(targetSize),
+		0,
+	)
+	return hIcon
 }
