@@ -3,9 +3,12 @@
 package config
 
 import (
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"unsafe"
@@ -19,6 +22,11 @@ const (
 	cryptprotectUIForbidden = 0x1
 	autoRunRegPath          = `Software\Microsoft\Windows\CurrentVersion\Run`
 	autoRunValueName        = "LanDriveClient"
+
+	ProtoLanDrive = "landrive"
+	ProtoSMB      = "smb"
+	ProtoSFTP     = "sftp"
+	ProtoWebDAV   = "webdav"
 )
 
 var (
@@ -32,18 +40,68 @@ type dataBlob struct {
 	pbData *byte
 }
 
-// ClientConfig stores client connection preferences with DPAPI-encrypted password and TOFU fingerprints.
+// SMBShareMount describes one NAS SMB share included in a unified or single SMB drive.
+type SMBShareMount struct {
+	ShareName string `yaml:"share_name" json:"share_name"`
+	Alias     string `yaml:"alias,omitempty" json:"alias,omitempty"`
+}
+
+// DriveConfig defines a single mountable virtual drive of any supported protocol.
+type DriveConfig struct {
+	ID                  string          `yaml:"id" json:"id"`
+	Name                string          `yaml:"name" json:"name"`
+	Protocol            string          `yaml:"protocol" json:"protocol"` // landrive | smb | sftp | webdav
+	DriveLetter         string          `yaml:"drive_letter" json:"drive_letter"`
+	AutoMount           bool            `yaml:"auto_mount" json:"auto_mount"`
+	ReadOnly            bool            `yaml:"read_only,omitempty" json:"read_only,omitempty"`
+	Order               int             `yaml:"order" json:"order"`
+
+	// Common connection fields
+	Host                string          `yaml:"host,omitempty" json:"host,omitempty"`
+	Port                int             `yaml:"port,omitempty" json:"port,omitempty"`
+	Username            string          `yaml:"username,omitempty" json:"username,omitempty"`
+	EncryptedPassword   string          `yaml:"encrypted_password,omitempty" json:"-"`
+	HasPassword         bool            `yaml:"-" json:"has_password"`
+	RemotePath          string          `yaml:"remote_path,omitempty" json:"remote_path,omitempty"`
+
+	// LanDrive specific
+	ServerAddr          string          `yaml:"server_addr,omitempty" json:"server_addr,omitempty"`
+	ShareName           string          `yaml:"share_name,omitempty" json:"share_name,omitempty"`
+
+	// SMB / Samba multi-share aggregation specific
+	Domain              string          `yaml:"domain,omitempty" json:"domain,omitempty"`
+	SMBShares           []SMBShareMount `yaml:"smb_shares,omitempty" json:"smb_shares,omitempty"`
+	SingleShareRoot     bool            `yaml:"single_share_root,omitempty" json:"single_share_root,omitempty"`
+
+	// SFTP specific
+	PrivateKeyPath      string          `yaml:"private_key_path,omitempty" json:"private_key_path,omitempty"`
+	EncryptedPassphrase string          `yaml:"encrypted_passphrase,omitempty" json:"-"`
+	HasPassphrase       bool            `yaml:"-" json:"has_passphrase"`
+
+	// WebDAV specific
+	BaseURL             string          `yaml:"base_url,omitempty" json:"base_url,omitempty"`
+	InsecureSkipVerify  bool            `yaml:"insecure_skip_verify,omitempty" json:"insecure_skip_verify,omitempty"`
+}
+
+// ClientConfig stores multi-drive configs, global preferences, DPAPI secrets, and TOFU fingerprints.
 type ClientConfig struct {
-	mu                  sync.RWMutex        `yaml:"-"`
-	Path                string              `yaml:"-"`
-	ServerAddr          string              `yaml:"server_addr"`
-	ShareName           string              `yaml:"share_name"`
-	Username            string              `yaml:"username"`
-	EncryptedPassword   string              `yaml:"encrypted_password"`
-	DriveLetter         string              `yaml:"drive_letter"`
-	AutoMount           bool                `yaml:"auto_mount"`
-	AutoStart           bool                `yaml:"auto_start"`
-	TrustedFingerprints map[string]string   `yaml:"trusted_fingerprints"`
+	mu                  sync.RWMutex      `yaml:"-"`
+	Path                string            `yaml:"-"`
+	Version             int               `yaml:"version,omitempty"`
+	AutoStart           bool              `yaml:"auto_start"`
+	MinimizeToTray      bool              `yaml:"minimize_to_tray"`
+	FileInfoTimeoutMs   int               `yaml:"file_info_timeout_ms"`
+	ReadAheadKB         int               `yaml:"read_ahead_kb"`
+	Drives              []*DriveConfig    `yaml:"drives,omitempty"`
+	TrustedFingerprints map[string]string `yaml:"trusted_fingerprints"`
+
+	// Legacy v1 single-drive fields retained strictly for seamless automatic migration.
+	LegacyServerAddr        string `yaml:"server_addr,omitempty"`
+	LegacyShareName         string `yaml:"share_name,omitempty"`
+	LegacyUsername          string `yaml:"username,omitempty"`
+	LegacyEncryptedPassword string `yaml:"encrypted_password,omitempty"`
+	LegacyDriveLetter       string `yaml:"drive_letter,omitempty"`
+	LegacyAutoMount         bool   `yaml:"auto_mount,omitempty"`
 }
 
 func DefaultConfigPath() string {
@@ -55,18 +113,24 @@ func DefaultConfigPath() string {
 	return filepath.Join(appData, "LanDrive", "client.yaml")
 }
 
+func NewID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
 func Load(path string) (*ClientConfig, error) {
 	if path == "" {
 		path = DefaultConfigPath()
 	}
 	cfg := &ClientConfig{
 		Path:                path,
-		ServerAddr:          "127.0.0.1:9443",
-		ShareName:           "public",
-		Username:            "admin",
-		DriveLetter:         "Z:",
-		AutoMount:           false,
+		Version:             2,
 		AutoStart:           false,
+		MinimizeToTray:      true,
+		FileInfoTimeoutMs:   500,
+		ReadAheadKB:         256,
+		Drives:              []*DriveConfig{},
 		TrustedFingerprints: make(map[string]string),
 	}
 
@@ -84,7 +148,59 @@ func Load(path string) (*ClientConfig, error) {
 	if cfg.TrustedFingerprints == nil {
 		cfg.TrustedFingerprints = make(map[string]string)
 	}
-	cfg.DriveLetter = NormalizeDriveLetter(cfg.DriveLetter)
+	if cfg.FileInfoTimeoutMs < 0 || cfg.FileInfoTimeoutMs > 5000 {
+		cfg.FileInfoTimeoutMs = 500
+	}
+	if cfg.ReadAheadKB <= 0 {
+		cfg.ReadAheadKB = 256
+	}
+
+	// Automatic migration from v1 single-drive config to v2 multi-drive config.
+	if len(cfg.Drives) == 0 && (cfg.LegacyServerAddr != "" || cfg.LegacyShareName != "") {
+		name := cfg.LegacyShareName
+		if name == "" {
+			name = "LanDrive 共享盘"
+		}
+		drv := &DriveConfig{
+			ID:                NewID(),
+			Name:              name,
+			Protocol:          ProtoLanDrive,
+			DriveLetter:       NormalizeDriveLetter(cfg.LegacyDriveLetter),
+			AutoMount:         cfg.LegacyAutoMount,
+			Order:             0,
+			ServerAddr:        cfg.LegacyServerAddr,
+			ShareName:         cfg.LegacyShareName,
+			Username:          cfg.LegacyUsername,
+			EncryptedPassword: cfg.LegacyEncryptedPassword,
+		}
+		cfg.Drives = []*DriveConfig{drv}
+		cfg.Version = 2
+		cfg.LegacyServerAddr = ""
+		cfg.LegacyShareName = ""
+		cfg.LegacyUsername = ""
+		cfg.LegacyEncryptedPassword = ""
+		cfg.LegacyDriveLetter = ""
+		cfg.LegacyAutoMount = false
+		_ = cfg.Save()
+	}
+
+	for i, d := range cfg.Drives {
+		if d.ID == "" {
+			d.ID = NewID()
+		}
+		if d.Protocol == "" {
+			d.Protocol = ProtoLanDrive
+		}
+		d.DriveLetter = NormalizeDriveLetter(d.DriveLetter)
+		d.HasPassword = d.EncryptedPassword != ""
+		d.HasPassphrase = d.EncryptedPassphrase != ""
+		if d.Order == 0 && i > 0 {
+			d.Order = i
+		}
+	}
+	sort.SliceStable(cfg.Drives, func(i, j int) bool {
+		return cfg.Drives[i].Order < cfg.Drives[j].Order
+	})
 	return cfg, nil
 }
 
@@ -98,6 +214,10 @@ func (c *ClientConfig) saveLocked() error {
 	if err := os.MkdirAll(filepath.Dir(c.Path), 0700); err != nil {
 		return err
 	}
+	c.Version = 2
+	for i, d := range c.Drives {
+		d.Order = i
+	}
 	data, err := yaml.Marshal(c)
 	if err != nil {
 		return err
@@ -105,37 +225,177 @@ func (c *ClientConfig) saveLocked() error {
 	return os.WriteFile(c.Path, data, 0600)
 }
 
-func (c *ClientConfig) SetPassword(plain string) error {
+func (c *ClientConfig) ListDrives() []DriveConfig {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]DriveConfig, 0, len(c.Drives))
+	for _, d := range c.Drives {
+		cp := *d
+		cp.HasPassword = d.EncryptedPassword != ""
+		cp.HasPassphrase = d.EncryptedPassphrase != ""
+		if len(d.SMBShares) > 0 {
+			cp.SMBShares = append([]SMBShareMount(nil), d.SMBShares...)
+		}
+		out = append(out, cp)
+	}
+	return out
+}
+
+func (c *ClientConfig) GetDrive(id string) (*DriveConfig, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, d := range c.Drives {
+		if d.ID == id {
+			cp := *d
+			cp.HasPassword = d.EncryptedPassword != ""
+			cp.HasPassphrase = d.EncryptedPassphrase != ""
+			if len(d.SMBShares) > 0 {
+				cp.SMBShares = append([]SMBShareMount(nil), d.SMBShares...)
+			}
+			return &cp, true
+		}
+	}
+	return nil, false
+}
+
+// UpsertDrive creates or updates a drive entry, encrypting new plain passwords via DPAPI while preserving existing secrets if omitted.
+func (c *ClientConfig) UpsertDrive(in DriveConfig, newPassword string, clearPassword bool, newPassphrase string, clearPassphrase bool) (*DriveConfig, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if plain == "" {
-		c.EncryptedPassword = ""
-		return nil
+
+	in.Protocol = strings.ToLower(strings.TrimSpace(in.Protocol))
+	if in.Protocol == "" {
+		in.Protocol = ProtoLanDrive
 	}
-	enc, err := dpapiEncrypt([]byte(plain))
-	if err != nil {
-		return err
+	in.DriveLetter = NormalizeDriveLetter(in.DriveLetter)
+	in.Name = strings.TrimSpace(in.Name)
+	if in.Name == "" {
+		in.Name = strings.ToUpper(in.Protocol) + " 磁盘"
 	}
-	c.EncryptedPassword = base64.StdEncoding.EncodeToString(enc)
+
+	var target *DriveConfig
+	for _, d := range c.Drives {
+		if in.ID != "" && d.ID == in.ID {
+			target = d
+			break
+		}
+	}
+	if target == nil {
+		if in.ID == "" {
+			in.ID = NewID()
+		}
+		in.Order = len(c.Drives)
+		target = &DriveConfig{}
+		c.Drives = append(c.Drives, target)
+	} else {
+		in.Order = target.Order
+		in.EncryptedPassword = target.EncryptedPassword
+		in.EncryptedPassphrase = target.EncryptedPassphrase
+	}
+
+	if clearPassword {
+		in.EncryptedPassword = ""
+	} else if newPassword != "" {
+		enc, err := EncryptSecret(newPassword)
+		if err != nil {
+			return nil, err
+		}
+		in.EncryptedPassword = enc
+	}
+
+	if clearPassphrase {
+		in.EncryptedPassphrase = ""
+	} else if newPassphrase != "" {
+		enc, err := EncryptSecret(newPassphrase)
+		if err != nil {
+			return nil, err
+		}
+		in.EncryptedPassphrase = enc
+	}
+
+	in.HasPassword = in.EncryptedPassword != ""
+	in.HasPassphrase = in.EncryptedPassphrase != ""
+	*target = in
+	if err := c.saveLocked(); err != nil {
+		return nil, err
+	}
+	cp := *target
+	return &cp, nil
+}
+
+func (c *ClientConfig) DeleteDrive(id string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i, d := range c.Drives {
+		if d.ID == id {
+			c.Drives = append(c.Drives[:i], c.Drives[i+1:]...)
+			return c.saveLocked()
+		}
+	}
 	return nil
 }
 
-func (c *ClientConfig) GetPassword() string {
+func (c *ClientConfig) MoveDrive(id string, delta int) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	idx := -1
+	for i, d := range c.Drives {
+		if d.ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return nil
+	}
+	next := idx + delta
+	if next < 0 || next >= len(c.Drives) {
+		return nil
+	}
+	c.Drives[idx], c.Drives[next] = c.Drives[next], c.Drives[idx]
+	return c.saveLocked()
+}
+
+func (c *ClientConfig) SetDriveLetter(id, letter string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, d := range c.Drives {
+		if d.ID == id {
+			d.DriveLetter = NormalizeDriveLetter(letter)
+			return c.saveLocked()
+		}
+	}
+	return nil
+}
+
+func (c *ClientConfig) GetOptions() (autoStart, minimizeToTray bool, fileInfoTimeoutMs, readAheadKB int) {
 	c.mu.RLock()
-	encStr := c.EncryptedPassword
-	c.mu.RUnlock()
-	if encStr == "" {
-		return ""
+	defer c.mu.RUnlock()
+	return c.AutoStart, c.MinimizeToTray, c.FileInfoTimeoutMs, c.ReadAheadKB
+}
+
+func (c *ClientConfig) UpdateOptions(autoStart, minimizeToTray bool, fileInfoTimeoutMs, readAheadKB int) error {
+	c.mu.Lock()
+	c.AutoStart = autoStart
+	c.MinimizeToTray = minimizeToTray
+	if fileInfoTimeoutMs < 0 {
+		fileInfoTimeoutMs = 0
 	}
-	raw, err := base64.StdEncoding.DecodeString(encStr)
-	if err != nil {
-		return ""
+	if fileInfoTimeoutMs > 5000 {
+		fileInfoTimeoutMs = 5000
 	}
-	dec, err := dpapiDecrypt(raw)
-	if err != nil {
-		return ""
+	c.FileInfoTimeoutMs = fileInfoTimeoutMs
+	if readAheadKB < 0 {
+		readAheadKB = 0
 	}
-	return string(dec)
+	if readAheadKB > 2048 {
+		readAheadKB = 2048
+	}
+	c.ReadAheadKB = readAheadKB
+	err := c.saveLocked()
+	c.mu.Unlock()
+	_ = SyncAutoStartRegistry(autoStart)
+	return err
 }
 
 func (c *ClientConfig) GetTrustedFingerprint(serverAddr string) string {
@@ -152,6 +412,40 @@ func (c *ClientConfig) SaveTrustedFingerprint(serverAddr, fpHex string) error {
 	}
 	c.TrustedFingerprints[strings.ToLower(strings.TrimSpace(serverAddr))] = NormalizeFingerprintHex(fpHex)
 	return c.saveLocked()
+}
+
+func EncryptSecret(plain string) (string, error) {
+	if plain == "" {
+		return "", nil
+	}
+	enc, err := dpapiEncrypt([]byte(plain))
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(enc), nil
+}
+
+func DecryptSecret(encStr string) string {
+	if encStr == "" {
+		return ""
+	}
+	raw, err := base64.StdEncoding.DecodeString(encStr)
+	if err != nil {
+		return ""
+	}
+	dec, err := dpapiDecrypt(raw)
+	if err != nil {
+		return ""
+	}
+	return string(dec)
+}
+
+func (d *DriveConfig) GetPassword() string {
+	return DecryptSecret(d.EncryptedPassword)
+}
+
+func (d *DriveConfig) GetPassphrase() string {
+	return DecryptSecret(d.EncryptedPassphrase)
 }
 
 // SyncAutoStartRegistry updates HKCU\Software\Microsoft\Windows\CurrentVersion\Run cleanly without PowerShell.
@@ -173,7 +467,7 @@ func SyncAutoStartRegistry(enable bool) error {
 	if err != nil {
 		return err
 	}
-	return k.SetStringValue(autoRunValueName, `"`+exePath+`"`)
+	return k.SetStringValue(autoRunValueName, `"`+exePath+`" --minimized`)
 }
 
 func NormalizeDriveLetter(d string) string {
@@ -205,10 +499,7 @@ func dpapiEncrypt(plain []byte) ([]byte, error) {
 	var outBlob dataBlob
 	r, _, err := procCryptProtectData.Call(
 		uintptr(unsafe.Pointer(&inBlob)),
-		0,
-		0,
-		0,
-		0,
+		0, 0, 0, 0,
 		cryptprotectUIForbidden,
 		uintptr(unsafe.Pointer(&outBlob)),
 	)
@@ -234,10 +525,7 @@ func dpapiDecrypt(cipher []byte) ([]byte, error) {
 	var outBlob dataBlob
 	r, _, err := procCryptUnprotectData.Call(
 		uintptr(unsafe.Pointer(&inBlob)),
-		0,
-		0,
-		0,
-		0,
+		0, 0, 0, 0,
 		cryptprotectUIForbidden,
 		uintptr(unsafe.Pointer(&outBlob)),
 	)
