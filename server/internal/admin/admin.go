@@ -75,6 +75,7 @@ func (s *Server) Start() error {
 	mux.HandleFunc("/api/dashboard", s.requireAdmin(s.handleDashboard))
 	mux.HandleFunc("/api/users", s.requireAdmin(s.handleUsers))
 	mux.HandleFunc("/api/shares", s.requireAdmin(s.handleShares))
+	mux.HandleFunc("/api/shares/acl", s.requireAdmin(s.handleShareACL))
 	mux.HandleFunc("/api/permissions", s.requireAdmin(s.handlePermissions))
 	mux.HandleFunc("/api/handles", s.requireAdmin(s.handleHandles))
 	mux.HandleFunc("/api/handles/unlock", s.requireAdmin(s.handleForceUnlock))
@@ -494,6 +495,101 @@ func (s *Server) handlePermissions(w http.ResponseWriter, r *http.Request) {
 		// SPEC 2.2: write DB first, then synchronously refresh ACLCache.
 		_ = s.aclCache.Reload(ctx)
 		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
+
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+	}
+}
+
+// handleShareACL exposes manual NTFS permission isolation inspection, lock, and restore in the Web Admin UI.
+// Never auto-applied; always explicitly triggered by an administrator with confirmation.
+func (s *Server) handleShareACL(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	shares, err := s.store.ListShares(ctx)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	findShare := func(id int64) (db.Share, bool) {
+		for _, sh := range shares {
+			if sh.ID == id {
+				return sh, true
+			}
+		}
+		return db.Share{}, false
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		idStr := r.URL.Query().Get("share_id")
+		if idStr != "" {
+			id, _ := strconv.ParseInt(idStr, 10, 64)
+			sh, ok := findShare(id)
+			if !ok {
+				writeJSON(w, http.StatusNotFound, map[string]interface{}{"error": "共享目录不存在"})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"share_id": sh.ID,
+				"status":   winfs.InspectShareACL(sh.HostPath),
+			})
+			return
+		}
+		statuses := make(map[int64]winfs.ShareACLStatus, len(shares))
+		for _, sh := range shares {
+			statuses[sh.ID] = winfs.InspectShareACL(sh.HostPath)
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{"statuses": statuses})
+
+	case http.MethodPost:
+		var body struct {
+			ShareID int64  `json:"share_id"`
+			Action  string `json:"action"` // "lock" | "restore"
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "invalid json"})
+			return
+		}
+		sh, ok := findShare(body.ShareID)
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]interface{}{"error": "共享目录不存在"})
+			return
+		}
+		sess := ctx.Value(adminUserKey{}).(adminSession)
+		uid := sess.UserID
+
+		var output string
+		var opErr error
+		switch strings.ToLower(strings.TrimSpace(body.Action)) {
+		case "lock":
+			output, opErr = winfs.LockShareACL(sh.HostPath)
+		case "restore":
+			output, opErr = winfs.RestoreShareACL(sh.HostPath)
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "未知操作，仅支持 lock 或 restore"})
+			return
+		}
+		if opErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": opErr.Error(), "output": output})
+			return
+		}
+
+		s.store.EnqueueAudit(db.AuditEvent{
+			UserID:     &uid,
+			Username:   sess.Username,
+			ClientIP:   r.RemoteAddr,
+			Action:     "NTFS_ACL_" + strings.ToUpper(body.Action),
+			TargetPath: sh.Name + ":" + sh.HostPath,
+			Detail: map[string]interface{}{
+				"share_id": sh.ID,
+				"action":   body.Action,
+			},
+		})
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"ok":     true,
+			"output": output,
+			"status": winfs.InspectShareACL(sh.HostPath),
+		})
 
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})

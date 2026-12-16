@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/yamux"
+	"golang.org/x/sys/windows"
 	"landrive/server/internal/acl"
 	"landrive/server/internal/cert"
 	"landrive/server/internal/db"
@@ -477,6 +478,23 @@ func (s *Server) handleOpenCreate(cc *connContext, sess *authSession, stream net
 		req.CreationDisposition,
 		req.Attributes,
 	)
+	if oCode == protocol.ErrSharingViolation && req.CreationDisposition != protocol.CreateNew {
+		// Same-session multi-handle compatibility (e.g. PowerPoint/Office opening 2 RW handles from the same client):
+		// NTFS ShareMode stays strict against OTHER sessions and host processes, while reusing our own session's write handle via DuplicateHandle.
+		if dupHandle, ok := s.handleTable.FindSessionWriteHandle(sh.ID, req.RelPath, sess.sessionID); ok {
+			if req.CreationDisposition == protocol.CreateAlways || req.CreationDisposition == protocol.TruncateExisting {
+				_ = winfs.TruncateHandle(dupHandle, 0)
+			}
+			dupAttr, dCode := winfs.GetAttrByHandle(dupHandle, req.RelPath)
+			if dCode == protocol.ErrOK {
+				osHandle = dupHandle
+				attr = dupAttr
+				oCode = protocol.ErrOK
+			} else {
+				_ = windows.CloseHandle(dupHandle)
+			}
+		}
+	}
 	if oCode != protocol.ErrOK {
 		var msg string
 		if oCode == protocol.ErrSharingViolation {
@@ -744,53 +762,65 @@ func (s *Server) handleSetTimes(sess *authSession, stream net.Conn, f *protocol.
 }
 
 // emitLockConflict resolves holder/local process and pushes debounced 0xF1 notifications to requester, holder, and local WS hub.
+// Debounce runs BEFORE Restart Manager inspection and local inspection runs asynchronously so RPC hot path never stalls.
 func (s *Server) emitLockConflict(sess *authSession, shareID int64, shareName, relPath, fullPath string) string {
 	holderView, holderNotify := s.handleTable.FindConflictingHandle(shareID, relPath, sess.sessionID)
-	var ev protocol.LockConflictNotifyPush
-	ev.ShareName = shareName
-	ev.RelPath = relPath
-	ev.RequesterUser = sess.username
-	ev.RequesterIP = sess.clientIP
-	ev.RequesterHost = sess.clientHostname
-	ev.Timestamp = time.Now().UnixMilli()
-
 	var msg string
 	if holderView != nil {
-		ev.ConflictType = "NETWORK"
-		ev.HandleID = holderView.HandleID
-		ev.HolderUser = holderView.Username
-		ev.HolderIP = holderView.ClientIP
-		ev.HolderHost = holderView.ClientHostname
 		msg = fmt.Sprintf("locked by %s (%s)", holderView.Username, holderView.ClientHostname)
 	} else {
-		ev.ConflictType = "LOCAL_HOST"
-		if procs, qErr := winfs.QueryLockingProcesses(fullPath); qErr == nil && len(procs) > 0 {
-			ev.LocalProcessName = procs[0].AppName
-			ev.LocalPID = procs[0].PID
-			names := make([]string, 0, len(procs))
-			for _, p := range procs {
-				names = append(names, fmt.Sprintf("%s(PID:%d)", p.AppName, p.PID))
-			}
-			msg = "locked by host process: " + strings.Join(names, ", ")
-		} else {
-			ev.LocalProcessName = "Host Process"
-		}
+		msg = "locked by host process"
 	}
 
 	if s.notifyHub != nil && !s.notifyHub.ShouldNotify(shareID, relPath, sess.sessionID) {
 		return msg
 	}
 
-	// Push concurrently to requester B, holder A (if network lock on another session), and server WS hub.
-	if sess.notifyPush != nil {
-		sess.notifyPush(ev)
+	ev := protocol.LockConflictNotifyPush{
+		ShareName:     shareName,
+		RelPath:       relPath,
+		RequesterUser: sess.username,
+		RequesterIP:   sess.clientIP,
+		RequesterHost: sess.clientHostname,
+		Timestamp:     time.Now().UnixMilli(),
 	}
-	if holderNotify != nil && holderView != nil && holderView.SessionID != sess.sessionID {
-		holderNotify(ev)
+
+	if holderView != nil {
+		ev.ConflictType = "NETWORK"
+		ev.HandleID = holderView.HandleID
+		ev.HolderUser = holderView.Username
+		ev.HolderIP = holderView.ClientIP
+		ev.HolderHost = holderView.ClientHostname
+		if sess.notifyPush != nil {
+			sess.notifyPush(ev)
+		}
+		if holderNotify != nil && holderView.SessionID != sess.sessionID {
+			holderNotify(ev)
+		}
+		if s.notifyHub != nil {
+			go s.notifyHub.Broadcast(ev)
+		}
+		return msg
 	}
-	if s.notifyHub != nil {
-		go s.notifyHub.Broadcast(ev)
-	}
+
+	// Host process lock: inspect via Restart Manager asynchronously so Open/Rename/Unlink never stalls waiting on RmGetList.
+	notifyRequester := sess.notifyPush
+	hub := s.notifyHub
+	go func() {
+		ev.ConflictType = "LOCAL_HOST"
+		if procs, qErr := winfs.QueryLockingProcesses(fullPath); qErr == nil && len(procs) > 0 {
+			ev.LocalProcessName = procs[0].AppName
+			ev.LocalPID = procs[0].PID
+		} else {
+			ev.LocalProcessName = "Host Process"
+		}
+		if notifyRequester != nil {
+			notifyRequester(ev)
+		}
+		if hub != nil {
+			hub.Broadcast(ev)
+		}
+	}()
 	return msg
 }
 

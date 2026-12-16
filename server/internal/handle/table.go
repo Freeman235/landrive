@@ -287,7 +287,37 @@ func (t *Table) HasPath(fullPath string) bool {
 	return false
 }
 
-// FindConflictingHandle locates an active handle matching (shareID, relPath), preferring write locks held by another session.
+// FindSessionWriteHandle finds an existing write-capable handle owned by the same session on (shareID, relPath).
+// Used so a single client session (e.g. PowerPoint opening multiple RW handles) does not self-deadlock on NTFS ShareMode.
+func (t *Table) FindSessionWriteHandle(shareID int64, relPath, sessionID string) (windows.Handle, bool) {
+	normRel := normalizeRelForMatch(relPath)
+	for i := 0; i < numShards; i++ {
+		sh := &t.shards[i]
+		sh.mu.RLock()
+		for _, e := range sh.items {
+			if e.ShareID != shareID || e.SessionID != sessionID {
+				continue
+			}
+			if normalizeRelForMatch(e.RelPath) != normRel {
+				continue
+			}
+			if (e.AccessMode & 0x40000000) != 0 {
+				var dup windows.Handle
+				curProc := windows.CurrentProcess()
+				err := windows.DuplicateHandle(curProc, e.OSHandle, curProc, &dup, 0, false, windows.DUPLICATE_SAME_ACCESS)
+				sh.mu.RUnlock()
+				if err == nil {
+					return dup, true
+				}
+				return windows.InvalidHandle, false
+			}
+		}
+		sh.mu.RUnlock()
+	}
+	return windows.InvalidHandle, false
+}
+
+// FindConflictingHandle locates an active handle matching (shareID, relPath) owned by ANOTHER session, preferring write locks.
 func (t *Table) FindConflictingHandle(shareID int64, relPath, excludeSessionID string) (*EntryView, ConflictCallback) {
 	normRel := normalizeRelForMatch(relPath)
 	var fallback *Entry
@@ -297,19 +327,15 @@ func (t *Table) FindConflictingHandle(shareID int64, relPath, excludeSessionID s
 		sh := &t.shards[i]
 		sh.mu.RLock()
 		for _, e := range sh.items {
-			if e.ShareID != shareID || normalizeRelForMatch(e.RelPath) != normRel {
+			if e.ShareID != shareID || e.SessionID == excludeSessionID || normalizeRelForMatch(e.RelPath) != normRel {
 				continue
 			}
 			isWrite := (e.AccessMode & 0x40010000) != 0
-			if e.SessionID != excludeSessionID {
-				if isWrite {
-					best = e
-					break
-				}
-				if fallback == nil {
-					fallback = e
-				}
-			} else if fallback == nil {
+			if isWrite {
+				best = e
+				break
+			}
+			if fallback == nil {
 				fallback = e
 			}
 		}

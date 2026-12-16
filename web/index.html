@@ -322,10 +322,13 @@
         </div>
         <table>
           <thead>
-            <tr><th>ID</th><th>共享名</th><th>宿主机真实路径</th><th>配额</th><th>操作</th></tr>
+            <tr><th>ID</th><th>共享名</th><th>宿主机真实路径</th><th>配额</th><th>NTFS 防绕过隔离（手动）</th><th>操作</th></tr>
           </thead>
           <tbody id="sharesTbody"></tbody>
         </table>
+        <div style="margin-top:10px;font-size:12px;color:var(--muted);">
+          提示：「启用 NTFS 隔离」仅在您手动点击并确认后生效，将宿主机原文件夹权限收敛为仅 SYSTEM 与 Administrators 可读写，避免本机普通软件绕过 LanDrive 直接修改文件；系统盘/桌面等敏感路径已自动禁止误操作。
+        </div>
       </div>
 
       <div class="card">
@@ -379,6 +382,8 @@
               <option value="FORCE_UNLOCK">FORCE_UNLOCK (强制解锁)</option>
               <option value="DELETE">DELETE (删除)</option>
               <option value="RENAME">RENAME (重命名)</option>
+              <option value="NTFS_ACL_LOCK">NTFS_ACL_LOCK (启用NTFS隔离)</option>
+              <option value="NTFS_ACL_RESTORE">NTFS_ACL_RESTORE (恢复NTFS权限)</option>
             </select>
           </div>
           <div class="field">
@@ -674,21 +679,48 @@ async function deleteUser(id) {
 
 async function loadSharesAndPerms() {
   try {
-    const [sd, ud, pd] = await Promise.all([api('/api/shares'), api('/api/users'), api('/api/permissions')]);
+    const [sd, ud, pd, ad] = await Promise.all([
+      api('/api/shares'),
+      api('/api/users'),
+      api('/api/permissions'),
+      api('/api/shares/acl').catch(() => ({ statuses: {} }))
+    ]);
     cachedShares = sd.shares || [];
     cachedUsers = ud.users || [];
     cachedPerms = pd.permissions || [];
+    const aclStatuses = (ad && ad.statuses) ? ad.statuses : {};
 
     const tb = document.getElementById('sharesTbody');
     tb.innerHTML = cachedShares.length === 0
-      ? '<tr><td colspan="5" style="color:var(--muted);text-align:center;">暂无共享目录</td></tr>'
-      : cachedShares.map(s => `<tr>
+      ? '<tr><td colspan="6" style="color:var(--muted);text-align:center;">暂无共享目录</td></tr>'
+      : cachedShares.map(s => {
+          const st = aclStatuses[s.id] || aclStatuses[String(s.id)] || {};
+          let aclBadge = '<span class="tag tag-green">标准权限</span>';
+          if (st.protected_dangerous) {
+            aclBadge = `<span class="tag tag-amber" title="${esc(st.danger_reason || '')}">受保护目录</span>`;
+          } else if (st.isolated) {
+            aclBadge = '<span class="tag tag-amber">已启用隔离</span>';
+          }
+          const aclBtns = st.protected_dangerous
+            ? `<button class="btn btn-ghost btn-sm" onclick="alert(${JSON.stringify(st.danger_reason || '系统敏感目录不支持隔离')})">说明</button>`
+            : (st.isolated
+                ? `<button class="btn btn-ghost btn-sm" onclick="setShareACL(${s.id}, 'restore', '${esc(s.name)}', '${esc(s.host_path)}')">恢复标准权限</button>`
+                : `<button class="btn btn-sm" onclick="setShareACL(${s.id}, 'lock', '${esc(s.name)}', '${esc(s.host_path)}')">启用隔离</button>`);
+          return `<tr>
           <td>${s.id}</td>
           <td><strong>${esc(s.name)}</strong></td>
           <td>${esc(s.host_path)}</td>
           <td>${s.quota_bytes > 0 ? fmtBytes(s.quota_bytes) : '无限制（真实容量）'}</td>
+          <td>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              ${aclBadge}
+              ${aclBtns}
+              <button class="btn btn-ghost btn-sm" onclick="inspectShareACL(${s.id})">查看ACL</button>
+            </div>
+          </td>
           <td><button class="btn btn-danger btn-sm" onclick="deleteShare(${s.id})">移除共享</button></td>
-        </tr>`).join('');
+        </tr>`;
+        }).join('');
 
     const wrap = document.getElementById('permMatrixWrap');
     if (cachedShares.length === 0 || cachedUsers.length === 0) {
@@ -745,6 +777,31 @@ async function deleteShare(id) {
     await api('/api/shares?id=' + id, { method: 'DELETE' });
     toast('已移除共享规则');
     loadSharesAndPerms();
+  } catch (e) { toast(e.message); }
+}
+
+async function setShareACL(shareID, action, name, hostPath) {
+  const isLock = action === 'lock';
+  const msg = isLock
+    ? `确认对共享目录「${name}」(${hostPath}) 启用 NTFS 防绕过隔离？\n\n启用后将移除普通 Users 的直访权限，仅保留 SYSTEM（LanDrive 服务）与 Administrators 完全控制。宿主机本机如需编辑文件，建议通过客户端挂载 127.0.0.1 访问。\n（随时可点击「恢复标准权限」还原）`
+    : `确认恢复共享目录「${name}」(${hostPath}) 的标准 NTFS 继承与 Users 读写权限？`;
+  if (!confirm(msg)) return;
+  try {
+    toast(isLock ? '正在应用 NTFS 防绕过隔离...' : '正在恢复标准 NTFS 权限...');
+    await api('/api/shares/acl', {
+      method: 'POST',
+      body: JSON.stringify({ share_id: shareID, action })
+    });
+    toast(isLock ? '已启用 NTFS 防绕过隔离' : '已恢复标准 NTFS 权限');
+    loadSharesAndPerms();
+  } catch (e) { toast('操作失败: ' + e.message); }
+}
+
+async function inspectShareACL(shareID) {
+  try {
+    const d = await api('/api/shares/acl?share_id=' + shareID);
+    const st = d.status || {};
+    alert(`路径：${st.path || ''}\n状态：${st.summary || ''}\n\nicacls 原始输出：\n${st.raw_output || '(无)'}`);
   } catch (e) { toast(e.message); }
 }
 

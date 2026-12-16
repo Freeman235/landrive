@@ -21,11 +21,32 @@ var (
 
 	usageCacheMu sync.Mutex
 	usageCache   = make(map[string]cachedDirUsage)
+
+	realRootMu    sync.RWMutex
+	realRootCache = make(map[string]string)
 )
 
 type cachedDirUsage struct {
 	usedBytes uint64
 	updatedAt time.Time
+}
+
+func getCachedRealRoot(absRoot string) string {
+	realRootMu.RLock()
+	if v, ok := realRootCache[absRoot]; ok {
+		realRootMu.RUnlock()
+		return v
+	}
+	realRootMu.RUnlock()
+
+	realRoot := absRoot
+	if evalRoot, err := filepath.EvalSymlinks(absRoot); err == nil {
+		realRoot = evalRoot
+	}
+	realRootMu.Lock()
+	realRootCache[absRoot] = realRoot
+	realRootMu.Unlock()
+	return realRoot
 }
 
 // ResolveSafePath normalizes relPath under hostRoot and prevents ".." traversal or symlink escape (SPEC 5.1.4).
@@ -56,28 +77,49 @@ func ResolveSafePath(hostRoot, relPath string) (string, protocol.ErrCode) {
 		return "", protocol.ErrPermissionDenied
 	}
 
-	// Verify existing path or nearest existing ancestor does not escape hostRoot via symlink/junction.
-	realRoot := absRoot
-	if evalRoot, err := filepath.EvalSymlinks(absRoot); err == nil {
-		realRoot = evalRoot
+	if candidate == absRoot {
+		return candidate, protocol.ErrOK
 	}
-	check := candidate
-	for {
-		if _, statErr := os.Lstat(check); statErr == nil {
-			resolved, evalErr := filepath.EvalSymlinks(check)
-			if evalErr != nil {
-				return "", protocol.ErrPermissionDenied
+
+	// Fast-path check: inspect Win32 attributes along components; only invoke expensive EvalSymlinks if a reparse point exists.
+	hasReparse := false
+	cur := candidate
+	for len(cur) > len(absRoot) {
+		if pPtr, pErr := toExtendedPath(cur); pErr == nil {
+			if attrs, aErr := windows.GetFileAttributes(pPtr); aErr == nil {
+				if (attrs & windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+					hasReparse = true
+					break
+				}
 			}
-			if !isWithinRoot(realRoot, resolved) {
-				return "", protocol.ErrPermissionDenied
-			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
 			break
 		}
-		parent := filepath.Dir(check)
-		if parent == check || !isWithinRoot(absRoot, parent) {
-			break
+		cur = parent
+	}
+
+	if hasReparse {
+		realRoot := getCachedRealRoot(absRoot)
+		check := candidate
+		for {
+			if _, statErr := os.Lstat(check); statErr == nil {
+				resolved, evalErr := filepath.EvalSymlinks(check)
+				if evalErr != nil {
+					return "", protocol.ErrPermissionDenied
+				}
+				if !isWithinRoot(realRoot, resolved) {
+					return "", protocol.ErrPermissionDenied
+				}
+				break
+			}
+			parent := filepath.Dir(check)
+			if parent == check || !isWithinRoot(absRoot, parent) {
+				break
+			}
+			check = parent
 		}
-		check = parent
 	}
 
 	return candidate, protocol.ErrOK
