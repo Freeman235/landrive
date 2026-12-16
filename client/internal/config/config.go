@@ -93,6 +93,7 @@ type ClientConfig struct {
 	FileInfoTimeoutMs   int               `yaml:"file_info_timeout_ms"`
 	ReadAheadKB         int               `yaml:"read_ahead_kb"`
 	CacheSizeMB         int               `yaml:"cache_size_mb"`
+	DiskCacheMB         int               `yaml:"disk_cache_mb"`
 	Drives              []*DriveConfig    `yaml:"drives,omitempty"`
 	TrustedFingerprints map[string]string `yaml:"trusted_fingerprints"`
 
@@ -126,12 +127,13 @@ func Load(path string) (*ClientConfig, error) {
 	}
 	cfg := &ClientConfig{
 		Path:                path,
-		Version:             3,
+		Version:             4,
 		AutoStart:           false,
 		MinimizeToTray:      true,
 		FileInfoTimeoutMs:   1500,
 		ReadAheadKB:         256,
 		CacheSizeMB:         128,
+		DiskCacheMB:         1024,
 		Drives:              []*DriveConfig{},
 		TrustedFingerprints: make(map[string]string),
 	}
@@ -159,8 +161,11 @@ func Load(path string) (*ClientConfig, error) {
 	if cfg.CacheSizeMB < 0 || cfg.CacheSizeMB > 2048 {
 		cfg.CacheSizeMB = 128
 	}
+	if cfg.DiskCacheMB < 0 || cfg.DiskCacheMB > 20480 {
+		cfg.DiskCacheMB = 1024
+	}
 	needsSave := false
-	// Automatic upgrade from v2 -> v3: enable 128MB cross-handle chunk cache and raise metadata timeout from 500ms to 1500ms.
+	// Automatic upgrade from v2 -> v3 -> v4: enable 128MB RAM cache, 1GB SSD persistent cache, and 1500ms metadata timeout.
 	if cfg.Version < 3 {
 		if cfg.CacheSizeMB == 0 {
 			cfg.CacheSizeMB = 128
@@ -168,7 +173,13 @@ func Load(path string) (*ClientConfig, error) {
 		if cfg.FileInfoTimeoutMs == 500 {
 			cfg.FileInfoTimeoutMs = 1500
 		}
-		cfg.Version = 3
+		needsSave = true
+	}
+	if cfg.Version < 4 {
+		if cfg.DiskCacheMB == 0 {
+			cfg.DiskCacheMB = 1024
+		}
+		cfg.Version = 4
 		needsSave = true
 	}
 
@@ -191,14 +202,14 @@ func Load(path string) (*ClientConfig, error) {
 			EncryptedPassword: cfg.LegacyEncryptedPassword,
 		}
 		cfg.Drives = []*DriveConfig{drv}
-		cfg.Version = 3
+		cfg.Version = 2
 		cfg.LegacyServerAddr = ""
 		cfg.LegacyShareName = ""
 		cfg.LegacyUsername = ""
 		cfg.LegacyEncryptedPassword = ""
 		cfg.LegacyDriveLetter = ""
 		cfg.LegacyAutoMount = false
-		needsSave = true
+		_ = cfg.Save()
 	}
 
 	for i, d := range cfg.Drives {
@@ -234,7 +245,7 @@ func (c *ClientConfig) saveLocked() error {
 	if err := os.MkdirAll(filepath.Dir(c.Path), 0700); err != nil {
 		return err
 	}
-	c.Version = 3
+	c.Version = 4
 	for i, d := range c.Drives {
 		d.Order = i
 	}
@@ -388,13 +399,29 @@ func (c *ClientConfig) SetDriveLetter(id, letter string) error {
 	return nil
 }
 
-func (c *ClientConfig) GetOptions() (autoStart, minimizeToTray bool, fileInfoTimeoutMs, readAheadKB, cacheSizeMB int) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.AutoStart, c.MinimizeToTray, c.FileInfoTimeoutMs, c.ReadAheadKB, c.CacheSizeMB
+func (c *ClientConfig) SetDriveName(id, name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, d := range c.Drives {
+		if d.ID == id {
+			d.Name = name
+			return c.saveLocked()
+		}
+	}
+	return nil
 }
 
-func (c *ClientConfig) UpdateOptions(autoStart, minimizeToTray bool, fileInfoTimeoutMs, readAheadKB, cacheSizeMB int) error {
+func (c *ClientConfig) GetOptions() (autoStart, minimizeToTray bool, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, diskCacheMB int) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.AutoStart, c.MinimizeToTray, c.FileInfoTimeoutMs, c.ReadAheadKB, c.CacheSizeMB, c.DiskCacheMB
+}
+
+func (c *ClientConfig) UpdateOptions(autoStart, minimizeToTray bool, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, diskCacheMB int) error {
 	c.mu.Lock()
 	c.AutoStart = autoStart
 	c.MinimizeToTray = minimizeToTray
@@ -419,6 +446,13 @@ func (c *ClientConfig) UpdateOptions(autoStart, minimizeToTray bool, fileInfoTim
 		cacheSizeMB = 2048
 	}
 	c.CacheSizeMB = cacheSizeMB
+	if diskCacheMB < 0 {
+		diskCacheMB = 0
+	}
+	if diskCacheMB > 20480 {
+		diskCacheMB = 20480
+	}
+	c.DiskCacheMB = diskCacheMB
 	err := c.saveLocked()
 	c.mu.Unlock()
 	_ = SyncAutoStartRegistry(autoStart)

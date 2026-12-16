@@ -59,10 +59,10 @@ type LanDriveFS struct {
 	space   SpaceInfo
 }
 
-func NewLanDriveFS(sess *transport.Session, fileInfoTimeoutMs, readAheadKB, cacheSizeMB int) *LanDriveFS {
+func NewLanDriveFS(driveKey string, sess *transport.Session, fileInfoTimeoutMs, readAheadKB, cacheSizeMB int, disk *DiskCache) *LanDriveFS {
 	return &LanDriveFS{
 		readySignal: newReadySignal(),
-		chunks:      NewChunkCache(cacheSizeMB, readAheadKB),
+		chunks:      NewChunkCacheWithDisk(driveKey, cacheSizeMB, readAheadKB, disk),
 		meta:        NewMetaCache(fileInfoTimeoutMs),
 		sess:        sess,
 		byFH:        make(map[uint64]*localHandle),

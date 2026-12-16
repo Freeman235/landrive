@@ -113,7 +113,7 @@ func ProbeSMBShares(host string, port int, domain, username, password string) ([
 	return out, nil
 }
 
-func NewSMBUnionFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cacheSizeMB int) (*SMBUnionFS, error) {
+func NewSMBUnionFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cacheSizeMB int, disk *DiskCache) (*SMBUnionFS, error) {
 	port := cfg.Port
 	if port <= 0 {
 		port = 445
@@ -182,7 +182,7 @@ func NewSMBUnionFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cach
 		readySignal:     newReadySignal(),
 		readOnly:        cfg.ReadOnly,
 		singleShareRoot: cfg.SingleShareRoot && len(mounted) == 1,
-		chunks:          NewChunkCache(cacheSizeMB, readAheadKB),
+		chunks:          NewChunkCacheWithDisk(cfg.ID, cacheSizeMB, readAheadKB, disk),
 		meta:            NewMetaCache(fileInfoTimeoutMs),
 		conn:            conn,
 		session:         sess,
@@ -517,6 +517,10 @@ func (fs *SMBUnionFS) openCommon(p string, flags int) (int, uint64) {
 	var ver FileVersion
 	if (osFlags & (os.O_TRUNC | os.O_CREATE)) != 0 {
 		fs.invalidatePathCache(p)
+	} else if ca, exists, hit := fs.meta.GetAttr(p); hit && exists && !ca.IsDir {
+		// Reuse fresh MetaCache version to eliminate redundant SMB2 QUERY_INFO RPC on every Open.
+		ver = FileVersion{MtimeNs: ca.ModifyTimeNs, Size: ca.Size, Valid: true}
+		fs.chunks.ValidateFile(p, ver)
 	} else if fi, sErr := f.Stat(); sErr == nil && !fi.IsDir() {
 		ver = FileVersion{MtimeNs: fi.ModTime().UnixNano(), Size: fi.Size(), Valid: true}
 		fs.chunks.ValidateFile(p, ver)
@@ -641,9 +645,12 @@ func (fs *SMBUnionFS) Rename(oldp, newp string) int {
 	}()
 	if oldMS == newMS {
 		if err := oldMS.share.Rename(oldSub, newSub); err != nil {
-			// Fallback overwrite for atomic Office saves when target exists
-			_ = oldMS.share.Remove(newSub)
-			return mapOSFileErr(oldMS.share.Rename(oldSub, newSub))
+			// Fallback overwrite for atomic Office saves when target exists (never delete source on case-only rename!)
+			if !strings.EqualFold(oldSub, newSub) {
+				_ = oldMS.share.Remove(newSub)
+				return mapOSFileErr(oldMS.share.Rename(oldSub, newSub))
+			}
+			return mapOSFileErr(err)
 		}
 		return 0
 	}
