@@ -381,7 +381,8 @@ func TruncatePath(fullPath string, size int64) protocol.ErrCode {
 	return TruncateHandle(h, size)
 }
 
-// RenameAtomic calls MoveFileExW with MOVEFILE_REPLACE_EXISTING for Office/WPS atomic saves (SPEC 5.1.3).
+// RenameAtomic calls MoveFileExW with MOVEFILE_REPLACE_EXISTING for Office/WPS atomic file saves (SPEC 5.1.3).
+// For directories, MOVEFILE_REPLACE_EXISTING is omitted per Win32 MoveFileExW specification.
 func RenameAtomic(oldFullPath, newFullPath string, replaceExisting bool) protocol.ErrCode {
 	oldPtr, err := toExtendedPath(oldFullPath)
 	if err != nil {
@@ -391,8 +392,12 @@ func RenameAtomic(oldFullPath, newFullPath string, replaceExisting bool) protoco
 	if err != nil {
 		return protocol.ErrInvalidPath
 	}
+	isDir := false
+	if attrs, aErr := windows.GetFileAttributes(oldPtr); aErr == nil && (attrs&windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
+		isDir = true
+	}
 	flags := uint32(windows.MOVEFILE_COPY_ALLOWED)
-	if replaceExisting {
+	if replaceExisting && !isDir {
 		flags |= windows.MOVEFILE_REPLACE_EXISTING
 	}
 	if err := windows.MoveFileEx(oldPtr, newPtr, flags); err != nil {

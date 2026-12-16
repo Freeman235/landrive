@@ -63,6 +63,8 @@ type cachedFileState struct {
 // while guaranteeing zero stale reads whenever a file changes remotely or locally.
 type ChunkCache struct {
 	mu         sync.Mutex
+	driveKey   string
+	disk       *DiskCache
 	maxBytes   int64
 	seqBlocks  int
 	totalBytes int64
@@ -75,6 +77,10 @@ type ChunkCache struct {
 }
 
 func NewChunkCache(maxMB int, readAheadKB int) *ChunkCache {
+	return NewChunkCacheWithDisk("", maxMB, readAheadKB, nil)
+}
+
+func NewChunkCacheWithDisk(driveKey string, maxMB int, readAheadKB int, disk *DiskCache) *ChunkCache {
 	if maxMB < 0 {
 		maxMB = 0
 	}
@@ -94,6 +100,8 @@ func NewChunkCache(maxMB int, readAheadKB int) *ChunkCache {
 		}
 	}
 	return &ChunkCache{
+		driveKey:  driveKey,
+		disk:      disk,
 		maxBytes:  int64(maxMB) * 1024 * 1024,
 		seqBlocks: seqBlocks,
 		lru:       list.New(),
@@ -107,7 +115,7 @@ func normalizeCachePath(p string) string {
 }
 
 func (c *ChunkCache) Enabled() bool {
-	return c != nil && c.maxBytes > 0
+	return c != nil && (c.maxBytes > 0 || (c.disk != nil && c.disk.Enabled()))
 }
 
 // ValidateFile checks whether cached blocks for relPath still match the latest server FileVersion.
@@ -378,6 +386,26 @@ func (c *ChunkCache) Read(relPath string, ver FileVersion, dst []byte, offset in
 			continue
 		}
 
+		// L2 persistent SSD cache check before hitting network
+		if c.disk != nil && c.disk.Enabled() {
+			if diskData, dHit := c.disk.Get(c.driveKey, norm, ver, blockIdx); dHit {
+				c.hits.Add(1)
+				if c.maxBytes > 0 {
+					c.putBlocks(norm, ver, gen, blockIdx, diskData)
+				}
+				if inBlockOff >= len(diskData) {
+					break
+				}
+				n := copy(dst[total:], diskData[inBlockOff:])
+				total += n
+				curOff += int64(n)
+				if len(diskData) < ChunkBlockSize && inBlockOff+n >= len(diskData) {
+					break
+				}
+				continue
+			}
+		}
+
 		c.misses.Add(1)
 		blockOff := blockIdx * ChunkBlockSize
 		fetchBlocks := 1
@@ -418,6 +446,15 @@ func (c *ChunkCache) Read(relPath string, ver FileVersion, dst []byte, offset in
 		}
 
 		c.putBlocks(norm, ver, gen, blockIdx, buf[:n])
+		if c.disk != nil && c.disk.Enabled() {
+			for off, idx := 0, blockIdx; off < n; off, idx = off+ChunkBlockSize, idx+1 {
+				end := off + ChunkBlockSize
+				if end > n {
+					end = n
+				}
+				c.disk.PutAsync(c.driveKey, norm, ver, idx, buf[off:end])
+			}
+		}
 
 		if inBlockOff >= n {
 			break

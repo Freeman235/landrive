@@ -45,6 +45,14 @@ func icaclsPath() string {
 	return filepath.Join(sysRoot, "System32", "icacls.exe")
 }
 
+func takeownPath() string {
+	sysRoot := os.Getenv("SystemRoot")
+	if sysRoot == "" {
+		sysRoot = `C:\Windows`
+	}
+	return filepath.Join(sysRoot, "System32", "takeown.exe")
+}
+
 // decodeWindowsANSI converts Windows console/ANSI output (such as GBK CP936 from icacls.exe) cleanly to UTF-8.
 func decodeWindowsANSI(b []byte) string {
 	if len(b) == 0 {
@@ -84,6 +92,35 @@ func runIcacls(args ...string) (string, error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(decodeWindowsANSI(out)), err
+}
+
+func runTakeown(args ...string) (string, error) {
+	cmd := exec.Command(takeownPath(), args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(decodeWindowsANSI(out)), err
+}
+
+func dirHasEntries(abs string) bool {
+	entries, err := os.ReadDir(abs)
+	if err != nil {
+		// If directory cannot be read yet (e.g. broken ACL), return true so reset still runs after rescue.
+		return true
+	}
+	return len(entries) > 0
+}
+
+// rescueBrokenACLTree recovers directories whose DACLs were previously stripped (empty DACL / Access Denied even for SYSTEM)
+// using takeown (/A /R /D Y) followed by explicit SYSTEM + Administrators grants.
+func rescueBrokenACLTree(abs string) []string {
+	var logs []string
+	if out, _ := runTakeown("/F", abs, "/A", "/R", "/D", "Y"); out != "" {
+		logs = append(logs, out)
+	}
+	if out, _ := runIcacls(abs, "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "/T", "/C", "/Q"); out != "" {
+		logs = append(logs, out)
+	}
+	return logs
 }
 
 // ValidateACLSafety blocks applying NTFS isolation to critical OS directories, drive roots, or C:\Users root.
@@ -190,49 +227,78 @@ func ApplyShareACLMode(hostPath, action string) (string, error) {
 			return "", fmt.Errorf("%s", reason)
 		}
 	}
-	if info, err := os.Stat(abs); err != nil || !info.IsDir() {
-		return "", fmt.Errorf("宿主机目录不存在: %s", abs)
+	if info, err := os.Stat(abs); err != nil {
+		if act == "restore" && os.IsPermission(err) {
+			// Directory exists but even Stat was denied due to broken ACL; proceed to takeown rescue.
+		} else {
+			return "", fmt.Errorf("宿主机目录不存在或无法访问: %s (%v)", abs, err)
+		}
+	} else if !info.IsDir() {
+		return "", fmt.Errorf("目标路径不是目录: %s", abs)
 	}
 
-	var steps [][]string
+	var rootArgs []string
 	switch act {
 	case "strict":
-		// Remove all inherited & non-SYSTEM ACEs so host processes cannot bypass LanDrive file locks.
-		// Because landrive-server runs as LocalSystem (*S-1-5-18), it always retains full control and can restore anytime.
-		steps = [][]string{
-			{abs, "/inheritance:r", "/T", "/C"},
-			{abs, "/grant:r", "*S-1-5-18:(OI)(CI)F", "/T", "/C"},
-			{abs, "/remove:g", "*S-1-5-32-544", "*S-1-5-32-545", "*S-1-5-11", "*S-1-1-0", "/T", "/C"},
-		}
+		// Atomic single-call root update: disable inheritance AND grant SYSTEM Full Control simultaneously
+		// so SYSTEM never loses access even for a millisecond, then reset children to cleanly inherit from root.
+		rootArgs = []string{abs, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F"}
 	case "admin_only":
-		steps = [][]string{
-			{abs, "/inheritance:r", "/T", "/C"},
-			{abs, "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "/T", "/C"},
-			{abs, "/remove:g", "*S-1-5-32-545", "*S-1-5-11", "*S-1-1-0", "/T", "/C"},
-		}
+		rootArgs = []string{abs, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"}
 	case "host_readonly":
-		steps = [][]string{
-			{abs, "/inheritance:r", "/T", "/C"},
-			{abs, "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)RX", "*S-1-5-32-545:(OI)(CI)RX", "/T", "/C"},
-			{abs, "/remove:g", "*S-1-5-11", "*S-1-1-0", "/T", "/C"},
-		}
+		rootArgs = []string{abs, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)RX", "*S-1-5-32-545:(OI)(CI)RX"}
 	case "restore":
-		steps = [][]string{
-			{abs, "/inheritance:e", "/T", "/C"},
-			{abs, "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-32-545:(OI)(CI)M", "*S-1-5-11:(OI)(CI)M", "/T", "/C"},
+		// Self-healing restore: always reclaim ownership & SYSTEM/Admins access first so even empty-DACL trees recover cleanly.
+		var logs []string
+		logs = append(logs, rescueBrokenACLTree(abs)...)
+		if out, err := runIcacls(abs, "/inheritance:e"); err != nil {
+			if out != "" {
+				logs = append(logs, out)
+			}
+			return strings.Join(logs, "\n"), fmt.Errorf("icacls 启用继承失败: %v (%s)", err, out)
+		} else if out != "" {
+			logs = append(logs, out)
 		}
+		if out, err := runIcacls(abs, "/reset", "/T", "/C", "/Q"); err != nil {
+			if out != "" {
+				logs = append(logs, out)
+			}
+			return strings.Join(logs, "\n"), fmt.Errorf("icacls 重置继承权限失败: %v (%s)", err, out)
+		} else if out != "" {
+			logs = append(logs, out)
+		}
+		return strings.Join(logs, "\n"), nil
 	default:
 		return "", fmt.Errorf("不支持的 NTFS 权限策略: %s", action)
 	}
 
 	var logs []string
-	for _, args := range steps {
-		out, err := runIcacls(args...)
+	applyIsolation := func() error {
+		out, err := runIcacls(rootArgs...)
 		if out != "" {
 			logs = append(logs, out)
 		}
 		if err != nil {
-			return strings.Join(logs, "\n"), fmt.Errorf("icacls 执行失败: %v (%s)", err, out)
+			return err
+		}
+		if dirHasEntries(abs) {
+			childGlob := filepath.Join(abs, "*")
+			out2, err2 := runIcacls(childGlob, "/reset", "/T", "/C", "/Q")
+			if out2 != "" {
+				logs = append(logs, out2)
+			}
+			if err2 != nil {
+				return err2
+			}
+		}
+		return nil
+	}
+
+	if err := applyIsolation(); err != nil {
+		// Auto-rescue if any subfolder had a previously broken ACL, then retry once.
+		logs = append(logs, rescueBrokenACLTree(abs)...)
+		if err2 := applyIsolation(); err2 != nil {
+			return strings.Join(logs, "\n"), fmt.Errorf("icacls 执行失败: %v", err2)
 		}
 	}
 	return strings.Join(logs, "\n"), nil

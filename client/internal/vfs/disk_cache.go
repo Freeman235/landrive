@@ -1,0 +1,362 @@
+package vfs
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	DefaultDiskCacheMB = 1024  // 1 GB default persistent local SSD read cache
+	MaxDiskCacheMB     = 20480 // 20 GB max configurable SSD cache
+)
+
+// DiskCacheStats reports persistent SSD L2 cache usage and hit/miss metrics.
+type DiskCacheStats struct {
+	Dir       string `json:"dir"`
+	Enabled   bool   `json:"enabled"`
+	UsedBytes int64  `json:"used_bytes"`
+	MaxBytes  int64  `json:"max_bytes"`
+	FileCount int    `json:"file_count"`
+	HitCount  uint64 `json:"hit_count"`
+	MissCount uint64 `json:"miss_count"`
+}
+
+type diskWriteJob struct {
+	gen    uint64
+	bucket string
+	name   string
+	data   []byte
+}
+
+type diskEntryMeta struct {
+	relPath string
+	size    int64
+	modTime time.Time
+}
+
+// DiskCache implements a crash-safe, version-addressed persistent L2 SSD chunk cache.
+// Every block filename incorporates sha256(driveKey|path|mtimeNs|size), making stale reads
+// across restarts or remote edits cryptographically impossible.
+type DiskCache struct {
+	dir string
+
+	maxBytes atomic.Int64
+	clearGen atomic.Uint64
+	hits     atomic.Uint64
+	misses   atomic.Uint64
+
+	mu        sync.Mutex
+	usedBytes int64
+	entries   map[string]diskEntryMeta
+
+	writeCh chan diskWriteJob
+	stopCh  chan struct{}
+	stopWg  sync.WaitGroup
+}
+
+func DefaultDiskCacheDir() string {
+	base := os.Getenv("LOCALAPPDATA")
+	if base == "" {
+		base = os.TempDir()
+	}
+	return filepath.Join(base, "LanDrive", "Cache")
+}
+
+func NewDiskCache(dir string, maxMB int) *DiskCache {
+	if dir == "" {
+		dir = DefaultDiskCacheDir()
+	}
+	if maxMB < 0 {
+		maxMB = 0
+	}
+	if maxMB > MaxDiskCacheMB {
+		maxMB = MaxDiskCacheMB
+	}
+	d := &DiskCache{
+		dir:     dir,
+		entries: make(map[string]diskEntryMeta),
+		writeCh: make(chan diskWriteJob, 512),
+		stopCh:  make(chan struct{}),
+	}
+	d.maxBytes.Store(int64(maxMB) * 1024 * 1024)
+	if maxMB > 0 {
+		_ = os.MkdirAll(dir, 0700)
+	}
+	d.stopWg.Add(1)
+	go d.worker()
+	go d.scanExisting()
+	return d
+}
+
+func (d *DiskCache) Enabled() bool {
+	return d != nil && d.maxBytes.Load() > 0
+}
+
+func (d *DiskCache) SetMaxMB(maxMB int) {
+	if d == nil {
+		return
+	}
+	if maxMB < 0 {
+		maxMB = 0
+	}
+	if maxMB > MaxDiskCacheMB {
+		maxMB = MaxDiskCacheMB
+	}
+	d.maxBytes.Store(int64(maxMB) * 1024 * 1024)
+	if maxMB > 0 {
+		_ = os.MkdirAll(d.dir, 0700)
+		d.evictIfNeeded()
+	}
+}
+
+func (d *DiskCache) Close() {
+	if d == nil {
+		return
+	}
+	close(d.stopCh)
+	d.stopWg.Wait()
+}
+
+func diskFileHash(driveKey, normPath string, ver FileVersion) string {
+	raw := fmt.Sprintf("%s|%s|%d|%d", driveKey, normPath, ver.MtimeNs, ver.Size)
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:16]) // 32 hex chars
+}
+
+func (d *DiskCache) blockRelPath(driveKey, normPath string, ver FileVersion, blockIdx int64) (bucket, name, rel string) {
+	h := diskFileHash(driveKey, normPath, ver)
+	bucket = h[:2]
+	name = fmt.Sprintf("%s_%d.blk", h, blockIdx)
+	rel = filepath.Join(bucket, name)
+	return bucket, name, rel
+}
+
+// Get reads a cached 64KB block from local SSD if present for the exact (driveKey, path, mtimeNs, size, blockIdx).
+func (d *DiskCache) Get(driveKey, normPath string, ver FileVersion, blockIdx int64) ([]byte, bool) {
+	if !d.Enabled() || !ver.Valid {
+		return nil, false
+	}
+	_, _, rel := d.blockRelPath(driveKey, normPath, ver, blockIdx)
+	full := filepath.Join(d.dir, rel)
+	data, err := os.ReadFile(full)
+	if err != nil {
+		d.misses.Add(1)
+		return nil, false
+	}
+	d.hits.Add(1)
+	now := time.Now()
+	d.mu.Lock()
+	if e, ok := d.entries[rel]; ok {
+		if now.Sub(e.modTime) > 2*time.Minute {
+			e.modTime = now
+			d.entries[rel] = e
+			go func(p string, t time.Time) {
+				_ = os.Chtimes(p, t, t)
+			}(full, now)
+		}
+	} else {
+		d.entries[rel] = diskEntryMeta{relPath: rel, size: int64(len(data)), modTime: now}
+		d.usedBytes += int64(len(data))
+	}
+	d.mu.Unlock()
+	return data, true
+}
+
+// PutAsync enqueues a 64KB block for non-blocking background persistence to SSD.
+func (d *DiskCache) PutAsync(driveKey, normPath string, ver FileVersion, blockIdx int64, data []byte) {
+	if !d.Enabled() || !ver.Valid || len(data) == 0 {
+		return
+	}
+	bucket, name, _ := d.blockRelPath(driveKey, normPath, ver, blockIdx)
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	job := diskWriteJob{
+		gen:    d.clearGen.Load(),
+		bucket: bucket,
+		name:   name,
+		data:   cp,
+	}
+	select {
+	case d.writeCh <- job:
+	default:
+		// Drop write job under extreme backpressure; never stall FUSE Read path.
+	}
+}
+
+// Clear removes all cached files from the local SSD cache directory.
+func (d *DiskCache) Clear() {
+	if d == nil {
+		return
+	}
+	d.clearGen.Add(1)
+	d.mu.Lock()
+	d.entries = make(map[string]diskEntryMeta)
+	d.usedBytes = 0
+	d.mu.Unlock()
+
+	if entries, err := os.ReadDir(d.dir); err == nil {
+		for _, e := range entries {
+			_ = os.RemoveAll(filepath.Join(d.dir, e.Name()))
+		}
+	}
+}
+
+func (d *DiskCache) Stats() DiskCacheStats {
+	if d == nil {
+		return DiskCacheStats{}
+	}
+	d.mu.Lock()
+	st := DiskCacheStats{
+		Dir:       d.dir,
+		Enabled:   d.maxBytes.Load() > 0,
+		UsedBytes: d.usedBytes,
+		MaxBytes:  d.maxBytes.Load(),
+		FileCount: len(d.entries),
+		HitCount:  d.hits.Load(),
+		MissCount: d.misses.Load(),
+	}
+	d.mu.Unlock()
+	return st
+}
+
+func (d *DiskCache) scanExisting() {
+	if d == nil {
+		return
+	}
+	found := make(map[string]diskEntryMeta)
+	var total int64
+	_ = filepath.WalkDir(d.dir, func(p string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return nil
+		}
+		if filepath.Ext(entry.Name()) != ".blk" {
+			// Clean up leftover .tmp files from previous abrupt shutdowns
+			if filepath.Ext(entry.Name()) == ".tmp" {
+				_ = os.Remove(p)
+			}
+			return nil
+		}
+		info, iErr := entry.Info()
+		if iErr != nil {
+			return nil
+		}
+		rel, rErr := filepath.Rel(d.dir, p)
+		if rErr != nil {
+			return nil
+		}
+		found[rel] = diskEntryMeta{
+			relPath: rel,
+			size:    info.Size(),
+			modTime: info.ModTime(),
+		}
+		total += info.Size()
+		return nil
+	})
+
+	d.mu.Lock()
+	for k, v := range found {
+		if _, exists := d.entries[k]; !exists {
+			d.entries[k] = v
+			d.usedBytes += v.size
+		}
+	}
+	d.mu.Unlock()
+	d.evictIfNeeded()
+}
+
+func (d *DiskCache) worker() {
+	defer d.stopWg.Done()
+	for {
+		select {
+		case <-d.stopCh:
+			return
+		case job := <-d.writeCh:
+			if job.gen != d.clearGen.Load() || !d.Enabled() {
+				continue
+			}
+			bDir := filepath.Join(d.dir, job.bucket)
+			if err := os.MkdirAll(bDir, 0700); err != nil {
+				continue
+			}
+			finalPath := filepath.Join(bDir, job.name)
+			tmpPath := finalPath + ".tmp"
+			if err := os.WriteFile(tmpPath, job.data, 0600); err != nil {
+				_ = os.Remove(tmpPath)
+				continue
+			}
+			if err := os.Rename(tmpPath, finalPath); err != nil {
+				_ = os.Remove(tmpPath)
+				continue
+			}
+			rel := filepath.Join(job.bucket, job.name)
+			now := time.Now()
+			d.mu.Lock()
+			if old, exists := d.entries[rel]; exists {
+				d.usedBytes -= old.size
+			}
+			d.entries[rel] = diskEntryMeta{
+				relPath: rel,
+				size:    int64(len(job.data)),
+				modTime: now,
+			}
+			d.usedBytes += int64(len(job.data))
+			needEvict := d.usedBytes > d.maxBytes.Load()
+			d.mu.Unlock()
+
+			if needEvict {
+				d.evictIfNeeded()
+			}
+		}
+	}
+}
+
+func (d *DiskCache) evictIfNeeded() {
+	limit := d.maxBytes.Load()
+	if limit <= 0 {
+		return
+	}
+	target := (limit * 9) / 10 // Evict down to 90% to amortize sorting cost
+
+	d.mu.Lock()
+	if d.usedBytes <= limit {
+		d.mu.Unlock()
+		return
+	}
+	list := make([]diskEntryMeta, 0, len(d.entries))
+	for _, e := range d.entries {
+		list = append(list, e)
+	}
+	d.mu.Unlock()
+
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].modTime.Before(list[j].modTime)
+	})
+
+	for _, e := range list {
+		d.mu.Lock()
+		cur := d.usedBytes
+		d.mu.Unlock()
+		if cur <= target {
+			break
+		}
+		full := filepath.Join(d.dir, e.relPath)
+		_ = os.Remove(full)
+		d.mu.Lock()
+		if curEntry, ok := d.entries[e.relPath]; ok {
+			d.usedBytes -= curEntry.size
+			if d.usedBytes < 0 {
+				d.usedBytes = 0
+			}
+			delete(d.entries, e.relPath)
+		}
+		d.mu.Unlock()
+	}
+}

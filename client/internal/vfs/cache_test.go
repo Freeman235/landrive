@@ -146,3 +146,61 @@ func TestMetaCacheDirPopulatesAttrsAndInvalidation(t *testing.T) {
 		t.Fatalf("expected expired cache miss")
 	}
 }
+
+func TestDiskCachePersistenceAndVersionInvalidation(t *testing.T) {
+	dir := t.TempDir()
+	fileData := make([]byte, 160*1024)
+	for i := range fileData {
+		fileData[i] = byte((i*13 + 7) & 0xFF)
+	}
+	ver := FileVersion{MtimeNs: 123456789, Size: int64(len(fileData)), Valid: true}
+
+	dc := NewDiskCache(dir, 16)
+	c1 := NewChunkCacheWithDisk("drv-1", 16, 256, dc)
+
+	var fetches atomic.Int32
+	fetchFn := func(buf []byte, off int64) (int, int) {
+		fetches.Add(1)
+		return copy(buf, fileData[off:]), 0
+	}
+
+	dst := make([]byte, 4096)
+	cur := &ReadCursor{}
+	if n := c1.Read("/photos/img1.jpg", ver, dst, 0, cur, fetchFn); n != 4096 || !bytes.Equal(dst, fileData[:4096]) {
+		t.Fatalf("initial read failed")
+	}
+	if fetches.Load() != 1 {
+		t.Fatalf("expected 1 fetch, got %d", fetches.Load())
+	}
+
+	// Wait briefly for async SSD write, then simulate full client restart (fresh empty RAM ChunkCache!)
+	time.Sleep(150 * time.Millisecond)
+	dc.Close()
+
+	dc2 := NewDiskCache(dir, 16)
+	defer dc2.Close()
+	c2 := NewChunkCacheWithDisk("drv-1", 16, 256, dc2)
+
+	dst2 := make([]byte, 4096)
+	if n := c2.Read("/photos/img1.jpg", ver, dst2, 0, &ReadCursor{}, fetchFn); n != 4096 || !bytes.Equal(dst2, fileData[:4096]) {
+		t.Fatalf("persisted SSD read failed")
+	}
+	if fetches.Load() != 1 {
+		t.Fatalf("expected 0 network fetches after restart (SSD L2 hit), got %d", fetches.Load())
+	}
+
+	// Remote file modified -> new MtimeNs must bypass old SSD block and fetch fresh data
+	fileData[0] = 0xEE
+	ver2 := FileVersion{MtimeNs: 987654321, Size: int64(len(fileData)), Valid: true}
+	if n := c2.Read("/photos/img1.jpg", ver2, dst2, 0, &ReadCursor{}, fetchFn); n != 4096 || dst2[0] != 0xEE {
+		t.Fatalf("expected fresh byte 0xEE on version change, got 0x%X", dst2[0])
+	}
+	if fetches.Load() != 2 {
+		t.Fatalf("expected 2nd fetch on remote version change, got %d", fetches.Load())
+	}
+
+	dc2.Clear()
+	if st := dc2.Stats(); st.UsedBytes != 0 || st.FileCount != 0 {
+		t.Fatalf("expected empty disk cache after Clear, got %+v", st)
+	}
+}
