@@ -87,7 +87,11 @@ func (s *Server) Start() error {
 	if err != nil {
 		return err
 	}
-	mux.Handle("/", http.FileServer(http.FS(uiSub)))
+	fileSrv := http.FileServer(http.FS(uiSub))
+	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+		fileSrv.ServeHTTP(w, r)
+	}))
 
 	s.httpSrv = &http.Server{
 		Addr:              s.cfg.AdminListen,
@@ -521,6 +525,12 @@ func (s *Server) handleShareACL(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case http.MethodGet:
+		if customPath := strings.TrimSpace(r.URL.Query().Get("path")); customPath != "" {
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"status": winfs.InspectShareACL(customPath),
+			})
+			return
+		}
 		idStr := r.URL.Query().Get("share_id")
 		if idStr != "" {
 			id, _ := strconv.ParseInt(idStr, 10, 64)
@@ -544,31 +554,33 @@ func (s *Server) handleShareACL(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		var body struct {
 			ShareID int64  `json:"share_id"`
-			Action  string `json:"action"` // "lock" | "restore"
+			Path    string `json:"path"`
+			Action  string `json:"action"` // "strict" | "admin_only" | "host_readonly" | "restore" | "lock"
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "invalid json"})
 			return
 		}
-		sh, ok := findShare(body.ShareID)
-		if !ok {
-			writeJSON(w, http.StatusNotFound, map[string]interface{}{"error": "共享目录不存在"})
+		targetPath := strings.TrimSpace(body.Path)
+		targetLabel := targetPath
+		if body.ShareID > 0 {
+			sh, ok := findShare(body.ShareID)
+			if !ok {
+				writeJSON(w, http.StatusNotFound, map[string]interface{}{"error": "共享目录不存在"})
+				return
+			}
+			targetPath = sh.HostPath
+			targetLabel = sh.Name + ":" + sh.HostPath
+		}
+		if targetPath == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "请选择共享目录或填写宿主机文件夹路径"})
 			return
 		}
+
 		sess := ctx.Value(adminUserKey{}).(adminSession)
 		uid := sess.UserID
 
-		var output string
-		var opErr error
-		switch strings.ToLower(strings.TrimSpace(body.Action)) {
-		case "lock":
-			output, opErr = winfs.LockShareACL(sh.HostPath)
-		case "restore":
-			output, opErr = winfs.RestoreShareACL(sh.HostPath)
-		default:
-			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "未知操作，仅支持 lock 或 restore"})
-			return
-		}
+		output, opErr := winfs.ApplyShareACLMode(targetPath, body.Action)
 		if opErr != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": opErr.Error(), "output": output})
 			return
@@ -578,17 +590,18 @@ func (s *Server) handleShareACL(w http.ResponseWriter, r *http.Request) {
 			UserID:     &uid,
 			Username:   sess.Username,
 			ClientIP:   r.RemoteAddr,
-			Action:     "NTFS_ACL_" + strings.ToUpper(body.Action),
-			TargetPath: sh.Name + ":" + sh.HostPath,
+			Action:     "NTFS_ACL_" + strings.ToUpper(strings.TrimSpace(body.Action)),
+			TargetPath: targetLabel,
 			Detail: map[string]interface{}{
-				"share_id": sh.ID,
+				"share_id": body.ShareID,
+				"path":     targetPath,
 				"action":   body.Action,
 			},
 		})
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"ok":     true,
 			"output": output,
-			"status": winfs.InspectShareACL(sh.HostPath),
+			"status": winfs.InspectShareACL(targetPath),
 		})
 
 	default:

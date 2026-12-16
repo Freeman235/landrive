@@ -212,6 +212,7 @@
     <button class="nav-btn active" data-tab="dashboard" onclick="switchTab('dashboard')">总览仪表盘</button>
     <button class="nav-btn" data-tab="handles" onclick="switchTab('handles')">文件占用与强制解锁</button>
     <button class="nav-btn" data-tab="shares" onclick="switchTab('shares')">共享目录与权限</button>
+    <button class="nav-btn" data-tab="ntfs" onclick="switchTab('ntfs')">NTFS 权限设置</button>
     <button class="nav-btn" data-tab="users" onclick="switchTab('users')">账号管理</button>
     <button class="nav-btn" data-tab="audit" onclick="switchTab('audit')">审计日志</button>
     <div class="sidebar-footer">
@@ -337,6 +338,48 @@
       </div>
     </section>
 
+    <!-- NTFS Host Permissions -->
+    <section id="tab-ntfs" class="hidden">
+      <div class="page-title">宿主机 NTFS 权限设置（本机即时执行）</div>
+      <div class="card">
+        <strong style="display:block;margin-bottom:8px;">按共享目录一键设置 NTFS 权限策略</strong>
+        <p style="font-size:12px;color:var(--muted);margin-bottom:12px;">
+          所有操作仅在您点击确认后由本机 <code>LocalSystem</code> 权限的 LanDrive 服务即时执行。如需防止宿主机软件绕过文件锁直接修改原目录，推荐使用「严格隔离（仅 SYSTEM）」或「宿主机只读」，本机通过客户端挂载 <code>127.0.0.1</code> 正常读写；随时可点击「恢复标准权限」还原。
+        </p>
+        <table>
+          <thead>
+            <tr><th>共享名</th><th>宿主机真实路径</th><th>当前 NTFS 状态</th><th>本机执行操作</th></tr>
+          </thead>
+          <tbody id="ntfsSharesTbody"></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <strong style="display:block;margin-bottom:8px;">自定义本机目录 NTFS 权限设置与 ACL 查看</strong>
+        <div class="form-row">
+          <div class="field" style="flex:2;">
+            <label>宿主机文件夹完整路径</label>
+            <input id="ntfsCustomPath" placeholder="例如 D:\LanDriveShares\设计部" />
+          </div>
+          <div class="field">
+            <label>目标 NTFS 策略</label>
+            <select id="ntfsCustomAction">
+              <option value="strict">严格隔离（仅 SYSTEM / LanDrive 服务可读写）</option>
+              <option value="admin_only">管理员隔离（仅 SYSTEM + Administrators）</option>
+              <option value="host_readonly">宿主机只读保护（本机只读，LanDrive 可读写）</option>
+              <option value="restore">恢复标准 NTFS 继承权限（Users 可读写）</option>
+            </select>
+          </div>
+          <button class="btn btn-ghost" onclick="inspectCustomACL()">查询当前 ACL</button>
+          <button class="btn" onclick="applyCustomACL()">立即执行设置</button>
+        </div>
+        <div id="ntfsOutputWrap" class="hidden" style="margin-top:10px;">
+          <div id="ntfsOutputSummary" style="font-size:13px;margin-bottom:6px;"></div>
+          <pre id="ntfsOutputPre" class="fp-box" style="white-space:pre-wrap;font-size:12px;max-height:260px;overflow:auto;"></pre>
+        </div>
+      </div>
+    </section>
+
     <!-- Users -->
     <section id="tab-users" class="hidden">
       <div class="page-title">账号管理</div>
@@ -382,7 +425,9 @@
               <option value="FORCE_UNLOCK">FORCE_UNLOCK (强制解锁)</option>
               <option value="DELETE">DELETE (删除)</option>
               <option value="RENAME">RENAME (重命名)</option>
-              <option value="NTFS_ACL_LOCK">NTFS_ACL_LOCK (启用NTFS隔离)</option>
+              <option value="NTFS_ACL_STRICT">NTFS_ACL_STRICT (严格NTFS隔离)</option>
+              <option value="NTFS_ACL_ADMIN_ONLY">NTFS_ACL_ADMIN_ONLY (管理员NTFS隔离)</option>
+              <option value="NTFS_ACL_HOST_READONLY">NTFS_ACL_HOST_READONLY (宿主机只读保护)</option>
               <option value="NTFS_ACL_RESTORE">NTFS_ACL_RESTORE (恢复NTFS权限)</option>
             </select>
           </div>
@@ -512,12 +557,13 @@ async function doLogout() {
 function switchTab(tab) {
   currentTab = tab;
   document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
-  ['dashboard', 'handles', 'shares', 'users', 'audit'].forEach(t => {
+  ['dashboard', 'handles', 'shares', 'ntfs', 'users', 'audit'].forEach(t => {
     document.getElementById('tab-' + t).classList.toggle('hidden', t !== tab);
   });
   if (tab === 'dashboard') loadDashboard();
   if (tab === 'handles') loadHandles();
   if (tab === 'shares') loadSharesAndPerms();
+  if (tab === 'ntfs') loadNtfsTab();
   if (tab === 'users') loadUsers();
   if (tab === 'audit') loadAudit();
 }
@@ -703,9 +749,7 @@ async function loadSharesAndPerms() {
           }
           const aclBtns = st.protected_dangerous
             ? `<button class="btn btn-ghost btn-sm" onclick="alert(${JSON.stringify(st.danger_reason || '系统敏感目录不支持隔离')})">说明</button>`
-            : (st.isolated
-                ? `<button class="btn btn-ghost btn-sm" onclick="setShareACL(${s.id}, 'restore', '${esc(s.name)}', '${esc(s.host_path)}')">恢复标准权限</button>`
-                : `<button class="btn btn-sm" onclick="setShareACL(${s.id}, 'lock', '${esc(s.name)}', '${esc(s.host_path)}')">启用隔离</button>`);
+            : `<button class="btn btn-ghost btn-sm" onclick="switchTab('ntfs')">权限设置</button>`;
           return `<tr>
           <td>${s.id}</td>
           <td><strong>${esc(s.name)}</strong></td>
@@ -780,29 +824,115 @@ async function deleteShare(id) {
   } catch (e) { toast(e.message); }
 }
 
-async function setShareACL(shareID, action, name, hostPath) {
-  const isLock = action === 'lock';
-  const msg = isLock
-    ? `确认对共享目录「${name}」(${hostPath}) 启用 NTFS 防绕过隔离？\n\n启用后将移除普通 Users 的直访权限，仅保留 SYSTEM（LanDrive 服务）与 Administrators 完全控制。宿主机本机如需编辑文件，建议通过客户端挂载 127.0.0.1 访问。\n（随时可点击「恢复标准权限」还原）`
-    : `确认恢复共享目录「${name}」(${hostPath}) 的标准 NTFS 继承与 Users 读写权限？`;
-  if (!confirm(msg)) return;
+function aclModeTag(st) {
+  if (!st || !st.exists) return '<span class="tag tag-red">目录不存在</span>';
+  if (st.protected_dangerous) return `<span class="tag tag-red" title="${esc(st.danger_reason || '')}">系统受保护目录</span>`;
+  switch (st.mode) {
+    case 'strict': return '<span class="tag tag-amber">严格隔离（仅SYSTEM）</span>';
+    case 'admin_only': return '<span class="tag tag-amber">管理员隔离</span>';
+    case 'host_readonly': return '<span class="tag tag-amber">宿主机只读保护</span>';
+    default: return '<span class="tag tag-green">标准权限</span>';
+  }
+}
+
+async function loadNtfsTab() {
   try {
-    toast(isLock ? '正在应用 NTFS 防绕过隔离...' : '正在恢复标准 NTFS 权限...');
-    await api('/api/shares/acl', {
+    const [sd, ad] = await Promise.all([
+      api('/api/shares'),
+      api('/api/shares/acl').catch(() => ({ statuses: {} }))
+    ]);
+    cachedShares = sd.shares || [];
+    const aclStatuses = (ad && ad.statuses) ? ad.statuses : {};
+    const tb = document.getElementById('ntfsSharesTbody');
+    if (cachedShares.length === 0) {
+      tb.innerHTML = '<tr><td colspan="4" style="color:var(--muted);text-align:center;padding:18px;">暂无共享目录，可先在「共享目录与权限」中添加，或在下方输入自定义本机目录。</td></tr>';
+      return;
+    }
+    tb.innerHTML = cachedShares.map(s => {
+      const st = aclStatuses[s.id] || aclStatuses[String(s.id)] || {};
+      const ops = st.protected_dangerous
+        ? `<span style="color:var(--muted);font-size:12px;">${esc(st.danger_reason || '系统目录禁止修改')}</span>`
+        : `<div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="btn btn-sm" onclick="setShareACL(${s.id}, 'strict', '${esc(s.name)}', '${esc(s.host_path)}')">严格隔离(仅SYSTEM)</button>
+            <button class="btn btn-ghost btn-sm" onclick="setShareACL(${s.id}, 'host_readonly', '${esc(s.name)}', '${esc(s.host_path)}')">宿主机只读</button>
+            <button class="btn btn-ghost btn-sm" onclick="setShareACL(${s.id}, 'admin_only', '${esc(s.name)}', '${esc(s.host_path)}')">仅管理员</button>
+            <button class="btn btn-ghost btn-sm" onclick="setShareACL(${s.id}, 'restore', '${esc(s.name)}', '${esc(s.host_path)}')">恢复标准权限</button>
+            <button class="btn btn-ghost btn-sm" onclick="inspectShareACL(${s.id})">查看ACL</button>
+          </div>`;
+      return `<tr>
+        <td><strong>${esc(s.name)}</strong></td>
+        <td style="font-family:Consolas,monospace;font-size:12px;">${esc(s.host_path)}</td>
+        <td>${aclModeTag(st)}</td>
+        <td>${ops}</td>
+      </tr>`;
+    }).join('');
+  } catch (e) { toast(e.message); }
+}
+
+function showNtfsOutput(st, rawOut) {
+  const wrap = document.getElementById('ntfsOutputWrap');
+  wrap.classList.remove('hidden');
+  document.getElementById('ntfsOutputSummary').innerHTML = `<strong>目标路径：</strong>${esc(st.path || '')} &nbsp; ${aclModeTag(st)} &nbsp; <span style="color:var(--muted);">${esc(st.summary || '')}</span>`;
+  document.getElementById('ntfsOutputPre').textContent = rawOut || st.raw_output || '(无输出)';
+}
+
+async function setShareACL(shareID, action, name, hostPath) {
+  const descMap = {
+    strict: `将「${name}」(${hostPath}) 设为严格隔离：仅保留 SYSTEM（LanDrive 服务）完全控制，禁止本机直接修改原目录（宿主机可通过客户端挂载 127.0.0.1 访问，随时可一键恢复）。`,
+    admin_only: `将「${name}」(${hostPath}) 设为管理员隔离：仅 SYSTEM 与 Administrators 可读写，移除普通 Users 权限。`,
+    host_readonly: `将「${name}」(${hostPath}) 设为宿主机只读保护：LanDrive 服务可读写，宿主机本机普通用户与管理员仅只读。`,
+    restore: `恢复「${name}」(${hostPath}) 的标准 NTFS 继承与 Users/Administrators 读写权限。`
+  };
+  if (!confirm(`确认在本机执行以下 NTFS 权限设置？\n\n${descMap[action] || action}`)) return;
+  try {
+    toast('正在本机执行 icacls NTFS 权限设置...');
+    const d = await api('/api/shares/acl', {
       method: 'POST',
       body: JSON.stringify({ share_id: shareID, action })
     });
-    toast(isLock ? '已启用 NTFS 防绕过隔离' : '已恢复标准 NTFS 权限');
-    loadSharesAndPerms();
-  } catch (e) { toast('操作失败: ' + e.message); }
+    toast('NTFS 权限设置已完成');
+    if (d.status) showNtfsOutput(d.status, d.output || d.status.raw_output);
+    if (currentTab === 'ntfs') loadNtfsTab();
+    if (currentTab === 'shares') loadSharesAndPerms();
+  } catch (e) { toast('执行失败: ' + e.message); }
 }
 
 async function inspectShareACL(shareID) {
   try {
     const d = await api('/api/shares/acl?share_id=' + shareID);
     const st = d.status || {};
-    alert(`路径：${st.path || ''}\n状态：${st.summary || ''}\n\nicacls 原始输出：\n${st.raw_output || '(无)'}`);
+    if (currentTab === 'ntfs') {
+      showNtfsOutput(st, st.raw_output);
+    } else {
+      alert(`路径：${st.path || ''}\n状态：${st.summary || ''}\n\nicacls 原始输出：\n${st.raw_output || '(无)'}`);
+    }
   } catch (e) { toast(e.message); }
+}
+
+async function inspectCustomACL() {
+  const p = document.getElementById('ntfsCustomPath').value.trim();
+  if (!p) { toast('请输入宿主机文件夹完整路径'); return; }
+  try {
+    const d = await api('/api/shares/acl?path=' + encodeURIComponent(p));
+    showNtfsOutput(d.status || {}, (d.status && d.status.raw_output) || '');
+  } catch (e) { toast(e.message); }
+}
+
+async function applyCustomACL() {
+  const p = document.getElementById('ntfsCustomPath').value.trim();
+  const action = document.getElementById('ntfsCustomAction').value;
+  if (!p) { toast('请输入宿主机文件夹完整路径'); return; }
+  if (!confirm(`确认对本机目录「${p}」立即执行 NTFS 策略 (${action})？`)) return;
+  try {
+    toast('正在本机执行 icacls NTFS 权限设置...');
+    const d = await api('/api/shares/acl', {
+      method: 'POST',
+      body: JSON.stringify({ path: p, action })
+    });
+    toast('本机 NTFS 权限设置已完成');
+    showNtfsOutput(d.status || {}, d.output || (d.status && d.status.raw_output) || '');
+    loadNtfsTab();
+  } catch (e) { toast('执行失败: ' + e.message); }
 }
 
 async function setPerm(userID, shareID, level) {
@@ -838,21 +968,15 @@ async function loadAudit() {
 }
 
 function connectNotificationWS() {
+  // Server-side lock conflict popups are intentionally disabled so hosts running the LanDrive client do not get duplicate alerts.
+  // Keep silent WS subscription strictly to auto-refresh the active Handles table when open.
   if (window.__ldWS) return;
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   try {
     const ws = new WebSocket(`${proto}//${location.host}/ws/notifications`);
     window.__ldWS = ws;
-    ws.onmessage = (evt) => {
-      try {
-        const ev = JSON.parse(evt.data);
-        const target = `${ev.share_name}:${ev.rel_path}`;
-        const holder = ev.conflict_type === 'NETWORK'
-          ? `${ev.holder_user} (${ev.holder_host || ev.holder_ip})`
-          : `宿主机进程 ${ev.local_process_name} (PID:${ev.local_pid})`;
-        toast(`占用冲突：${target} 正被 ${holder} 占用（请求方 ${ev.requester_user}）`);
-        if (currentTab === 'handles') loadHandles();
-      } catch (_) {}
+    ws.onmessage = () => {
+      if (currentTab === 'handles') loadHandles();
     };
     ws.onclose = () => {
       window.__ldWS = null;
