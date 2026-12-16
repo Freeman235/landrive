@@ -226,13 +226,18 @@ func (fs *SMBUnionFS) GetSpaceInfo() SpaceInfo {
 			continue
 		}
 		bs := info.BlockSize()
+		fsz := info.FragmentSize()
 		if bs == 0 {
-			bs = 4096
+			bs = 512
 		}
-		t := info.TotalBlockCount() * bs
-		f := info.AvailableBlockCount() * bs
+		if fsz == 0 {
+			fsz = 1
+		}
+		unitBytes := bs * fsz
+		t := info.TotalBlockCount() * unitBytes
+		f := info.AvailableBlockCount() * unitBytes
 		if f == 0 {
-			f = info.FreeBlockCount() * bs
+			f = info.FreeBlockCount() * unitBytes
 		}
 		// Deduplicate identical underlying NAS volume sizes so multi-share union on same RAID volume reports accurate capacity.
 		key := fmt.Sprintf("%d|%d", t, f/(1024*1024*64))
