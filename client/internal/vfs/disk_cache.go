@@ -30,10 +30,10 @@ type DiskCacheStats struct {
 }
 
 type diskWriteJob struct {
-	gen    uint64
-	bucket string
-	name   string
-	data   []byte
+	gen      uint64
+	bucket   string
+	name     string
+	data     []byte
 }
 
 type diskEntryMeta struct {
@@ -54,6 +54,7 @@ type DiskCache struct {
 	misses   atomic.Uint64
 
 	mu        sync.Mutex
+	writeMu   sync.Mutex
 	usedBytes int64
 	entries   map[string]diskEntryMeta
 
@@ -144,6 +145,7 @@ func (d *DiskCache) Get(driveKey, normPath string, ver FileVersion, blockIdx int
 	if !d.Enabled() || !ver.Valid {
 		return nil, false
 	}
+	gen := d.clearGen.Load()
 	_, _, rel := d.blockRelPath(driveKey, normPath, ver, blockIdx)
 	full := filepath.Join(d.dir, rel)
 	data, err := os.ReadFile(full)
@@ -154,17 +156,19 @@ func (d *DiskCache) Get(driveKey, normPath string, ver FileVersion, blockIdx int
 	d.hits.Add(1)
 	now := time.Now()
 	d.mu.Lock()
-	if e, ok := d.entries[rel]; ok {
-		if now.Sub(e.modTime) > 2*time.Minute {
-			e.modTime = now
-			d.entries[rel] = e
-			go func(p string, t time.Time) {
-				_ = os.Chtimes(p, t, t)
-			}(full, now)
+	if d.clearGen.Load() == gen {
+		if e, ok := d.entries[rel]; ok {
+			if now.Sub(e.modTime) > 2*time.Minute {
+				e.modTime = now
+				d.entries[rel] = e
+				go func(p string, t time.Time) {
+					_ = os.Chtimes(p, t, t)
+				}(full, now)
+			}
+		} else {
+			d.entries[rel] = diskEntryMeta{relPath: rel, size: int64(len(data)), modTime: now}
+			d.usedBytes += int64(len(data))
 		}
-	} else {
-		d.entries[rel] = diskEntryMeta{relPath: rel, size: int64(len(data)), modTime: now}
-		d.usedBytes += int64(len(data))
 	}
 	d.mu.Unlock()
 	return data, true
@@ -196,17 +200,20 @@ func (d *DiskCache) Clear() {
 	if d == nil {
 		return
 	}
-	d.clearGen.Add(1)
-	d.mu.Lock()
-	d.entries = make(map[string]diskEntryMeta)
-	d.usedBytes = 0
-	d.mu.Unlock()
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
 
+	d.clearGen.Add(1)
 	if entries, err := os.ReadDir(d.dir); err == nil {
 		for _, e := range entries {
 			_ = os.RemoveAll(filepath.Join(d.dir, e.Name()))
 		}
 	}
+	d.clearGen.Add(1)
+	d.mu.Lock()
+	d.entries = make(map[string]diskEntryMeta)
+	d.usedBytes = 0
+	d.mu.Unlock()
 }
 
 func (d *DiskCache) Stats() DiskCacheStats {
@@ -231,6 +238,7 @@ func (d *DiskCache) scanExisting() {
 	if d == nil {
 		return
 	}
+	startGen := d.clearGen.Load()
 	found := make(map[string]diskEntryMeta)
 	var total int64
 	_ = filepath.WalkDir(d.dir, func(p string, entry fs.DirEntry, err error) error {
@@ -262,6 +270,10 @@ func (d *DiskCache) scanExisting() {
 	})
 
 	d.mu.Lock()
+	if d.clearGen.Load() != startGen {
+		d.mu.Unlock()
+		return
+	}
 	for k, v := range found {
 		if _, exists := d.entries[k]; !exists {
 			d.entries[k] = v
@@ -279,43 +291,52 @@ func (d *DiskCache) worker() {
 		case <-d.stopCh:
 			return
 		case job := <-d.writeCh:
-			if job.gen != d.clearGen.Load() || !d.Enabled() {
-				continue
-			}
-			bDir := filepath.Join(d.dir, job.bucket)
-			if err := os.MkdirAll(bDir, 0700); err != nil {
-				continue
-			}
-			finalPath := filepath.Join(bDir, job.name)
-			tmpPath := finalPath + ".tmp"
-			if err := os.WriteFile(tmpPath, job.data, 0600); err != nil {
-				_ = os.Remove(tmpPath)
-				continue
-			}
-			if err := os.Rename(tmpPath, finalPath); err != nil {
-				_ = os.Remove(tmpPath)
-				continue
-			}
-			rel := filepath.Join(job.bucket, job.name)
-			now := time.Now()
-			d.mu.Lock()
-			if old, exists := d.entries[rel]; exists {
-				d.usedBytes -= old.size
-			}
-			d.entries[rel] = diskEntryMeta{
-				relPath: rel,
-				size:    int64(len(job.data)),
-				modTime: now,
-			}
-			d.usedBytes += int64(len(job.data))
-			needEvict := d.usedBytes > d.maxBytes.Load()
-			d.mu.Unlock()
-
+			needEvict := d.processWriteJob(job)
 			if needEvict {
 				d.evictIfNeeded()
 			}
 		}
 	}
+}
+
+func (d *DiskCache) processWriteJob(job diskWriteJob) bool {
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+
+	if job.gen != d.clearGen.Load() || !d.Enabled() {
+		return false
+	}
+	bDir := filepath.Join(d.dir, job.bucket)
+	if err := os.MkdirAll(bDir, 0700); err != nil {
+		return false
+	}
+	finalPath := filepath.Join(bDir, job.name)
+	tmpPath := finalPath + ".tmp"
+	if err := os.WriteFile(tmpPath, job.data, 0600); err != nil {
+		_ = os.Remove(tmpPath)
+		return false
+	}
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return false
+	}
+	rel := filepath.Join(job.bucket, job.name)
+	now := time.Now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if job.gen != d.clearGen.Load() {
+		return false
+	}
+	if old, exists := d.entries[rel]; exists {
+		d.usedBytes -= old.size
+	}
+	d.entries[rel] = diskEntryMeta{
+		relPath: rel,
+		size:    int64(len(job.data)),
+		modTime: now,
+	}
+	d.usedBytes += int64(len(job.data))
+	return d.usedBytes > d.maxBytes.Load()
 }
 
 func (d *DiskCache) evictIfNeeded() {
