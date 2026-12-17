@@ -11,9 +11,6 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
-	"os"
-	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -98,11 +95,9 @@ func NewWebConsole(cfg *config.ClientConfig, mgr *vfs.DriveManager, uploader *up
 	mux.HandleFunc("/api/locks", wc.auth(wc.handleLocks))
 	mux.HandleFunc("/api/locks/unlock", wc.auth(wc.handleForceUnlock))
 	mux.HandleFunc("/api/uploads", wc.auth(wc.handleUploads))
-	mux.HandleFunc("/api/uploads/stream", wc.auth(wc.handleUploadStream))
 	mux.HandleFunc("/api/uploads/cancel", wc.auth(wc.handleUploadCancel))
 	mux.HandleFunc("/api/uploads/retry", wc.auth(wc.handleUploadRetry))
 	mux.HandleFunc("/api/uploads/clear", wc.auth(wc.handleUploadClear))
-	mux.HandleFunc("/api/browse-dirs", wc.auth(wc.handleBrowseDirs))
 	mux.HandleFunc("/api/logs", wc.auth(wc.handleLogs))
 	mux.HandleFunc("/api/logs/export", wc.auth(wc.handleLogsExport))
 	mux.HandleFunc("/api/logs/clear", wc.auth(wc.handleLogsClear))
@@ -218,7 +213,7 @@ func (wc *WebConsole) auth(next http.HandlerFunc) http.HandlerFunc {
 func (wc *WebConsole) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	autoStart, minTray, fiTimeout, raKB, cacheMB, diskMB, mountNet, asyncUp := wc.cfg.GetOptions()
 	writeJSONResp(w, http.StatusOK, map[string]interface{}{
-		"version":           "2.0.5",
+		"version":           "2.0.6",
 		"drives":            wc.mgr.ListViews(),
 		"available_letters": vfs.ListAvailableDrives(""),
 		"winfsp":            vfs.EnsureWinFspEnv(),
@@ -567,27 +562,6 @@ func (wc *WebConsole) handleUploads(w http.ResponseWriter, r *http.Request) {
 	writeJSONResp(w, http.StatusOK, map[string]interface{}{"tasks": wc.uploader.List()})
 }
 
-// handleUploadStream accepts raw binary request body with headers/query params for zero-copy streaming upload of arbitrary file sizes.
-func (wc *WebConsole) handleUploadStream(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
-		return
-	}
-	drive := r.URL.Query().Get("drive")
-	subDir := r.URL.Query().Get("subdir")
-	fileName := r.URL.Query().Get("filename")
-	sizeVal, _ := strconv.ParseInt(r.URL.Query().Get("size"), 10, 64)
-	if sizeVal <= 0 && r.ContentLength > 0 {
-		sizeVal = r.ContentLength
-	}
-	task, err := wc.uploader.StreamUpload(r.Context(), drive, subDir, fileName, sizeVal, r.Body)
-	if err != nil {
-		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error(), "task": task})
-		return
-	}
-	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "task": task})
-}
-
 func (wc *WebConsole) handleUploadCancel(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ID string `json:"id"`
@@ -619,28 +593,6 @@ func (wc *WebConsole) handleUploadRetry(w http.ResponseWriter, r *http.Request) 
 func (wc *WebConsole) handleUploadClear(w http.ResponseWriter, r *http.Request) {
 	wc.uploader.ClearCompleted()
 	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "tasks": wc.uploader.List()})
-}
-
-func (wc *WebConsole) handleBrowseDirs(w http.ResponseWriter, r *http.Request) {
-	drive := config.NormalizeDriveLetter(r.URL.Query().Get("drive"))
-	sub := strings.TrimLeft(strings.ReplaceAll(r.URL.Query().Get("subdir"), "/", `\`), `\`)
-	if strings.Contains(sub, "..") {
-		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "invalid path"})
-		return
-	}
-	full := filepath.Join(drive+`\`, sub)
-	entries, err := os.ReadDir(full)
-	if err != nil {
-		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
-		return
-	}
-	dirs := make([]string, 0, len(entries))
-	for _, e := range entries {
-		if e.IsDir() {
-			dirs = append(dirs, e.Name())
-		}
-	}
-	writeJSONResp(w, http.StatusOK, map[string]interface{}{"dirs": dirs})
 }
 
 func (wc *WebConsole) handleLogs(w http.ResponseWriter, r *http.Request) {
