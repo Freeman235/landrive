@@ -100,6 +100,7 @@ func NewWebConsole(cfg *config.ClientConfig, mgr *vfs.DriveManager, uploader *up
 	mux.HandleFunc("/api/uploads", wc.auth(wc.handleUploads))
 	mux.HandleFunc("/api/uploads/stream", wc.auth(wc.handleUploadStream))
 	mux.HandleFunc("/api/uploads/cancel", wc.auth(wc.handleUploadCancel))
+	mux.HandleFunc("/api/uploads/retry", wc.auth(wc.handleUploadRetry))
 	mux.HandleFunc("/api/uploads/clear", wc.auth(wc.handleUploadClear))
 	mux.HandleFunc("/api/browse-dirs", wc.auth(wc.handleBrowseDirs))
 	mux.HandleFunc("/api/logs", wc.auth(wc.handleLogs))
@@ -215,9 +216,9 @@ func (wc *WebConsole) auth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (wc *WebConsole) handleBootstrap(w http.ResponseWriter, r *http.Request) {
-	autoStart, minTray, fiTimeout, raKB, cacheMB, diskMB := wc.cfg.GetOptions()
+	autoStart, minTray, fiTimeout, raKB, cacheMB, diskMB, mountNet, asyncUp := wc.cfg.GetOptions()
 	writeJSONResp(w, http.StatusOK, map[string]interface{}{
-		"version":           "2.0.4",
+		"version":           "2.0.5",
 		"drives":            wc.mgr.ListViews(),
 		"available_letters": vfs.ListAvailableDrives(""),
 		"winfsp":            vfs.EnsureWinFspEnv(),
@@ -225,12 +226,14 @@ func (wc *WebConsole) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		"cache_stats":       wc.mgr.GetTotalCacheStats(),
 		"disk_cache_stats":  wc.mgr.GetDiskCacheStats(),
 		"options": map[string]interface{}{
-			"auto_start":           autoStart,
-			"minimize_to_tray":     minTray,
-			"file_info_timeout_ms": fiTimeout,
-			"read_ahead_kb":        raKB,
-			"cache_size_mb":        cacheMB,
-			"disk_cache_mb":        diskMB,
+			"auto_start":             autoStart,
+			"minimize_to_tray":       minTray,
+			"file_info_timeout_ms":   fiTimeout,
+			"read_ahead_kb":          raKB,
+			"cache_size_mb":          cacheMB,
+			"disk_cache_mb":          diskMB,
+			"mount_as_network_drive": mountNet,
+			"async_upload_enabled":   asyncUp,
 		},
 	})
 }
@@ -591,7 +594,26 @@ func (wc *WebConsole) handleUploadCancel(w http.ResponseWriter, r *http.Request)
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	wc.uploader.Cancel(body.ID)
-	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true})
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "tasks": wc.uploader.List()})
+}
+
+func (wc *WebConsole) handleUploadRetry(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+		return
+	}
+	var body struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ID == "" {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "missing id"})
+		return
+	}
+	if err := wc.uploader.Retry(body.ID); err != nil {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error(), "tasks": wc.uploader.List()})
+		return
+	}
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "tasks": wc.uploader.List()})
 }
 
 func (wc *WebConsole) handleUploadClear(w http.ResponseWriter, r *http.Request) {
@@ -644,38 +666,42 @@ func (wc *WebConsole) handleLogsClear(w http.ResponseWriter, r *http.Request) {
 func (wc *WebConsole) handleOptions(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		autoStart, minTray, fiTimeout, raKB, cacheMB, diskMB := wc.cfg.GetOptions()
+		autoStart, minTray, fiTimeout, raKB, cacheMB, diskMB, mountNet, asyncUp := wc.cfg.GetOptions()
 		writeJSONResp(w, http.StatusOK, map[string]interface{}{
-			"auto_start":           autoStart,
-			"minimize_to_tray":     minTray,
-			"file_info_timeout_ms": fiTimeout,
-			"read_ahead_kb":        raKB,
-			"cache_size_mb":        cacheMB,
-			"disk_cache_mb":        diskMB,
-			"cache_stats":          wc.mgr.GetTotalCacheStats(),
-			"disk_cache_stats":     wc.mgr.GetDiskCacheStats(),
-			"winfsp":               vfs.EnsureWinFspEnv(),
+			"auto_start":             autoStart,
+			"minimize_to_tray":       minTray,
+			"file_info_timeout_ms":   fiTimeout,
+			"read_ahead_kb":          raKB,
+			"cache_size_mb":          cacheMB,
+			"disk_cache_mb":          diskMB,
+			"mount_as_network_drive": mountNet,
+			"async_upload_enabled":   asyncUp,
+			"cache_stats":            wc.mgr.GetTotalCacheStats(),
+			"disk_cache_stats":       wc.mgr.GetDiskCacheStats(),
+			"winfsp":                 vfs.EnsureWinFspEnv(),
 		})
 	case http.MethodPost:
 		var body struct {
-			AutoStart         bool `json:"auto_start"`
-			MinimizeToTray    bool `json:"minimize_to_tray"`
-			FileInfoTimeoutMs int  `json:"file_info_timeout_ms"`
-			ReadAheadKB       int  `json:"read_ahead_kb"`
-			CacheSizeMB       int  `json:"cache_size_mb"`
-			DiskCacheMB       int  `json:"disk_cache_mb"`
+			AutoStart           bool `json:"auto_start"`
+			MinimizeToTray      bool `json:"minimize_to_tray"`
+			FileInfoTimeoutMs   int  `json:"file_info_timeout_ms"`
+			ReadAheadKB         int  `json:"read_ahead_kb"`
+			CacheSizeMB         int  `json:"cache_size_mb"`
+			DiskCacheMB         int  `json:"disk_cache_mb"`
+			MountAsNetworkDrive bool `json:"mount_as_network_drive"`
+			AsyncUploadEnabled  bool `json:"async_upload_enabled"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "invalid json"})
 			return
 		}
-		if err := wc.cfg.UpdateOptions(body.AutoStart, body.MinimizeToTray, body.FileInfoTimeoutMs, body.ReadAheadKB, body.CacheSizeMB, body.DiskCacheMB); err != nil {
+		if err := wc.cfg.UpdateOptions(body.AutoStart, body.MinimizeToTray, body.FileInfoTimeoutMs, body.ReadAheadKB, body.CacheSizeMB, body.DiskCacheMB, body.MountAsNetworkDrive, body.AsyncUploadEnabled); err != nil {
 			writeJSONResp(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
 			return
 		}
 		wc.mgr.UpdateDiskCacheMB(body.DiskCacheMB)
-		applog.Info("OPTIONS", "", "全局选项已保存（元数据缓存=%dms，顺序预读=%dKB，内存读缓存=%dMB，本地SSD缓存=%dMB，开机自启=%v）",
-			body.FileInfoTimeoutMs, body.ReadAheadKB, body.CacheSizeMB, body.DiskCacheMB, body.AutoStart)
+		applog.Info("OPTIONS", "", "全局选项已保存（网络盘模式=%v，异步后台上传=%v，元数据缓存=%dms，内存读缓存=%dMB，本地SSD缓存=%dMB）",
+			body.MountAsNetworkDrive, body.AsyncUploadEnabled, body.FileInfoTimeoutMs, body.CacheSizeMB, body.DiskCacheMB)
 		writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "disk_cache_stats": wc.mgr.GetDiskCacheStats()})
 	default:
 		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})

@@ -4,8 +4,11 @@ package ui
 
 import (
 	"fmt"
+	"runtime"
+	"sync"
+	"unsafe"
 
-	"github.com/getlantern/systray"
+	"golang.org/x/sys/windows"
 	"landrive/client/internal/applog"
 	"landrive/client/internal/config"
 	"landrive/client/internal/upload"
@@ -13,9 +16,50 @@ import (
 	"landrive/shared/protocol"
 )
 
-// RunApp starts the local embedded UI server, system tray guardian, and native WebView2 (or browser fallback) main window.
+var (
+	procCreatePopupMenuTray    = modUser32.NewProc("CreatePopupMenu")
+	procAppendMenuWTray        = modUser32.NewProc("AppendMenuW")
+	procSetMenuDefaultItemTray = modUser32.NewProc("SetMenuDefaultItem")
+	procTrackPopupMenuTray     = modUser32.NewProc("TrackPopupMenu")
+	procDestroyMenuTray        = modUser32.NewProc("DestroyMenu")
+	procGetCursorPosTray       = modUser32.NewProc("GetCursorPos")
+	procRegisterWindowMsgWTray = modUser32.NewProc("RegisterWindowMessageW")
+)
+
+const (
+	wmTrayCallback  = 0x0400 + 21
+	wmTrayUpdateTip = 0x0400 + 22
+	wmTrayQuit      = 0x0400 + 23
+	wmDestroyTray   = 0x0002
+	wmCommandTray   = 0x0111
+	wmLButtonDblClk = 0x0203
+	wmRButtonUpTray = 0x0205
+
+	nifMessageTray = 0x00000001
+
+	mfStringTray    = 0x00000000
+	mfGrayedTray    = 0x00000001
+	mfDisabledTray  = 0x00000002
+	mfSeparatorTray = 0x00000800
+
+	tpmRightAlign  = 0x0008
+	tpmBottomAlign = 0x0020
+
+	cmdTrayOpen          = 3001
+	cmdTrayStatus        = 3002
+	cmdTrayUploadStatus  = 3003
+	cmdTrayConnectAll    = 3004
+	cmdTrayDisconnectAll = 3005
+	cmdTrayOpenBrowser   = 3006
+	cmdTrayQuit          = 3007
+)
+
+// RunApp starts the local embedded UI server, native Win32 system tray (supporting left double-click to open),
+// and native WebView2 (or browser fallback) main window.
 func RunApp(cfg *config.ClientConfig, mgr *vfs.DriveManager, startMinimized bool) {
 	uploader := upload.NewManager()
+	mgr.SetUploadManager(uploader)
+
 	console, err := NewWebConsole(cfg, mgr, uploader)
 	if err != nil {
 		ShowInfoBox("LanDrive 启动失败", "无法初始化本地控制面板："+err.Error(), true)
@@ -28,76 +72,218 @@ func RunApp(cfg *config.ClientConfig, mgr *vfs.DriveManager, startMinimized bool
 	mgr.OnLockConflict = func(driveName, currentUser string, ev protocol.LockConflictNotifyPush) {
 		ShowLockConflictBalloon(currentUser, ev)
 	}
+
+	var (
+		tipMu      sync.Mutex
+		currentTip = "LanDrive 多协议网络磁盘客户端"
+		trayHwnd   uintptr
+		trayIconH  uintptr
+		quitOnce   sync.Once
+	)
+
+	updateTrayTooltip := func() {
+		cnt := mgr.ConnectedCount()
+		total := len(cfg.ListDrives())
+		activeUp := uploader.ActiveCount()
+		tip := fmt.Sprintf("LanDrive - 已连接 %d / %d 个磁盘", cnt, total)
+		if activeUp > 0 {
+			tip = fmt.Sprintf("%s · 上传中 %d 个", tip, activeUp)
+		}
+		tipMu.Lock()
+		currentTip = tip
+		hwnd := trayHwnd
+		tipMu.Unlock()
+		if hwnd != 0 {
+			procPostMessageUI.Call(hwnd, wmTrayUpdateTip, 0, 0)
+		}
+	}
+
 	mgr.OnChanged = func() {
 		console.BroadcastDrives()
+		updateTrayTooltip()
 	}
 	uploader.OnChange = func() {
 		console.BroadcastUploads()
+		updateTrayTooltip()
 	}
 
 	st := vfs.EnsureWinFspEnv()
-	applog.Info("SYSTEM", "", "LanDrive v2.0 已启动，%s", st.DiagnosticMsg)
+	applog.Info("SYSTEM", "", "LanDrive v2.0.5 已启动，%s", st.DiagnosticMsg)
 
-	systray.Run(func() {
-		systray.SetIcon(AppIconBytes())
-		systray.SetTitle("LanDrive")
-		systray.SetTooltip("LanDrive 多协议网络磁盘客户端")
+	// Lock the Win32 tray message loop onto a dedicated OS thread.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 
-		mOpen := systray.AddMenuItem("打开主界面", "显示 LanDrive 磁盘管理主窗口")
-		mStatus := systray.AddMenuItem("已连接 0 个磁盘", "当前已挂载磁盘数量")
-		mStatus.Disable()
-		systray.AddSeparator()
+	hInst, _, _ := procGetModuleHandleW.Call(0)
+	trayIconH = loadHIconFromICO(AppIconBytes(), 0)
+	if trayIconH == 0 {
+		trayIconH, _, _ = procLoadIconW.Call(0, 32512)
+	}
 
-		mConnectAll := systray.AddMenuItem("连接全部磁盘", "挂载所有已配置的磁盘")
-		mDisconnectAll := systray.AddMenuItem("断开全部磁盘", "安全卸载所有已挂载的虚拟盘符")
-		systray.AddSeparator()
+	taskbarCreatedMsgPtr, _ := windows.UTF16PtrFromString("TaskbarCreated")
+	wmTaskbarCreatedR, _, _ := procRegisterWindowMsgWTray.Call(uintptr(unsafe.Pointer(taskbarCreatedMsgPtr)))
+	wmTaskbarCreated := uint32(wmTaskbarCreatedR)
 
-		mOpenBrowser := systray.AddMenuItem("在浏览器中打开控制台", "使用系统默认浏览器打开本地控制面板")
-		mQuit := systray.AddMenuItem("退出 LanDrive", "安全卸载所有虚拟盘符并退出程序")
+	addOrUpdateIcon := func(hwnd uintptr, action uintptr) {
+		tipMu.Lock()
+		tip := currentTip
+		tipMu.Unlock()
 
-		origChanged := mgr.OnChanged
-		mgr.OnChanged = func() {
-			if origChanged != nil {
-				origChanged()
-			}
-			cnt := mgr.ConnectedCount()
-			total := len(cfg.ListDrives())
-			label := fmt.Sprintf("已连接 %d / %d 个磁盘", cnt, total)
-			mStatus.SetTitle(label)
-			systray.SetTooltip("LanDrive - " + label)
+		var nid notifyIconDataW
+		nid.cbSize = uint32(unsafe.Sizeof(nid))
+		nid.hWnd = hwnd
+		nid.uID = 1
+		nid.uFlags = nifMessageTray | nifIcon | nifTip
+		nid.uCallbackMessage = wmTrayCallback
+		nid.hIcon = trayIconH
+		copyUTF16(nid.szTip[:], tip)
+		procShellNotifyIcon.Call(action, uintptr(unsafe.Pointer(&nid)))
+	}
+
+	removeIcon := func(hwnd uintptr) {
+		var nid notifyIconDataW
+		nid.cbSize = uint32(unsafe.Sizeof(nid))
+		nid.hWnd = hwnd
+		nid.uID = 1
+		procShellNotifyIcon.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+	}
+
+	showContextMenu := func(hwnd uintptr) {
+		menu, _, _ := procCreatePopupMenuTray.Call()
+		if menu == 0 {
+			return
 		}
-		mgr.OnChanged()
+		defer procDestroyMenuTray.Call(menu)
 
-		// Auto-mount configured drives on startup.
-		mgr.ConnectAutoMounts()
-
-		if !startMinimized {
-			win.Show()
+		appendItem := func(flags uintptr, id uintptr, text string) {
+			if text == "" {
+				procAppendMenuWTray.Call(menu, flags, id, 0)
+				return
+			}
+			ptr, _ := windows.UTF16PtrFromString(text)
+			procAppendMenuWTray.Call(menu, flags, id, uintptr(unsafe.Pointer(ptr)))
 		}
 
-		go func() {
-			for {
-				select {
-				case <-mOpen.ClickedCh:
-					win.Show()
-				case <-mConnectAll.ClickedCh:
-					mgr.ConnectAll()
-				case <-mDisconnectAll.ClickedCh:
-					mgr.DisconnectAll()
-				case <-mOpenBrowser.ClickedCh:
-					OpenShellTarget(console.URL())
-				case <-mQuit.ClickedCh:
-					CleanupBalloonIcon()
-					mgr.DisconnectAll()
-					console.Close()
-					systray.Quit()
-					return
-				}
+		cnt := mgr.ConnectedCount()
+		total := len(cfg.ListDrives())
+		activeUp := uploader.ActiveCount()
+
+		appendItem(mfStringTray, cmdTrayOpen, "打开主界面")
+		procSetMenuDefaultItemTray.Call(menu, cmdTrayOpen, 0)
+		appendItem(mfStringTray|mfGrayedTray|mfDisabledTray, cmdTrayStatus, fmt.Sprintf("已连接 %d / %d 个磁盘", cnt, total))
+		if activeUp > 0 {
+			appendItem(mfStringTray|mfGrayedTray|mfDisabledTray, cmdTrayUploadStatus, fmt.Sprintf("正在后台上传 %d 个文件", activeUp))
+		}
+		appendItem(mfSeparatorTray, 0, "")
+		appendItem(mfStringTray, cmdTrayConnectAll, "连接全部磁盘")
+		appendItem(mfStringTray, cmdTrayDisconnectAll, "断开全部磁盘")
+		appendItem(mfSeparatorTray, 0, "")
+		appendItem(mfStringTray, cmdTrayOpenBrowser, "在浏览器中打开控制台")
+		appendItem(mfStringTray, cmdTrayQuit, "退出 LanDrive")
+
+		var pt point
+		procGetCursorPosTray.Call(uintptr(unsafe.Pointer(&pt)))
+		procSetForegroundWinUI.Call(hwnd)
+		procTrackPopupMenuTray.Call(menu, tpmBottomAlign|tpmRightAlign, uintptr(pt.x), uintptr(pt.y), 0, hwnd, 0)
+		procPostMessageUI.Call(hwnd, 0, 0, 0)
+	}
+
+	shutdownAll := func(hwnd uintptr) {
+		quitOnce.Do(func() {
+			CleanupBalloonIcon()
+			mgr.DisconnectAll()
+			console.Close()
+			procPostMessageUI.Call(hwnd, wmTrayQuit, 0, 0)
+		})
+	}
+
+	className, _ := windows.UTF16PtrFromString("LanDriveClientTrayWnd")
+	wndProc := windows.NewCallback(func(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
+		if wmTaskbarCreated != 0 && msg == wmTaskbarCreated {
+			addOrUpdateIcon(hwnd, nimAdd)
+			return 0
+		}
+		switch msg {
+		case wmTrayCallback:
+			switch lParam & 0xFFFF {
+			case wmLButtonDblClk:
+				// Double-click taskbar tray icon opens / restores the LanDrive client window immediately.
+				win.Show()
+			case wmRButtonUpTray:
+				showContextMenu(hwnd)
 			}
-		}()
-	}, func() {
-		CleanupBalloonIcon()
-		mgr.DisconnectAll()
-		console.Close()
+			return 0
+		case wmTrayUpdateTip:
+			addOrUpdateIcon(hwnd, nimModify)
+			return 0
+		case wmTrayQuit:
+			removeIcon(hwnd)
+			procDestroyWindow.Call(hwnd)
+			return 0
+		case wmCommandTray:
+			switch wParam & 0xFFFF {
+			case cmdTrayOpen:
+				win.Show()
+			case cmdTrayConnectAll:
+				go mgr.ConnectAll()
+			case cmdTrayDisconnectAll:
+				go mgr.DisconnectAll()
+			case cmdTrayOpenBrowser:
+				OpenShellTarget(console.URL())
+			case cmdTrayQuit:
+				go shutdownAll(hwnd)
+			}
+			return 0
+		case wmDestroyTray:
+			removeIcon(hwnd)
+			procPostQuitMessageUI.Call(0)
+			return 0
+		}
+		ret, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
+		return ret
 	})
+
+	wc := wndClassExW{
+		cbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
+		lpfnWndProc:   wndProc,
+		hInstance:     hInst,
+		hIcon:         trayIconH,
+		lpszClassName: className,
+		hIconSm:       trayIconH,
+	}
+	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+
+	title, _ := windows.UTF16PtrFromString("LanDrive")
+	hwnd, _, _ := procCreateWindowExW.Call(
+		0, uintptr(unsafe.Pointer(className)), uintptr(unsafe.Pointer(title)),
+		0, 0, 0, 0, 0, 0, 0, hInst, 0,
+	)
+	if hwnd == 0 {
+		ShowInfoBox("LanDrive 启动失败", "无法创建系统托盘窗口", true)
+		return
+	}
+
+	tipMu.Lock()
+	trayHwnd = hwnd
+	tipMu.Unlock()
+
+	addOrUpdateIcon(hwnd, nimAdd)
+	updateTrayTooltip()
+
+	// Auto-mount configured drives on startup.
+	mgr.ConnectAutoMounts()
+
+	if !startMinimized {
+		win.Show()
+	}
+
+	var m msgStruct
+	for {
+		r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
+		if int32(r) <= 0 {
+			break
+		}
+		procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+	}
 }
