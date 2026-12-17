@@ -669,12 +669,15 @@
 
         <div class="card">
           <div class="card-title">
-            <span>上传任务队列</span>
+            <span>上传任务队列（含资源管理器大文件后台异步上传）</span>
             <span id="uploadSummary" style="font-size:12px;color:#6b7280;font-weight:400;">暂无任务</span>
+          </div>
+          <div style="font-size:12px;color:#64748b;margin:-4px 0 10px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:7px 11px;">
+            提示：在 Windows 文件资源管理器中向挂载盘复制/拖入大文件（&gt; 256 KB）时，资源管理器会通过本地高速暂存瞬间显示完成，真实上传到服务端/NAS 的进度与实时速率将在此持续展示。
           </div>
           <table>
             <thead>
-              <tr><th>文件名</th><th>目标位置</th><th style="width:210px;">进度</th><th>速率</th><th>状态</th><th>操作</th></tr>
+              <tr><th>文件名</th><th>来源 / 目标位置</th><th style="width:210px;">进度</th><th>速率</th><th>状态</th><th>操作</th></tr>
             </thead>
             <tbody id="uploadTbody"></tbody>
           </table>
@@ -740,7 +743,13 @@
               <label class="check-line"><input type="checkbox" id="optAutoStart" /> 开机自动启动 LanDrive 客户端（静默最小化至系统托盘）</label>
             </div>
             <div class="form-full">
-              <label class="check-line"><input type="checkbox" id="optMinTray" /> 关闭主窗口时保持后台挂载与托盘驻留</label>
+              <label class="check-line"><input type="checkbox" id="optMinTray" /> 关闭主窗口时保持后台挂载与托盘驻留（双击托盘图标可重新打开主界面）</label>
+            </div>
+            <div class="form-full">
+              <label class="check-line"><input type="checkbox" id="optMountNet" /> 默认挂载为 Windows 网络磁盘（「网络位置」，推荐开启以避免 Windows 搜索索引/杀毒后台频繁扫描）</label>
+            </div>
+            <div class="form-full">
+              <label class="check-line"><input type="checkbox" id="optAsyncUpload" /> 大文件后台异步上传（资源管理器快速显示复制完成，由客户端「上传」模块后台流式推送并显示真实进度）</label>
             </div>
             <div class="field">
               <label>元数据与目录缓存时间 FileInfoTimeout（毫秒，推荐 1500）</label>
@@ -790,7 +799,7 @@
             <div class="proto-badge proto-landrive" style="width:56px;height:56px;border-radius:14px;font-size:15px;">LD</div>
             <div>
               <h2 style="font-size:18px;margin-bottom:2px;">LanDrive 多协议安全网络磁盘客户端</h2>
-              <div style="color:#6b7280;font-size:13px;">版本 v2.0.4 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
+              <div style="color:#6b7280;font-size:13px;">版本 v2.0.5 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
             </div>
           </div>
           <div style="font-size:13px;line-height:1.85;color:#374151;">
@@ -1046,7 +1055,9 @@ async function refreshBootstrap() {
 function renderStatusBar() {
   const total = state.drives.length;
   const conn = state.drives.filter(d => d.connected).length;
-  document.getElementById('statusLeft').textContent = `${total} 个磁盘 · ${conn} 个已连接`;
+  const activeUp = (state.uploads || []).filter(t => t.status === 'running' || t.status === 'queued').length;
+  const upText = activeUp > 0 ? ` · 正在后台上传 ${activeUp} 个文件` : '';
+  document.getElementById('statusLeft').textContent = `${total} 个磁盘 · ${conn} 个已连接${upText}`;
 
   const w = state.winfsp || {};
   const right = document.getElementById('statusRight');
@@ -1487,12 +1498,12 @@ async function uploadOneFile(drive, subdir, file) {
 
 function renderUploads() {
   const tasks = state.uploads || [];
-  const running = tasks.filter(t => t.status === 'running').length;
+  const active = tasks.filter(t => t.status === 'running' || t.status === 'queued').length;
   const badge = document.getElementById('uploadRunningBadge');
-  badge.textContent = running;
-  badge.classList.toggle('hidden', running === 0);
+  badge.textContent = active;
+  badge.classList.toggle('hidden', active === 0);
 
-  document.getElementById('uploadSummary').textContent = `共 ${tasks.length} 个任务 · 进行中 ${running} 个`;
+  document.getElementById('uploadSummary').textContent = `共 ${tasks.length} 个任务 · 进行中/排队 ${active} 个`;
   const tb = document.getElementById('uploadTbody');
   if (!tasks.length) {
     tb.innerHTML = '<tr><td colspan="6" style="text-align:center;color:#9ca3af;padding:22px;">暂无上传任务</td></tr>';
@@ -1502,24 +1513,42 @@ function renderUploads() {
     const pct = t.total_bytes > 0 ? Math.min(100, Math.round((t.uploaded_bytes / t.total_bytes) * 100)) : (t.status === 'completed' ? 100 : 0);
     const stTag = t.status === 'completed' ? '<span class="tag tag-green">已完成</span>'
       : t.status === 'running' ? '<span class="tag tag-blue">上传中</span>'
+      : t.status === 'queued' ? '<span class="tag tag-amber">排队中</span>'
       : t.status === 'canceled' ? '<span class="tag tag-gray">已取消</span>'
       : `<span class="tag tag-red" title="${esc(t.error)}">失败</span>`;
+    const srcTag = t.source === 'explorer'
+      ? '<span class="tag tag-blue" style="margin-right:5px;">资源管理器</span>'
+      : '<span class="tag tag-gray" style="margin-right:5px;">面板直传</span>';
+    let actHtml = esc(t.finished_at || t.started_at);
+    if (t.status === 'running' || t.status === 'queued') {
+      actHtml = `<button class="btn btn-danger btn-sm" onclick="cancelUpload('${t.id}')">取消</button>`;
+    } else if (t.status === 'failed' && t.can_retry) {
+      actHtml = `<button class="btn btn-connect btn-sm" onclick="retryUpload('${t.id}')">重试</button>`;
+    }
     return `<tr>
-      <td><strong>${esc(t.file_name)}</strong></td>
-      <td style="color:#6b7280;">${esc(t.target_full)}</td>
+      <td><strong>${esc(t.file_name)}</strong>${t.error && t.status === 'failed' ? `<div style="font-size:11px;color:#dc2626;margin-top:2px;">${esc(t.error)}</div>` : ''}</td>
+      <td style="color:#6b7280;">${srcTag}${esc(t.target_full)}</td>
       <td>
         <div class="bar-track" style="margin-bottom:3px;"><div class="bar-fill" style="width:${pct}%"></div></div>
         <div style="font-size:11px;color:#6b7280;">${pct}% (${fmtBytes(t.uploaded_bytes)} / ${fmtBytes(t.total_bytes)})</div>
       </td>
       <td>${t.status === 'running' ? fmtBytes(t.speed_bps) + '/s' : '-'}</td>
       <td>${stTag}</td>
-      <td>${t.status === 'running' ? `<button class="btn btn-danger btn-sm" onclick="cancelUpload('${t.id}')">取消</button>` : (t.finished_at || t.started_at)}</td>
+      <td>${actHtml}</td>
     </tr>`;
   }).join('');
 }
 
 async function cancelUpload(id) {
-  await api('/api/uploads/cancel', { method: 'POST', body: JSON.stringify({ id }) });
+  const r = await api('/api/uploads/cancel', { method: 'POST', body: JSON.stringify({ id }) });
+  if (r.tasks) { state.uploads = r.tasks; renderUploads(); renderStatusBar(); }
+}
+async function retryUpload(id) {
+  try {
+    const r = await api('/api/uploads/retry', { method: 'POST', body: JSON.stringify({ id }) });
+    if (r.tasks) { state.uploads = r.tasks; renderUploads(); renderStatusBar(); }
+    toast('已重新加入后台上传队列');
+  } catch (e) { toast('重试失败: ' + e.message); }
 }
 async function clearUploads() {
   const r = await api('/api/uploads/clear', { method: 'POST' });
@@ -1699,6 +1728,8 @@ async function refreshOptionsView() {
       read_ahead_kb: d.read_ahead_kb,
       cache_size_mb: d.cache_size_mb,
       disk_cache_mb: d.disk_cache_mb,
+      mount_as_network_drive: d.mount_as_network_drive,
+      async_upload_enabled: d.async_upload_enabled,
     };
     state.cacheStats = d.cache_stats || {};
     state.diskCacheStats = d.disk_cache_stats || {};
@@ -1724,6 +1755,8 @@ function renderOptions() {
   const o = state.options || {};
   document.getElementById('optAutoStart').checked = !!o.auto_start;
   document.getElementById('optMinTray').checked = o.minimize_to_tray !== false;
+  document.getElementById('optMountNet').checked = o.mount_as_network_drive !== false;
+  document.getElementById('optAsyncUpload').checked = o.async_upload_enabled !== false;
   document.getElementById('optTimeout').value = o.file_info_timeout_ms ?? 1500;
   document.getElementById('optReadAhead').value = o.read_ahead_kb ?? 256;
   document.getElementById('optCacheMB').value = o.cache_size_mb ?? 128;
@@ -1747,12 +1780,14 @@ async function saveOptions() {
     read_ahead_kb: Number(document.getElementById('optReadAhead').value || 0),
     cache_size_mb: Number(document.getElementById('optCacheMB').value || 0),
     disk_cache_mb: Number(document.getElementById('optDiskCacheMB').value || 0),
+    mount_as_network_drive: document.getElementById('optMountNet').checked,
+    async_upload_enabled: document.getElementById('optAsyncUpload').checked,
   };
   const r = await api('/api/options', { method: 'POST', body: JSON.stringify(body) });
   state.options = body;
   if (r.disk_cache_stats) state.diskCacheStats = r.disk_cache_stats;
   renderCacheStats();
-  toast('选项已保存（本地 SSD 缓存即时生效，内存与超时新连接生效）');
+  toast('选项已保存（本地 SSD 缓存即时生效，网络盘模式与异步上传需重新连接磁盘生效）');
 }
 
 async function clearClientCache() {
@@ -1790,6 +1825,7 @@ function connectWS() {
       } else if (msg.type === 'uploads') {
         state.uploads = msg.data || [];
         renderUploads();
+        renderStatusBar();
       } else if (msg.type === 'log') {
         if (state.view === 'logs') loadLogs();
       }
