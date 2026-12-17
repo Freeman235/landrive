@@ -3,6 +3,7 @@
 package vfs
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -18,6 +19,7 @@ import (
 	"github.com/hirochachacha/go-smb2"
 	"landrive/client/internal/applog"
 	"landrive/client/internal/config"
+	"landrive/client/internal/upload"
 )
 
 type smbMountedShare struct {
@@ -27,15 +29,18 @@ type smbMountedShare struct {
 }
 
 type smbHandle struct {
-	mu       sync.Mutex
-	ms       *smbMountedShare
-	file     *smb2.File
-	alias    string
-	relPath  string
-	fullPath string
-	osFlags  int
-	dirty    bool
-	unlinked bool
+	mu            sync.Mutex
+	ms            *smbMountedShare
+	file          *smb2.File
+	stageFile     *os.File
+	stagePath     string
+	stageReadOnly bool
+	alias         string
+	relPath       string
+	fullPath      string
+	osFlags       int
+	dirty         bool
+	unlinked      bool
 
 	verMu  sync.RWMutex
 	ver    FileVersion
@@ -85,6 +90,9 @@ type SMBUnionFS struct {
 	readySignal
 
 	driveID         string
+	driveLetter     string
+	uploader        *upload.Manager
+	asyncUpload     bool
 	readOnly        bool
 	singleShareRoot bool
 	chunks          *ChunkCache
@@ -141,7 +149,7 @@ func ProbeSMBShares(host string, port int, domain, username, password string) ([
 	return out, nil
 }
 
-func NewSMBUnionFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cacheSizeMB int, disk *DiskCache) (*SMBUnionFS, error) {
+func NewSMBUnionFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cacheSizeMB int, disk *DiskCache, uploader *upload.Manager, asyncUpload bool) (*SMBUnionFS, error) {
 	port := cfg.Port
 	if port <= 0 {
 		port = 445
@@ -209,6 +217,9 @@ func NewSMBUnionFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cach
 	return &SMBUnionFS{
 		readySignal:     newReadySignal(),
 		driveID:         cfg.ID,
+		driveLetter:     config.NormalizeDriveLetter(cfg.DriveLetter),
+		uploader:        uploader,
+		asyncUpload:     asyncUpload,
 		readOnly:        cfg.ReadOnly,
 		singleShareRoot: cfg.SingleShareRoot && len(mounted) == 1,
 		chunks:          NewChunkCacheWithDisk(cfg.ID, cacheSizeMB, readAheadKB, disk),
@@ -422,7 +433,14 @@ func (fs *SMBUnionFS) Getattr(p string, stat *fuse.Stat_t, fh uint64) int {
 		fs.hMu.RUnlock()
 		if ok {
 			h.mu.Lock()
-			if h.dirty && h.file != nil {
+			if h.stageFile != nil {
+				fi, err := h.stageFile.Stat()
+				h.mu.Unlock()
+				if err == nil {
+					fillPosixStat(stat, false, fi.Size(), fi.ModTime(), fs.readOnly)
+					return 0
+				}
+			} else if h.dirty && h.file != nil {
 				bypassCache = true
 				fi, err := h.file.Stat()
 				h.mu.Unlock()
@@ -434,6 +452,11 @@ func (fs *SMBUnionFS) Getattr(p string, stat *fuse.Stat_t, fh uint64) int {
 				h.mu.Unlock()
 			}
 		}
+	}
+
+	if pend, ok := fs.uploader.LookupPending(fs.driveID, p); ok {
+		fillPosixStat(stat, false, pend.Size, pend.ModTime, fs.readOnly)
+		return 0
 	}
 
 	ms, sub, isVRoot, ok := fs.resolve(p)
@@ -511,12 +534,38 @@ func (fs *SMBUnionFS) Readdir(p string, fill func(name string, stat *fuse.Stat_t
 		return 0
 	}
 
+	pendingList := fs.uploader.ListPendingInDir(fs.driveID, p)
+	pendingByName := make(map[string]upload.PendingFile, len(pendingList))
+	for _, pf := range pendingList {
+		pendingByName[strings.ToLower(pf.Name)] = pf
+	}
+	emitted := make(map[string]struct{}, len(pendingList))
+
 	if cached, ok := fs.meta.GetDir(p); ok {
 		for _, e := range cached {
+			low := strings.ToLower(e.Name)
+			if pf, isPend := pendingByName[low]; isPend {
+				emitted[low] = struct{}{}
+				var st fuse.Stat_t
+				fillPosixStat(&st, false, pf.Size, pf.ModTime, fs.readOnly)
+				if !fill(e.Name, &st, 0) {
+					return 0
+				}
+				continue
+			}
 			var st fuse.Stat_t
 			fillPosixStat(&st, e.IsDir, e.Size, time.Unix(0, e.ModifyTimeNs), fs.readOnly)
 			if !fill(e.Name, &st, 0) {
 				return 0
+			}
+		}
+		for _, pf := range pendingList {
+			if _, done := emitted[strings.ToLower(pf.Name)]; !done {
+				var st fuse.Stat_t
+				fillPosixStat(&st, false, pf.Size, pf.ModTime, fs.readOnly)
+				if !fill(pf.Name, &st, 0) {
+					return 0
+				}
 			}
 		}
 		return 0
@@ -539,10 +588,29 @@ func (fs *SMBUnionFS) Readdir(p string, fill func(name string, stat *fuse.Stat_t
 			Size:         e.Size(),
 			ModifyTimeNs: mt.UnixNano(),
 		})
+		low := strings.ToLower(name)
+		if pf, isPend := pendingByName[low]; isPend {
+			emitted[low] = struct{}{}
+			var st fuse.Stat_t
+			fillPosixStat(&st, false, pf.Size, pf.ModTime, fs.readOnly)
+			if !fill(name, &st, 0) {
+				return 0
+			}
+			continue
+		}
 		var st fuse.Stat_t
 		fillPosixStat(&st, e.IsDir(), e.Size(), mt, fs.readOnly)
 		if !fill(name, &st, 0) {
 			return 0
+		}
+	}
+	for _, pf := range pendingList {
+		if _, done := emitted[strings.ToLower(pf.Name)]; !done {
+			var st fuse.Stat_t
+			fillPosixStat(&st, false, pf.Size, pf.ModTime, fs.readOnly)
+			if !fill(pf.Name, &st, 0) {
+				return 0
+			}
 		}
 	}
 	fs.meta.PutDir(p, cached)
@@ -606,9 +674,58 @@ func (fs *SMBUnionFS) openCommon(p string, flags int) (int, uint64) {
 	if fs.readOnly && (osFlags&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC)) != 0 {
 		return -fuse.EROFS, ^uint64(0)
 	}
+
+	// Serve read-only open of a currently uploading file directly from local SSD stage file.
+	if (osFlags&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC)) == 0 {
+		if pend, ok := fs.uploader.LookupPending(fs.driveID, p); ok {
+			if sf, sErr := os.Open(pend.StagePath); sErr == nil {
+				fh := fs.nextFH.Add(1)
+				fs.hMu.Lock()
+				fs.byFH[fh] = &smbHandle{
+					ms:            ms,
+					stageFile:     sf,
+					stagePath:     pend.StagePath,
+					stageReadOnly: true,
+					alias:         ms.alias,
+					relPath:       sub,
+					fullPath:      p,
+					osFlags:       osFlags,
+				}
+				fs.hMu.Unlock()
+				return 0, fh
+			}
+		}
+	}
+
 	f, err := ms.share.OpenFile(sub, osFlags, 0666)
 	if err != nil {
 		return mapOSFileErr(err), ^uint64(0)
+	}
+
+	// Stage newly created / truncated non-temp files locally so Explorer finishes immediately
+	// while files > 256 KB stream to the NAS in the background with live progress in the Upload module.
+	canStageWrite := fs.asyncUpload && fs.uploader != nil && !fs.readOnly &&
+		((osFlags&(os.O_CREATE|os.O_TRUNC)) == (os.O_CREATE|os.O_TRUNC) || (osFlags&(os.O_CREATE|os.O_EXCL)) == (os.O_CREATE|os.O_EXCL) || (osFlags&os.O_TRUNC) != 0) &&
+		!IsSyncOnlyFileName(p) &&
+		!fs.uploader.IsPanelUploading(fs.driveLetter, p)
+	if canStageWrite {
+		if sf, sp, sErr := CreateStageFile("smb"); sErr == nil {
+			_ = f.Close()
+			fs.invalidatePathCache(p)
+			fh := fs.nextFH.Add(1)
+			fs.hMu.Lock()
+			fs.byFH[fh] = &smbHandle{
+				ms:        ms,
+				stageFile: sf,
+				stagePath: sp,
+				alias:     ms.alias,
+				relPath:   sub,
+				fullPath:  p,
+				osFlags:   osFlags,
+			}
+			fs.hMu.Unlock()
+			return 0, fh
+		}
 	}
 	var ver FileVersion
 	if (osFlags & (os.O_TRUNC | os.O_CREATE)) != 0 {
@@ -650,6 +767,14 @@ func (fs *SMBUnionFS) Read(p string, buff []byte, ofst int64, fh uint64) int {
 		return -fuse.EBADF
 	}
 	h.mu.Lock()
+	if h.stageFile != nil {
+		n, err := h.stageFile.ReadAt(buff, ofst)
+		h.mu.Unlock()
+		if err != nil && err != io.EOF {
+			return -fuse.EIO
+		}
+		return n
+	}
 	fullPath := h.fullPath
 	h.mu.Unlock()
 	return fs.chunks.Read(fullPath, h.getVer(), buff, ofst, &h.cursor, func(dst []byte, off int64) (int, int) {
@@ -679,6 +804,17 @@ func (fs *SMBUnionFS) Write(p string, buff []byte, ofst int64, fh uint64) int {
 		return -fuse.EBADF
 	}
 	h.mu.Lock()
+	if h.stageFile != nil && !h.stageReadOnly {
+		n, err := h.stageFile.WriteAt(buff, ofst)
+		if err == nil {
+			h.dirty = true
+		}
+		h.mu.Unlock()
+		if err != nil {
+			return -fuse.EIO
+		}
+		return n
+	}
 	f, oErr := h.ensureOpenLocked()
 	if oErr != nil {
 		h.mu.Unlock()
@@ -700,6 +836,27 @@ func (fs *SMBUnionFS) Write(p string, buff []byte, ofst int64, fh uint64) int {
 func (fs *SMBUnionFS) Flush(p string, fh uint64) int               { return 0 }
 func (fs *SMBUnionFS) Fsync(p string, datasync bool, fh uint64) int { return 0 }
 
+func (fs *SMBUnionFS) uploadStageToSMB(ctx context.Context, ms *smbMountedShare, sub, stagePath string, onProgress func(int64)) error {
+	src, err := os.Open(stagePath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+
+	dst, err := ms.share.OpenFile(sub, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0666)
+	if err != nil {
+		return err
+	}
+	if err := copyWithProgress(ctx, dst, src, onProgress); err != nil {
+		_ = dst.Close()
+		if ctx != nil && ctx.Err() != nil {
+			_ = ms.share.Remove(sub)
+		}
+		return err
+	}
+	return dst.Close()
+}
+
 func (fs *SMBUnionFS) Release(p string, fh uint64) int {
 	fs.hMu.Lock()
 	h, ok := fs.byFH[fh]
@@ -707,10 +864,61 @@ func (fs *SMBUnionFS) Release(p string, fh uint64) int {
 		delete(fs.byFH, fh)
 	}
 	fs.hMu.Unlock()
-	if ok {
-		h.mu.Lock()
-		h.closeFileLocked()
-		h.mu.Unlock()
+	if !ok {
+		return 0
+	}
+	h.mu.Lock()
+	sf := h.stageFile
+	sp := h.stagePath
+	ro := h.stageReadOnly
+	ms := h.ms
+	sub := h.relPath
+	fullPath := h.fullPath
+	h.stageFile = nil
+	h.closeFileLocked()
+	h.mu.Unlock()
+
+	if sf != nil {
+		if ro {
+			_ = sf.Close()
+			return 0
+		}
+		fi, statErr := sf.Stat()
+		_ = sf.Close()
+		var size int64
+		var modTime time.Time
+		if statErr == nil && fi != nil {
+			size = fi.Size()
+			modTime = fi.ModTime()
+		}
+		if size <= 0 {
+			_ = os.Remove(sp)
+			fs.invalidatePathCache(fullPath)
+			return 0
+		}
+		if size > AsyncUploadThresholdBytes && fs.asyncUpload && fs.uploader != nil {
+			_, err := fs.uploader.EnqueueStagedUpload(upload.StagedUploadReq{
+				DriveID:     fs.driveID,
+				DriveLetter: fs.driveLetter,
+				RelPath:     fullPath,
+				StagePath:   sp,
+				TotalBytes:  size,
+				ModTime:     modTime,
+				UploadFn: func(ctx context.Context, stagePath string, onProgress func(int64)) error {
+					return fs.uploadStageToSMB(ctx, ms, sub, stagePath, onProgress)
+				},
+				OnDone: func(success bool) {
+					fs.invalidatePathCache(fullPath)
+				},
+			})
+			if err == nil {
+				fs.invalidatePathCache(fullPath)
+				return 0
+			}
+		}
+		_ = fs.uploadStageToSMB(context.Background(), ms, sub, sp, nil)
+		_ = os.Remove(sp)
+		fs.invalidatePathCache(fullPath)
 	}
 	return 0
 }
@@ -725,6 +933,15 @@ func (fs *SMBUnionFS) Truncate(p string, size int64, fh uint64) int {
 		fs.hMu.RUnlock()
 		if ok {
 			h.mu.Lock()
+			if h.stageFile != nil && !h.stageReadOnly {
+				err := h.stageFile.Truncate(size)
+				h.dirty = true
+				h.mu.Unlock()
+				if err != nil {
+					return -fuse.EIO
+				}
+				return 0
+			}
 			f, oErr := h.ensureOpenLocked()
 			if oErr != nil {
 				h.mu.Unlock()
@@ -835,6 +1052,7 @@ func (fs *SMBUnionFS) Unlink(p string) int {
 	if !ok || isVRoot || sub == "." {
 		return -fuse.EACCES
 	}
+	fs.uploader.CancelByPath(fs.driveID, p)
 	// Close any local open SMB2 handles on this path first because WinFsp invokes Unlink()
 	// during Cleanup BEFORE Release(), and go-smb2 OpenFile omits FILE_SHARE_DELETE.
 	closedHandles := fs.closeHandlesForPath(p, true)

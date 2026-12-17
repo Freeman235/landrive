@@ -2,9 +2,13 @@ package vfs
 
 import (
 	"bytes"
+	"context"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"landrive/client/internal/upload"
 )
 
 func TestChunkCacheRandomSeekNoReadAmplificationAndCrossHandleReuse(t *testing.T) {
@@ -202,5 +206,75 @@ func TestDiskCachePersistenceAndVersionInvalidation(t *testing.T) {
 	dc2.Clear()
 	if st := dc2.Stats(); st.UsedBytes != 0 || st.FileCount != 0 {
 		t.Fatalf("expected empty disk cache after Clear, got %+v", st)
+	}
+}
+
+func TestAsyncUploadStageAndPendingOverlay(t *testing.T) {
+	if !IsSyncOnlyFileName("/docs/~$report.pptx") || !IsSyncOnlyFileName("/a/b/save.tmp") {
+		t.Fatalf("expected Office temp files to stay synchronous")
+	}
+	if IsSyncOnlyFileName("/videos/demo.mp4") || IsSyncOnlyFileName("/docs/report.pptx") {
+		t.Fatalf("expected regular user files to be eligible for async background upload")
+	}
+
+	mgr := upload.NewManager()
+
+	sf, sp, err := CreateStageFile("test")
+	if err != nil {
+		t.Fatalf("CreateStageFile failed: %v", err)
+	}
+	payload := make([]byte, 512*1024)
+	if _, err := sf.Write(payload); err != nil {
+		t.Fatalf("write stage failed: %v", err)
+	}
+	_ = sf.Close()
+
+	gate := make(chan struct{})
+	done := make(chan bool, 1)
+
+	_, err = mgr.EnqueueStagedUpload(upload.StagedUploadReq{
+		DriveID:     "drv-test",
+		DriveLetter: "V:",
+		RelPath:     "/videos/demo.mp4",
+		StagePath:   sp,
+		TotalBytes:  int64(len(payload)),
+		ModTime:     time.Now(),
+		UploadFn: func(ctx context.Context, stagePath string, onProgress func(int64)) error {
+			onProgress(256 * 1024)
+			<-gate
+			onProgress(int64(len(payload)))
+			return nil
+		},
+		OnDone: func(ok bool) {
+			done <- ok
+		},
+	})
+	if err != nil {
+		t.Fatalf("EnqueueStagedUpload failed: %v", err)
+	}
+
+	pend, ok := mgr.LookupPending("drv-test", "/VIDEOS/DEMO.MP4")
+	if !ok || pend.Size != int64(len(payload)) {
+		t.Fatalf("expected case-insensitive pending overlay hit, got ok=%v pend=%+v", ok, pend)
+	}
+	if list := mgr.ListPendingInDir("drv-test", "/videos"); len(list) != 1 || list[0].Name != "demo.mp4" {
+		t.Fatalf("expected pending overlay in dir listing, got %+v", list)
+	}
+
+	close(gate)
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatalf("expected staged upload success")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for staged upload")
+	}
+
+	if _, still := mgr.LookupPending("drv-test", "/videos/demo.mp4"); still {
+		t.Fatalf("expected pending overlay cleared after completion")
+	}
+	if _, statErr := os.Stat(sp); !os.IsNotExist(statErr) {
+		t.Fatalf("expected local stage file cleaned up after completion")
 	}
 }

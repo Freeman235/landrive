@@ -3,13 +3,19 @@
 package vfs
 
 import (
+	"context"
+	"fmt"
+	"io"
 	"log"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/billziss-gh/cgofuse/fuse"
 	"landrive/client/internal/transport"
+	"landrive/client/internal/upload"
 	"landrive/shared/protocol"
 )
 
@@ -19,6 +25,11 @@ type localHandle struct {
 	flags    int
 	dirty    atomic.Bool
 	revoked  atomic.Bool
+
+	stageMu       sync.Mutex
+	stageFile     *os.File
+	stagePath     string
+	stageReadOnly bool
 
 	verMu  sync.RWMutex
 	ver    FileVersion
@@ -44,11 +55,16 @@ type LanDriveFS struct {
 	fuse.FileSystemBase
 	readySignal
 
+	driveID     string
+	driveLetter string
+	uploader    *upload.Manager
+	asyncUpload bool
+
 	chunks *ChunkCache
 	meta   *MetaCache
 
-	sessMu  sync.RWMutex
-	sess    *transport.Session
+	sessMu sync.RWMutex
+	sess   *transport.Session
 
 	hMu      sync.RWMutex
 	nextFH   atomic.Uint64
@@ -59,9 +75,13 @@ type LanDriveFS struct {
 	space   SpaceInfo
 }
 
-func NewLanDriveFS(driveKey string, sess *transport.Session, fileInfoTimeoutMs, readAheadKB, cacheSizeMB int, disk *DiskCache) *LanDriveFS {
+func NewLanDriveFS(driveKey, driveLetter string, sess *transport.Session, fileInfoTimeoutMs, readAheadKB, cacheSizeMB int, disk *DiskCache, uploader *upload.Manager, asyncUpload bool) *LanDriveFS {
 	return &LanDriveFS{
 		readySignal: newReadySignal(),
+		driveID:     driveKey,
+		driveLetter: driveLetter,
+		uploader:    uploader,
+		asyncUpload: asyncUpload,
 		chunks:      NewChunkCacheWithDisk(driveKey, cacheSizeMB, readAheadKB, disk),
 		meta:        NewMetaCache(fileInfoTimeoutMs),
 		sess:        sess,
@@ -251,13 +271,30 @@ func (fs *LanDriveFS) Getattr(path string, stat *fuse.Stat_t, fh uint64) int {
 	bypassCache := false
 	if fh != ^uint64(0) && fh != 0 {
 		fs.hMu.RLock()
-		if lh, ok := fs.byFH[fh]; ok && !lh.revoked.Load() {
+		lh, ok := fs.byFH[fh]
+		fs.hMu.RUnlock()
+		if ok && !lh.revoked.Load() {
+			lh.stageMu.Lock()
+			if lh.stageFile != nil {
+				fi, sErr := lh.stageFile.Stat()
+				lh.stageMu.Unlock()
+				if sErr == nil {
+					fillPosixStat(stat, false, fi.Size(), fi.ModTime(), readOnlyShare)
+					return 0
+				}
+			} else {
+				lh.stageMu.Unlock()
+			}
 			remoteID = lh.remoteID
 			if lh.dirty.Load() {
 				bypassCache = true
 			}
 		}
-		fs.hMu.RUnlock()
+	}
+
+	if pend, ok := fs.uploader.LookupPending(fs.driveID, path); ok {
+		fillPosixStat(stat, false, pend.Size, pend.ModTime, readOnlyShare)
+		return 0
 	}
 
 	if !bypassCache {
@@ -321,13 +358,39 @@ func (fs *LanDriveFS) Readdir(path string, fill func(name string, stat *fuse.Sta
 	fill(".", nil, 0)
 	fill("..", nil, 0)
 
+	pendingList := fs.uploader.ListPendingInDir(fs.driveID, path)
+	pendingByName := make(map[string]upload.PendingFile, len(pendingList))
+	for _, p := range pendingList {
+		pendingByName[strings.ToLower(p.Name)] = p
+	}
+	emitted := make(map[string]struct{}, len(pendingList))
+
 	if cached, ok := fs.meta.GetDir(path); ok {
 		for i := range cached {
 			pa := cachedToProtoAttr(&cached[i])
+			low := strings.ToLower(pa.Name)
+			if pf, isPend := pendingByName[low]; isPend {
+				emitted[low] = struct{}{}
+				var st fuse.Stat_t
+				fillPosixStat(&st, false, pf.Size, pf.ModTime, readOnlyShare)
+				if !fill(pa.Name, &st, 0) {
+					return 0
+				}
+				continue
+			}
 			var st fuse.Stat_t
 			fillStat(&st, &pa, readOnlyShare)
 			if !fill(pa.Name, &st, 0) {
 				return 0
+			}
+		}
+		for _, pf := range pendingList {
+			if _, done := emitted[strings.ToLower(pf.Name)]; !done {
+				var st fuse.Stat_t
+				fillPosixStat(&st, false, pf.Size, pf.ModTime, readOnlyShare)
+				if !fill(pf.Name, &st, 0) {
+					return 0
+				}
 			}
 		}
 		return 0
@@ -350,6 +413,16 @@ func (fs *LanDriveFS) Readdir(path string, fill func(name string, stat *fuse.Sta
 		}
 		for i := range resp.Entries {
 			allEntries = append(allEntries, protoAttrToCached(&resp.Entries[i]))
+			low := strings.ToLower(resp.Entries[i].Name)
+			if pf, isPend := pendingByName[low]; isPend {
+				emitted[low] = struct{}{}
+				var st fuse.Stat_t
+				fillPosixStat(&st, false, pf.Size, pf.ModTime, readOnlyShare)
+				if !fill(resp.Entries[i].Name, &st, 0) {
+					return 0
+				}
+				continue
+			}
 			var st fuse.Stat_t
 			fillStat(&st, &resp.Entries[i], readOnlyShare)
 			if !fill(resp.Entries[i].Name, &st, 0) {
@@ -360,6 +433,15 @@ func (fs *LanDriveFS) Readdir(path string, fill func(name string, stat *fuse.Sta
 			break
 		}
 		offset = resp.NextOffset
+	}
+	for _, pf := range pendingList {
+		if _, done := emitted[strings.ToLower(pf.Name)]; !done {
+			var st fuse.Stat_t
+			fillPosixStat(&st, false, pf.Size, pf.ModTime, readOnlyShare)
+			if !fill(pf.Name, &st, 0) {
+				return 0
+			}
+		}
 	}
 	fs.meta.PutDir(path, allEntries)
 	return 0
@@ -419,6 +501,26 @@ func (fs *LanDriveFS) openCommon(path string, flags int, mode uint32) (int, uint
 		attrs = protocol.FileAttrReadonly
 	}
 
+	// If opening a file currently queued/uploading in background for reading, serve directly from local stage file!
+	if (flags&fuse.O_ACCMODE) == fuse.O_RDONLY && (flags&(fuse.O_CREAT|fuse.O_TRUNC)) == 0 {
+		if pend, ok := fs.uploader.LookupPending(fs.driveID, path); ok {
+			if sf, sErr := os.Open(pend.StagePath); sErr == nil {
+				fh := fs.nextFH.Add(1)
+				lh := &localHandle{
+					relPath:       path,
+					flags:         flags,
+					stageFile:     sf,
+					stagePath:     pend.StagePath,
+					stageReadOnly: true,
+				}
+				fs.hMu.Lock()
+				fs.byFH[fh] = lh
+				fs.hMu.Unlock()
+				return 0, fh
+			}
+		}
+	}
+
 	var resp protocol.OpenCreateResp
 	err := sess.CallJSON(protocol.OpOpenCreate, protocol.OpenCreateReq{
 		RelPath:             path,
@@ -432,6 +534,32 @@ func (fs *LanDriveFS) openCommon(path string, flags int, mode uint32) (int, uint
 	}
 	if resp.Code != protocol.ErrOK {
 		return mapProtoErr(resp.Code), ^uint64(0)
+	}
+
+	// For newly created or truncated non-temp files, stage writes locally on SSD so Explorer completes rapidly
+	// while files > 256 KB stream to the server in the background with real-time progress in the Upload module.
+	canStageWrite := fs.asyncUpload && fs.uploader != nil &&
+		sess.AccessLevel != protocol.AccessLevelReadOnly &&
+		(disposition == protocol.CreateNew || disposition == protocol.CreateAlways || disposition == protocol.TruncateExisting) &&
+		!IsSyncOnlyFileName(path) &&
+		!fs.uploader.IsPanelUploading(fs.driveLetter, path)
+	if canStageWrite {
+		if sf, sp, sErr := CreateStageFile("ld"); sErr == nil {
+			var closeResp protocol.CloseResp
+			_ = sess.CallJSON(protocol.OpClose, protocol.CloseReq{HandleID: resp.HandleID}, &closeResp)
+			fs.invalidatePathCache(path)
+			fh := fs.nextFH.Add(1)
+			lh := &localHandle{
+				relPath:   path,
+				flags:     flags,
+				stageFile: sf,
+				stagePath: sp,
+			}
+			fs.hMu.Lock()
+			fs.byFH[fh] = lh
+			fs.hMu.Unlock()
+			return 0, fh
+		}
 	}
 
 	ver := FileVersion{
@@ -474,6 +602,17 @@ func (fs *LanDriveFS) Read(path string, buff []byte, ofst int64, fh uint64) int 
 	if rc != 0 {
 		return rc
 	}
+	lh.stageMu.Lock()
+	if lh.stageFile != nil {
+		n, err := lh.stageFile.ReadAt(buff, ofst)
+		lh.stageMu.Unlock()
+		if err != nil && err != io.EOF {
+			return -fuse.EIO
+		}
+		return n
+	}
+	lh.stageMu.Unlock()
+
 	return fs.chunks.Read(lh.relPath, lh.getVer(), buff, ofst, &lh.cursor, func(dst []byte, off int64) (int, int) {
 		n, code, err := sess.ReadAt(lh.remoteID, dst, off)
 		if err != nil {
@@ -495,6 +634,18 @@ func (fs *LanDriveFS) Write(path string, buff []byte, ofst int64, fh uint64) int
 	if rc != 0 {
 		return rc
 	}
+	lh.stageMu.Lock()
+	if lh.stageFile != nil && !lh.stageReadOnly {
+		n, err := lh.stageFile.WriteAt(buff, ofst)
+		lh.stageMu.Unlock()
+		if err != nil {
+			return -fuse.EIO
+		}
+		lh.dirty.Store(true)
+		return n
+	}
+	lh.stageMu.Unlock()
+
 	n, code, err := sess.WriteAt(lh.remoteID, buff, ofst)
 	if err != nil {
 		return -fuse.EIO
@@ -516,6 +667,12 @@ func (fs *LanDriveFS) Flush(path string, fh uint64) int {
 	if rc != 0 {
 		return rc
 	}
+	lh.stageMu.Lock()
+	isStaged := lh.stageFile != nil
+	lh.stageMu.Unlock()
+	if isStaged {
+		return 0
+	}
 	// Only call remote FlushFileBuffers when writes or truncates actually occurred on this handle.
 	if (lh.flags&fuse.O_ACCMODE) == fuse.O_RDONLY || !lh.dirty.Swap(false) {
 		return 0
@@ -531,15 +688,152 @@ func (fs *LanDriveFS) Fsync(path string, datasync bool, fh uint64) int {
 	return fs.Flush(path, fh)
 }
 
+func (fs *LanDriveFS) uploadStageToServer(ctx context.Context, relPath, stagePath string, onProgress func(written int64)) error {
+	sess := fs.getSession()
+	if sess == nil || sess.IsClosed() {
+		return fmt.Errorf("LanDrive 连接已断开")
+	}
+	src, err := os.Open(stagePath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+
+	var resp protocol.OpenCreateResp
+	if err := sess.CallJSON(protocol.OpOpenCreate, protocol.OpenCreateReq{
+		RelPath:             relPath,
+		DesiredAccess:       protocol.AccessGenericWrite,
+		ShareMode:           protocol.ShareRead | protocol.ShareDelete,
+		CreationDisposition: protocol.CreateAlways,
+		Attributes:          protocol.FileAttrNormal,
+	}, &resp); err != nil {
+		return err
+	}
+	if resp.Code != protocol.ErrOK {
+		return fmt.Errorf("服务端打开目标文件失败 (code=%d)", resp.Code)
+	}
+	remoteID := resp.HandleID
+	closeRemote := func() {
+		var cr protocol.CloseResp
+		_ = sess.CallJSON(protocol.OpClose, protocol.CloseReq{HandleID: remoteID}, &cr)
+	}
+
+	buf := make([]byte, 256*1024)
+	var offset int64
+	for {
+		if ctx != nil {
+			select {
+			case <-ctx.Done():
+				closeRemote()
+				var ur protocol.UnlinkResp
+				_ = sess.CallJSON(protocol.OpUnlink, protocol.UnlinkReq{RelPath: relPath}, &ur)
+				return ctx.Err()
+			default:
+			}
+		}
+		nr, rErr := src.Read(buf)
+		if nr > 0 {
+			written := 0
+			for written < nr {
+				n, code, wErr := sess.WriteAt(remoteID, buf[written:nr], offset)
+				if wErr != nil {
+					closeRemote()
+					return wErr
+				}
+				if code != protocol.ErrOK {
+					closeRemote()
+					return fmt.Errorf("服务端写入失败 (code=%d)", code)
+				}
+				written += n
+				offset += int64(n)
+				if onProgress != nil {
+					onProgress(offset)
+				}
+			}
+		}
+		if rErr != nil {
+			if rErr == io.EOF {
+				break
+			}
+			closeRemote()
+			return rErr
+		}
+	}
+
+	var fr protocol.FlushResp
+	_ = sess.CallJSON(protocol.OpFlush, protocol.FlushReq{HandleID: remoteID}, &fr)
+	closeRemote()
+	return nil
+}
+
 func (fs *LanDriveFS) Release(path string, fh uint64) int {
 	fs.hMu.Lock()
 	lh, ok := fs.byFH[fh]
 	if ok {
 		delete(fs.byFH, fh)
-		delete(fs.byRemote, lh.remoteID)
+		if lh.remoteID != 0 {
+			delete(fs.byRemote, lh.remoteID)
+		}
 	}
 	fs.hMu.Unlock()
-	if !ok || lh.revoked.Load() {
+	if !ok {
+		return 0
+	}
+
+	lh.stageMu.Lock()
+	sf := lh.stageFile
+	sp := lh.stagePath
+	ro := lh.stageReadOnly
+	lh.stageFile = nil
+	lh.stageMu.Unlock()
+
+	if sf != nil {
+		if ro {
+			_ = sf.Close()
+			return 0
+		}
+		fi, statErr := sf.Stat()
+		_ = sf.Close()
+		var size int64
+		var modTime time.Time
+		if statErr == nil && fi != nil {
+			size = fi.Size()
+			modTime = fi.ModTime()
+		}
+		if size <= 0 {
+			_ = os.Remove(sp)
+			fs.invalidatePathCache(lh.relPath)
+			return 0
+		}
+		if size > AsyncUploadThresholdBytes && fs.asyncUpload && fs.uploader != nil {
+			rel := lh.relPath
+			_, err := fs.uploader.EnqueueStagedUpload(upload.StagedUploadReq{
+				DriveID:     fs.driveID,
+				DriveLetter: fs.driveLetter,
+				RelPath:     rel,
+				StagePath:   sp,
+				TotalBytes:  size,
+				ModTime:     modTime,
+				UploadFn: func(ctx context.Context, stagePath string, onProgress func(int64)) error {
+					return fs.uploadStageToServer(ctx, rel, stagePath, onProgress)
+				},
+				OnDone: func(success bool) {
+					fs.invalidatePathCache(rel)
+				},
+			})
+			if err == nil {
+				fs.invalidatePathCache(rel)
+				return 0
+			}
+		}
+		// Small files (<= 256 KB) or fallback: flush synchronously before closing.
+		_ = fs.uploadStageToServer(context.Background(), lh.relPath, sp, nil)
+		_ = os.Remove(sp)
+		fs.invalidatePathCache(lh.relPath)
+		return 0
+	}
+
+	if lh.revoked.Load() {
 		return 0
 	}
 	if lh.dirty.Load() {
@@ -566,6 +860,17 @@ func (fs *LanDriveFS) Truncate(path string, size int64, fh uint64) int {
 		if rc != 0 {
 			return rc
 		}
+		lh.stageMu.Lock()
+		if lh.stageFile != nil && !lh.stageReadOnly {
+			err := lh.stageFile.Truncate(size)
+			lh.stageMu.Unlock()
+			if err != nil {
+				return -fuse.EIO
+			}
+			lh.dirty.Store(true)
+			return 0
+		}
+		lh.stageMu.Unlock()
 		remoteID = lh.remoteID
 		lh.dirty.Store(true)
 	}
@@ -606,6 +911,7 @@ func (fs *LanDriveFS) Unlink(path string) int {
 	if sess == nil || sess.IsClosed() {
 		return -fuse.EIO
 	}
+	fs.uploader.CancelByPath(fs.driveID, path)
 	var resp protocol.UnlinkResp
 	if err := sess.CallJSON(protocol.OpUnlink, protocol.UnlinkReq{RelPath: path}, &resp); err != nil {
 		return -fuse.EIO
