@@ -124,7 +124,9 @@ func (r *ReadAheadBuf) Read(dst []byte, offset int64, fetchFn func(buf []byte, o
 }
 
 // mountFuseHost mounts any MountableFS on driveLetter and waits for the real WinFsp Init() signal before returning.
-func mountFuseHost(fsImpl MountableFS, driveLetter, volName string, fileInfoTimeoutMs int) (*fuse.FileSystemHost, error) {
+// When volumePrefix is non-empty (e.g. `\192.168.5.173\绿联NAS`), WinFsp registers the mount as a Windows Network Drive
+// (\Device\WinFsp.Net / DRIVE_REMOTE) so Windows Search Indexer, Defender, and Explorer stop background-scanning it.
+func mountFuseHost(fsImpl MountableFS, driveLetter, volName, volumePrefix string, fileInfoTimeoutMs int) (*fuse.FileSystemHost, error) {
 	st := EnsureWinFspEnv()
 	if !st.Installed {
 		return nil, fmt.Errorf("未检测到 WinFsp 驱动，请先安装或修复 WinFsp")
@@ -143,7 +145,7 @@ func mountFuseHost(fsImpl MountableFS, driveLetter, volName string, fileInfoTime
 	host.SetCapCaseInsensitive(true)
 
 	safeVol := strings.ReplaceAll(volName, ",", " ")
-	if len(safeVol) > 32 {
+	if len([]rune(safeVol)) > 32 {
 		safeVol = string([]rune(safeVol)[:32])
 	}
 	mountOpts := []string{
@@ -155,6 +157,10 @@ func mountFuseHost(fsImpl MountableFS, driveLetter, volName string, fileInfoTime
 		"-o", "ThreadCount=16",
 		"-o", fmt.Sprintf("volname=%s", safeVol),
 		"-o", "fsname=LanDrive",
+	}
+	if strings.TrimSpace(volumePrefix) != "" {
+		// Pass as standalone --VolumePrefix=\Server\Share so spaces/commas/Chinese names are preserved verbatim in WinFsp FUSE.
+		mountOpts = append(mountOpts, "--VolumePrefix="+volumePrefix)
 	}
 
 	mountErrCh := make(chan error, 1)

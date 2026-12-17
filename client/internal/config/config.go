@@ -94,6 +94,8 @@ type ClientConfig struct {
 	ReadAheadKB         int               `yaml:"read_ahead_kb"`
 	CacheSizeMB         int               `yaml:"cache_size_mb"`
 	DiskCacheMB         int               `yaml:"disk_cache_mb"`
+	MountAsNetworkDrive bool              `yaml:"mount_as_network_drive"`
+	AsyncUploadEnabled  bool              `yaml:"async_upload_enabled"`
 	Drives              []*DriveConfig    `yaml:"drives,omitempty"`
 	TrustedFingerprints map[string]string `yaml:"trusted_fingerprints"`
 
@@ -127,13 +129,15 @@ func Load(path string) (*ClientConfig, error) {
 	}
 	cfg := &ClientConfig{
 		Path:                path,
-		Version:             4,
+		Version:             5,
 		AutoStart:           false,
 		MinimizeToTray:      true,
 		FileInfoTimeoutMs:   1500,
 		ReadAheadKB:         256,
 		CacheSizeMB:         128,
 		DiskCacheMB:         1024,
+		MountAsNetworkDrive: true,
+		AsyncUploadEnabled:  true,
 		Drives:              []*DriveConfig{},
 		TrustedFingerprints: make(map[string]string),
 	}
@@ -179,7 +183,12 @@ func Load(path string) (*ClientConfig, error) {
 		if cfg.DiskCacheMB == 0 {
 			cfg.DiskCacheMB = 1024
 		}
-		cfg.Version = 4
+		needsSave = true
+	}
+	if cfg.Version < 5 {
+		cfg.MountAsNetworkDrive = true
+		cfg.AsyncUploadEnabled = true
+		cfg.Version = 5
 		needsSave = true
 	}
 
@@ -245,7 +254,7 @@ func (c *ClientConfig) saveLocked() error {
 	if err := os.MkdirAll(filepath.Dir(c.Path), 0700); err != nil {
 		return err
 	}
-	c.Version = 4
+	c.Version = 5
 	for i, d := range c.Drives {
 		d.Order = i
 	}
@@ -415,13 +424,13 @@ func (c *ClientConfig) SetDriveName(id, name string) error {
 	return nil
 }
 
-func (c *ClientConfig) GetOptions() (autoStart, minimizeToTray bool, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, diskCacheMB int) {
+func (c *ClientConfig) GetOptions() (autoStart, minimizeToTray bool, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, diskCacheMB int, mountAsNetwork, asyncUpload bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.AutoStart, c.MinimizeToTray, c.FileInfoTimeoutMs, c.ReadAheadKB, c.CacheSizeMB, c.DiskCacheMB
+	return c.AutoStart, c.MinimizeToTray, c.FileInfoTimeoutMs, c.ReadAheadKB, c.CacheSizeMB, c.DiskCacheMB, c.MountAsNetworkDrive, c.AsyncUploadEnabled
 }
 
-func (c *ClientConfig) UpdateOptions(autoStart, minimizeToTray bool, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, diskCacheMB int) error {
+func (c *ClientConfig) UpdateOptions(autoStart, minimizeToTray bool, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, diskCacheMB int, mountAsNetwork, asyncUpload bool) error {
 	c.mu.Lock()
 	c.AutoStart = autoStart
 	c.MinimizeToTray = minimizeToTray
@@ -453,6 +462,8 @@ func (c *ClientConfig) UpdateOptions(autoStart, minimizeToTray bool, fileInfoTim
 		diskCacheMB = 20480
 	}
 	c.DiskCacheMB = diskCacheMB
+	c.MountAsNetworkDrive = mountAsNetwork
+	c.AsyncUploadEnabled = asyncUpload
 	err := c.saveLocked()
 	c.mu.Unlock()
 	_ = SyncAutoStartRegistry(autoStart)

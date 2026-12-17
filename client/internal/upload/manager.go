@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -19,14 +20,24 @@ import (
 type Status string
 
 const (
+	StatusQueued    Status = "queued"
 	StatusRunning   Status = "running"
 	StatusCompleted Status = "completed"
 	StatusFailed    Status = "failed"
 	StatusCanceled  Status = "canceled"
+
+	SourcePanel    = "panel"
+	SourceExplorer = "explorer"
+
+	maxConcurrentUploads = 2
 )
 
+// Task describes an active or historical upload visible in the client Upload module.
 type Task struct {
 	ID            string `json:"id"`
+	Source        string `json:"source"` // "explorer" | "panel"
+	DriveID       string `json:"drive_id,omitempty"`
+	RelPath       string `json:"rel_path,omitempty"`
 	FileName      string `json:"file_name"`
 	TargetDrive   string `json:"target_drive"`
 	TargetSubDir  string `json:"target_sub_dir"`
@@ -38,29 +49,130 @@ type Task struct {
 	Error         string `json:"error,omitempty"`
 	StartedAt     string `json:"started_at"`
 	FinishedAt    string `json:"finished_at,omitempty"`
+	CanRetry      bool   `json:"can_retry,omitempty"`
 
-	cancel context.CancelFunc
+	ctx       context.Context
+	cancel    context.CancelFunc
+	stagePath string
+	uploadFn  StagedUploadFunc
+	onDone    func(success bool)
+	normRel   string
+}
+
+// PendingFile represents a locally staged file currently queued or actively uploading to remote storage.
+// Filesystem implementations consult this overlay so Explorer immediately sees accurate file size/data.
+type PendingFile struct {
+	TaskID    string
+	DriveID   string
+	NormRel   string
+	Name      string
+	StagePath string
+	Size      int64
+	ModTime   time.Time
+}
+
+// StagedUploadFunc streams the local stagePath to remote storage, invoking onProgress with cumulative uploaded bytes.
+type StagedUploadFunc func(ctx context.Context, stagePath string, onProgress func(written int64)) error
+
+// StagedUploadReq encapsulates a background write-back upload submitted by any virtual filesystem.
+type StagedUploadReq struct {
+	DriveID     string
+	DriveLetter string
+	RelPath     string
+	StagePath   string
+	TotalBytes  int64
+	ModTime     time.Time
+	UploadFn    StagedUploadFunc
+	OnDone      func(success bool)
 }
 
 type Manager struct {
-	mu       sync.RWMutex
-	tasks    []*Task
-	byID     map[string]*Task
-	seq      atomic.Uint64
-	OnChange func()
+	mu           sync.RWMutex
+	tasks        []*Task
+	byID         map[string]*Task
+	pending      map[string]*PendingFile // key: driveID + "|" + normRel
+	panelTargets map[string]int          // key: UPPER_DRIVE + "|" + normRel
+	seq          atomic.Uint64
+	queueCh      chan *Task
+	OnChange     func()
+}
+
+func StageDir() string {
+	base := os.Getenv("LOCALAPPDATA")
+	if base == "" {
+		base = os.TempDir()
+	}
+	return filepath.Join(base, "LanDrive", "UploadStage")
 }
 
 func NewManager() *Manager {
-	return &Manager{
-		tasks: make([]*Task, 0, 32),
-		byID:  make(map[string]*Task),
+	cleanupOrphanStages()
+	m := &Manager{
+		tasks:        make([]*Task, 0, 64),
+		byID:         make(map[string]*Task),
+		pending:      make(map[string]*PendingFile),
+		panelTargets: make(map[string]int),
+		queueCh:      make(chan *Task, 512),
 	}
+	for i := 0; i < maxConcurrentUploads; i++ {
+		go m.uploadWorker()
+	}
+	return m
+}
+
+func cleanupOrphanStages() {
+	dir := StageDir()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		_ = os.RemoveAll(filepath.Join(dir, e.Name()))
+	}
+}
+
+func normalizeRel(rel string) string {
+	clean := strings.ReplaceAll(strings.TrimSpace(rel), `\`, "/")
+	clean = path.Clean("/" + clean)
+	return strings.ToLower(clean)
+}
+
+func pendingKey(driveID, rel string) string {
+	return driveID + "|" + normalizeRel(rel)
+}
+
+func panelTargetKey(driveLetter, rel string) string {
+	return strings.ToUpper(strings.TrimSpace(driveLetter)) + "|" + normalizeRel(rel)
+}
+
+// IsPanelUploading returns true if the given (driveLetter, relPath) is currently being written
+// by the Upload UI panel's StreamUpload so the VFS layer avoids creating a duplicate background task.
+func (m *Manager) IsPanelUploading(driveLetter, rel string) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	cnt := m.panelTargets[panelTargetKey(driveLetter, rel)]
+	m.mu.RUnlock()
+	return cnt > 0
 }
 
 func (m *Manager) notify() {
 	if m.OnChange != nil {
 		go m.OnChange()
 	}
+}
+
+func (m *Manager) ActiveCount() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	n := 0
+	for _, t := range m.tasks {
+		if t.Status == StatusRunning || t.Status == StatusQueued {
+			n++
+		}
+	}
+	return n
 }
 
 func (m *Manager) List() []Task {
@@ -70,37 +182,403 @@ func (m *Manager) List() []Task {
 	for i := len(m.tasks) - 1; i >= 0; i-- {
 		t := *m.tasks[i]
 		t.cancel = nil
+		t.stagePath = ""
+		t.uploadFn = nil
+		t.onDone = nil
 		out = append(out, t)
 	}
 	return out
 }
 
+// LookupPending returns the active staged file overlay for (driveID, relPath) if one is queued/uploading.
+func (m *Manager) LookupPending(driveID, relPath string) (PendingFile, bool) {
+	if m == nil {
+		return PendingFile{}, false
+	}
+	key := pendingKey(driveID, relPath)
+	m.mu.RLock()
+	p, ok := m.pending[key]
+	m.mu.RUnlock()
+	if !ok || p == nil {
+		return PendingFile{}, false
+	}
+	return *p, true
+}
+
+// ListPendingInDir returns all queued/uploading files whose immediate parent directory is dirPath.
+func (m *Manager) ListPendingInDir(driveID, dirPath string) []PendingFile {
+	if m == nil {
+		return nil
+	}
+	normDir := normalizeRel(dirPath)
+	m.mu.RLock()
+	var out []PendingFile
+	for _, p := range m.pending {
+		if p.DriveID != driveID {
+			continue
+		}
+		parent := path.Dir(p.NormRel)
+		if parent == normDir {
+			out = append(out, *p)
+		}
+	}
+	m.mu.RUnlock()
+	return out
+}
+
+// CancelByPath cancels any pending/running background upload for (driveID, relPath) and removes its overlay & stage file.
+func (m *Manager) CancelByPath(driveID, relPath string) bool {
+	if m == nil {
+		return false
+	}
+	key := pendingKey(driveID, relPath)
+	m.mu.Lock()
+	p, ok := m.pending[key]
+	var task *Task
+	if ok && p != nil {
+		delete(m.pending, key)
+		task = m.byID[p.TaskID]
+	}
+	if task != nil && task.cancel != nil && (task.Status == StatusRunning || task.Status == StatusQueued) {
+		task.cancel()
+		if task.Status == StatusQueued {
+			task.Status = StatusCanceled
+			task.Error = "文件已被删除，取消上传"
+			task.FinishedAt = time.Now().Format("15:04:05")
+			task.CanRetry = false
+		}
+	}
+	stagePath := ""
+	if p != nil {
+		stagePath = p.StagePath
+	}
+	m.mu.Unlock()
+
+	if stagePath != "" && (task == nil || task.Status != StatusRunning) {
+		_ = os.Remove(stagePath)
+	}
+	if ok {
+		m.notify()
+	}
+	return ok
+}
+
+// CancelAllForDrive cancels queued/running background uploads belonging to a drive being disconnected.
+func (m *Manager) CancelAllForDrive(driveID string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	var stagesToRemove []string
+	for k, p := range m.pending {
+		if p.DriveID != driveID {
+			continue
+		}
+		delete(m.pending, k)
+		if t, ok := m.byID[p.TaskID]; ok && t != nil {
+			if t.cancel != nil && (t.Status == StatusRunning || t.Status == StatusQueued) {
+				t.cancel()
+			}
+			if t.Status == StatusQueued {
+				t.Status = StatusCanceled
+				t.Error = "磁盘已断开，上传取消"
+				t.FinishedAt = time.Now().Format("15:04:05")
+				t.CanRetry = false
+				stagesToRemove = append(stagesToRemove, p.StagePath)
+			}
+		}
+	}
+	m.mu.Unlock()
+	for _, sp := range stagesToRemove {
+		_ = os.Remove(sp)
+	}
+	m.notify()
+}
+
+// EnqueueStagedUpload registers a locally staged file for background upload so Explorer finishes immediately
+// while the Upload module displays live byte progress and transfer speed.
+func (m *Manager) EnqueueStagedUpload(req StagedUploadReq) (*Task, error) {
+	if m == nil {
+		return nil, fmt.Errorf("upload manager unavailable")
+	}
+	normRel := normalizeRel(req.RelPath)
+	key := req.DriveID + "|" + normRel
+
+	// If an earlier background upload for the exact same path is still queued/running, cancel it cleanly.
+	m.CancelByPath(req.DriveID, req.RelPath)
+
+	cleanRelWin := strings.TrimLeft(strings.ReplaceAll(req.RelPath, "/", `\`), `\`)
+	drive := strings.ToUpper(strings.TrimSpace(req.DriveLetter))
+	targetFull := filepath.Join(drive+`\`, cleanRelWin)
+	fileName := filepath.Base(cleanRelWin)
+	subDir := filepath.Dir(cleanRelWin)
+	if subDir == "." {
+		subDir = ""
+	}
+	if req.ModTime.IsZero() {
+		req.ModTime = time.Now()
+	}
+
+	taskCtx, cancel := context.WithCancel(context.Background())
+	id := fmt.Sprintf("bg-%d", m.seq.Add(1))
+	t := &Task{
+		ID:           id,
+		Source:       SourceExplorer,
+		DriveID:      req.DriveID,
+		RelPath:      req.RelPath,
+		FileName:     fileName,
+		TargetDrive:  drive,
+		TargetSubDir: subDir,
+		TargetFull:   targetFull,
+		TotalBytes:   req.TotalBytes,
+		Status:       StatusQueued,
+		StartedAt:    time.Now().Format("15:04:05"),
+		ctx:          taskCtx,
+		cancel:       cancel,
+		stagePath:    req.StagePath,
+		uploadFn:     req.UploadFn,
+		onDone:       req.OnDone,
+		normRel:      normRel,
+	}
+
+	m.mu.Lock()
+	m.tasks = append(m.tasks, t)
+	m.byID[id] = t
+	m.pending[key] = &PendingFile{
+		TaskID:    id,
+		DriveID:   req.DriveID,
+		NormRel:   normRel,
+		Name:      fileName,
+		StagePath: req.StagePath,
+		Size:      req.TotalBytes,
+		ModTime:   req.ModTime,
+	}
+	if len(m.tasks) > 200 {
+		for idx, old := range m.tasks {
+			if old.Status != StatusRunning && old.Status != StatusQueued {
+				m.tasks = append(m.tasks[:idx], m.tasks[idx+1:]...)
+				delete(m.byID, old.ID)
+				break
+			}
+		}
+	}
+	m.mu.Unlock()
+
+	applog.Info("UPLOAD", req.DriveID, "文件「%s」(%d 字节) 已进入后台上传队列 -> %s", fileName, req.TotalBytes, targetFull)
+	m.notify()
+
+	select {
+	case m.queueCh <- t:
+	default:
+		go func() { m.queueCh <- t }()
+	}
+	return t, nil
+}
+
+// Retry re-queues a failed staged upload whose local stage file is still intact.
+func (m *Manager) Retry(id string) error {
+	m.mu.Lock()
+	t, ok := m.byID[id]
+	if !ok || t == nil {
+		m.mu.Unlock()
+		return fmt.Errorf("未找到上传任务")
+	}
+	if t.Status != StatusFailed || t.stagePath == "" || t.uploadFn == nil {
+		m.mu.Unlock()
+		return fmt.Errorf("该任务不支持重试")
+	}
+	if _, err := os.Stat(t.stagePath); err != nil {
+		t.CanRetry = false
+		m.mu.Unlock()
+		m.notify()
+		return fmt.Errorf("本地缓存文件已不存在，无法重试")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.ctx = ctx
+	t.cancel = cancel
+	t.Status = StatusQueued
+	t.UploadedBytes = 0
+	t.SpeedBps = 0
+	t.Error = ""
+	t.FinishedAt = ""
+	t.StartedAt = time.Now().Format("15:04:05")
+	t.CanRetry = false
+	key := t.DriveID + "|" + t.normRel
+	m.pending[key] = &PendingFile{
+		TaskID:    t.ID,
+		DriveID:   t.DriveID,
+		NormRel:   t.normRel,
+		Name:      t.FileName,
+		StagePath: t.stagePath,
+		Size:      t.TotalBytes,
+		ModTime:   time.Now(),
+	}
+	m.mu.Unlock()
+
+	applog.Info("UPLOAD", t.DriveID, "正在重试后台上传「%s」-> %s", t.FileName, t.TargetFull)
+	m.notify()
+	m.queueCh <- t
+	return nil
+}
+
+func (m *Manager) uploadWorker() {
+	for t := range m.queueCh {
+		m.runStagedTask(t)
+	}
+}
+
+func (m *Manager) runStagedTask(t *Task) {
+	m.mu.Lock()
+	if t.Status != StatusQueued {
+		m.mu.Unlock()
+		return
+	}
+	t.Status = StatusRunning
+	taskCtx := t.ctx
+	if taskCtx == nil {
+		taskCtx = context.Background()
+	}
+	stagePath := t.stagePath
+	uploadFn := t.uploadFn
+	onDone := t.onDone
+	key := t.DriveID + "|" + t.normRel
+	m.mu.Unlock()
+	m.notify()
+
+	lastTick := time.Now()
+	var lastBytes int64
+	var progMu sync.Mutex
+
+	onProgress := func(written int64) {
+		progMu.Lock()
+		now := time.Now()
+		dt := now.Sub(lastTick)
+		if dt >= 200*time.Millisecond || written >= t.TotalBytes {
+			var bps int64
+			if dt > 0 {
+				bps = int64(float64(written-lastBytes) / dt.Seconds())
+			}
+			m.mu.Lock()
+			t.UploadedBytes = written
+			if t.TotalBytes < written {
+				t.TotalBytes = written
+			}
+			t.SpeedBps = bps
+			m.mu.Unlock()
+			lastTick = now
+			lastBytes = written
+			progMu.Unlock()
+			m.notify()
+			return
+		}
+		progMu.Unlock()
+	}
+
+	err := uploadFn(taskCtx, stagePath, onProgress)
+
+	m.mu.Lock()
+	if cur, exists := m.pending[key]; exists && cur.TaskID == t.ID {
+		delete(m.pending, key)
+	}
+	if err == nil {
+		t.UploadedBytes = t.TotalBytes
+		t.SpeedBps = 0
+		t.Status = StatusCompleted
+		t.FinishedAt = time.Now().Format("15:04:05")
+		t.CanRetry = false
+		t.stagePath = ""
+		m.mu.Unlock()
+		_ = os.Remove(stagePath)
+		if onDone != nil {
+			onDone(true)
+		}
+		applog.Info("UPLOAD", t.DriveID, "后台上传完成「%s」(%d 字节) -> %s", t.FileName, t.TotalBytes, t.TargetFull)
+		m.notify()
+		return
+	}
+
+	if err == context.Canceled || strings.Contains(strings.ToLower(err.Error()), "canceled") {
+		t.Status = StatusCanceled
+		t.SpeedBps = 0
+		t.Error = "上传已取消"
+		t.FinishedAt = time.Now().Format("15:04:05")
+		t.CanRetry = false
+		t.stagePath = ""
+		m.mu.Unlock()
+		_ = os.Remove(stagePath)
+		if onDone != nil {
+			onDone(false)
+		}
+		applog.Warn("UPLOAD", t.DriveID, "后台上传已取消「%s」", t.FileName)
+		m.notify()
+		return
+	}
+
+	// Keep local stage file on transient network failure so user can click "Retry" without losing data.
+	t.Status = StatusFailed
+	t.SpeedBps = 0
+	t.Error = err.Error()
+	t.FinishedAt = time.Now().Format("15:04:05")
+	t.CanRetry = stagePath != ""
+	m.mu.Unlock()
+	if onDone != nil {
+		onDone(false)
+	}
+	applog.Error("UPLOAD", t.DriveID, "后台上传失败「%s」: %v（本地缓存已保留，可在上传页点击重试）", t.FileName, err)
+	m.notify()
+}
+
 func (m *Manager) Cancel(id string) {
 	m.mu.Lock()
 	t, ok := m.byID[id]
-	if ok && t.cancel != nil && t.Status == StatusRunning {
-		t.cancel()
+	var stageToDelete string
+	if ok && t != nil {
+		if t.cancel != nil && (t.Status == StatusRunning || t.Status == StatusQueued) {
+			t.cancel()
+		}
+		if t.Status == StatusQueued {
+			t.Status = StatusCanceled
+			t.Error = "用户已取消上传"
+			t.FinishedAt = time.Now().Format("15:04:05")
+			t.CanRetry = false
+			key := t.DriveID + "|" + t.normRel
+			if cur, exists := m.pending[key]; exists && cur.TaskID == t.ID {
+				delete(m.pending, key)
+			}
+			stageToDelete = t.stagePath
+			t.stagePath = ""
+		}
 	}
 	m.mu.Unlock()
+	if stageToDelete != "" {
+		_ = os.Remove(stageToDelete)
+	}
+	m.notify()
 }
 
 func (m *Manager) ClearCompleted() {
 	m.mu.Lock()
 	kept := make([]*Task, 0, len(m.tasks))
 	newMap := make(map[string]*Task)
+	var stagesToDelete []string
 	for _, t := range m.tasks {
-		if t.Status == StatusRunning {
+		if t.Status == StatusRunning || t.Status == StatusQueued {
 			kept = append(kept, t)
 			newMap[t.ID] = t
+		} else if t.stagePath != "" {
+			stagesToDelete = append(stagesToDelete, t.stagePath)
 		}
 	}
 	m.tasks = kept
 	m.byID = newMap
 	m.mu.Unlock()
+	for _, sp := range stagesToDelete {
+		_ = os.Remove(sp)
+	}
 	m.notify()
 }
 
-// StreamUpload writes a streamed upload directly to a mounted virtual drive target path with live progress & speed tracking.
+// StreamUpload writes a streamed upload directly from the Upload UI panel to a mounted virtual drive target path.
 func (m *Manager) StreamUpload(ctx context.Context, driveLetter, subDir, relFileName string, totalSize int64, src io.Reader) (*Task, error) {
 	drive := strings.ToUpper(strings.TrimSpace(driveLetter))
 	if len(drive) < 2 || drive[1] != ':' {
@@ -120,10 +598,26 @@ func (m *Manager) StreamUpload(ctx context.Context, driveLetter, subDir, relFile
 		return nil, fmt.Errorf("创建目标目录失败: %w", err)
 	}
 
+	relForKey := filepath.Join(cleanSub, cleanRel)
+	pKey := panelTargetKey(drive, relForKey)
+	m.mu.Lock()
+	m.panelTargets[pKey]++
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		if m.panelTargets[pKey] <= 1 {
+			delete(m.panelTargets, pKey)
+		} else {
+			m.panelTargets[pKey]--
+		}
+		m.mu.Unlock()
+	}()
+
 	taskCtx, cancel := context.WithCancel(ctx)
 	id := fmt.Sprintf("up-%d", m.seq.Add(1))
 	t := &Task{
 		ID:           id,
+		Source:       SourcePanel,
 		FileName:     filepath.Base(cleanRel),
 		TargetDrive:  drive,
 		TargetSubDir: cleanSub,
