@@ -333,23 +333,6 @@
   .tag-red { background: #fee2e2; color: #b91c1c; }
   .tag-gray { background: #f3f4f6; color: #4b5563; }
 
-  /* Upload dropzone */
-  .dropzone {
-    border: 2px dashed #cbd5e1;
-    border-radius: var(--radius);
-    background: #f8fafc;
-    padding: 26px 20px;
-    text-align: center;
-    transition: all 0.15s;
-    cursor: pointer;
-  }
-  .dropzone.dragover {
-    border-color: var(--primary);
-    background: #eff6ff;
-  }
-  .dropzone h3 { font-size: 14.5px; margin: 8px 0 4px; color: #1f2937; }
-  .dropzone p { font-size: 12px; color: #6b7280; }
-
   /* Log viewer */
   .log-row {
     display: flex;
@@ -648,36 +631,15 @@
       <section id="view-uploads" class="hidden">
         <div class="card">
           <div class="card-title">
-            <span>直传文件至已挂载磁盘</span>
-            <div style="display:flex;align-items:center;gap:8px;font-weight:400;">
-              <span style="font-size:12px;color:#6b7280;">目标磁盘：</span>
-              <select id="uploadDriveSelect" class="letter-select" style="min-width:170px;" onchange="loadUploadSubdirs()"></select>
-              <span style="font-size:12px;color:#6b7280;">子目录：</span>
-              <input id="uploadSubdirInput" type="text" placeholder="留空表示根目录" style="padding:5px 9px;border:1px solid #d1d5db;border-radius:6px;width:180px;font-size:12.5px;" />
-              <select id="uploadSubdirQuick" class="letter-select" style="width:130px;font-weight:400;" onchange="if(this.value)document.getElementById('uploadSubdirInput').value=this.value">
-                <option value="">快速选择目录...</option>
-              </select>
-            </div>
-          </div>
-          <div id="dropzone" class="dropzone" onclick="document.getElementById('filePicker').click()">
-            <svg width="38" height="38" viewBox="0 0 24 24" fill="none" stroke="#2583f5" stroke-width="1.8"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-            <h3>点击选择文件，或直接将本地文件拖拽至此处上传</h3>
-            <p>支持多文件并行流式直传至 LanDrive / SMB 聚合盘 / SFTP / WebDAV，无单文件大小上限</p>
-            <input id="filePicker" type="file" multiple class="hidden" onchange="handleFilesSelected(this.files); this.value='';" />
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-title">
-            <span>上传任务队列（含资源管理器大文件后台异步上传）</span>
+            <span>后台上传任务队列</span>
             <span id="uploadSummary" style="font-size:12px;color:#6b7280;font-weight:400;">暂无任务</span>
           </div>
           <div style="font-size:12px;color:#64748b;margin:-4px 0 10px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:7px 11px;">
-            提示：在 Windows 文件资源管理器中向挂载盘复制/拖入大文件（&gt; 256 KB）时，资源管理器会通过本地高速暂存瞬间显示完成，真实上传到服务端/NAS 的进度与实时速率将在此持续展示。
+            提示：在 Windows 文件资源管理器中向挂载盘复制或拖入大文件（&gt; 256 KB）时，资源管理器会通过本地高速暂存瞬间显示完成，真实上传到服务端/NAS 的进度与实时速率将在此持续展示。
           </div>
           <table>
             <thead>
-              <tr><th>文件名</th><th>来源 / 目标位置</th><th style="width:210px;">进度</th><th>速率</th><th>状态</th><th>操作</th></tr>
+              <tr><th>文件名</th><th>目标位置</th><th style="width:210px;">进度</th><th>速率</th><th>状态</th><th>操作</th></tr>
             </thead>
             <tbody id="uploadTbody"></tbody>
           </table>
@@ -799,7 +761,7 @@
             <div class="proto-badge proto-landrive" style="width:56px;height:56px;border-radius:14px;font-size:15px;">LD</div>
             <div>
               <h2 style="font-size:18px;margin-bottom:2px;">LanDrive 多协议安全网络磁盘客户端</h2>
-              <div style="color:#6b7280;font-size:13px;">版本 v2.0.5 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
+              <div style="color:#6b7280;font-size:13px;">版本 v2.0.6 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
             </div>
           </div>
           <div style="font-size:13px;line-height:1.85;color:#374151;">
@@ -1026,7 +988,7 @@ function switchView(v) {
   document.getElementById('topLogsCtrl').classList.toggle('hidden', v !== 'logs');
   document.getElementById('topUploadsCtrl').classList.toggle('hidden', v !== 'uploads');
 
-  if (v === 'uploads') { syncUploadDriveSelector(); renderUploads(); }
+  if (v === 'uploads') renderUploads();
   if (v === 'logs') loadLogs();
   if (v === 'locks') { syncLockDriveSelector(); loadLocks(); }
   if (v === 'options') refreshOptionsView();
@@ -1045,7 +1007,6 @@ async function refreshBootstrap() {
     renderDrives();
     renderStatusBar();
     renderUploads();
-    syncUploadDriveSelector();
     syncLockDriveSelector();
   } catch (e) {
     toast('初始化失败: ' + e.message);
@@ -1447,55 +1408,6 @@ async function saveDrive(connectNow) {
 }
 
 /* Upload Module */
-function syncUploadDriveSelector() {
-  const sel = document.getElementById('uploadDriveSelect');
-  const prev = sel.value;
-  const connected = state.drives.filter(d => d.connected);
-  if (!connected.length) {
-    sel.innerHTML = '<option value="">请先连接至少一个磁盘</option>';
-    return;
-  }
-  sel.innerHTML = connected.map(d => `<option value="${d.drive_letter}">${esc(d.name)} (${d.drive_letter})</option>`).join('');
-  if (connected.some(d => d.drive_letter === prev)) sel.value = prev;
-  loadUploadSubdirs();
-}
-
-async function loadUploadSubdirs() {
-  const drive = document.getElementById('uploadDriveSelect').value;
-  const quick = document.getElementById('uploadSubdirQuick');
-  quick.innerHTML = '<option value="">快速选择目录...</option>';
-  if (!drive) return;
-  try {
-    const r = await api('/api/browse-dirs?drive=' + encodeURIComponent(drive));
-    (r.dirs || []).forEach(dir => {
-      const opt = document.createElement('option');
-      opt.value = dir;
-      opt.textContent = '\\' + dir;
-      quick.appendChild(opt);
-    });
-  } catch (_) {}
-}
-
-function handleFilesSelected(fileList) {
-  const drive = document.getElementById('uploadDriveSelect').value;
-  if (!drive) { toast('请先在「磁盘」模块连接一个目标磁盘'); return; }
-  const subdir = document.getElementById('uploadSubdirInput').value.trim();
-  Array.from(fileList || []).forEach(file => uploadOneFile(drive, subdir, file));
-}
-
-async function uploadOneFile(drive, subdir, file) {
-  const qs = new URLSearchParams({ drive, subdir, filename: file.name, size: String(file.size) });
-  try {
-    await fetch('/api/uploads/stream?' + qs.toString(), {
-      method: 'POST',
-      headers: { 'X-LD-Token': UI_TOKEN, 'Content-Type': 'application/octet-stream' },
-      body: file
-    });
-  } catch (e) {
-    toast('上传异常: ' + e.message);
-  }
-}
-
 function renderUploads() {
   const tasks = state.uploads || [];
   const active = tasks.filter(t => t.status === 'running' || t.status === 'queued').length;
@@ -1506,7 +1418,7 @@ function renderUploads() {
   document.getElementById('uploadSummary').textContent = `共 ${tasks.length} 个任务 · 进行中/排队 ${active} 个`;
   const tb = document.getElementById('uploadTbody');
   if (!tasks.length) {
-    tb.innerHTML = '<tr><td colspan="6" style="text-align:center;color:#9ca3af;padding:22px;">暂无上传任务</td></tr>';
+    tb.innerHTML = '<tr><td colspan="6" style="text-align:center;color:#9ca3af;padding:28px;">暂无后台上传任务（在资源管理器向挂载盘复制大文件时将自动在此显示进度）</td></tr>';
     return;
   }
   tb.innerHTML = tasks.map(t => {
@@ -1516,9 +1428,6 @@ function renderUploads() {
       : t.status === 'queued' ? '<span class="tag tag-amber">排队中</span>'
       : t.status === 'canceled' ? '<span class="tag tag-gray">已取消</span>'
       : `<span class="tag tag-red" title="${esc(t.error)}">失败</span>`;
-    const srcTag = t.source === 'explorer'
-      ? '<span class="tag tag-blue" style="margin-right:5px;">资源管理器</span>'
-      : '<span class="tag tag-gray" style="margin-right:5px;">面板直传</span>';
     let actHtml = esc(t.finished_at || t.started_at);
     if (t.status === 'running' || t.status === 'queued') {
       actHtml = `<button class="btn btn-danger btn-sm" onclick="cancelUpload('${t.id}')">取消</button>`;
@@ -1527,7 +1436,7 @@ function renderUploads() {
     }
     return `<tr>
       <td><strong>${esc(t.file_name)}</strong>${t.error && t.status === 'failed' ? `<div style="font-size:11px;color:#dc2626;margin-top:2px;">${esc(t.error)}</div>` : ''}</td>
-      <td style="color:#6b7280;">${srcTag}${esc(t.target_full)}</td>
+      <td style="color:#6b7280;">${esc(t.target_full)}</td>
       <td>
         <div class="bar-track" style="margin-bottom:3px;"><div class="bar-fill" style="width:${pct}%"></div></div>
         <div style="font-size:11px;color:#6b7280;">${pct}% (${fmtBytes(t.uploaded_bytes)} / ${fmtBytes(t.total_bytes)})</div>
@@ -1555,15 +1464,6 @@ async function clearUploads() {
   state.uploads = r.tasks || [];
   renderUploads();
 }
-
-const dz = document.getElementById('dropzone');
-dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('dragover'); });
-dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
-dz.addEventListener('drop', e => {
-  e.preventDefault();
-  dz.classList.remove('dragover');
-  handleFilesSelected(e.dataTransfer.files);
-});
 
 /* Logs Module */
 async function loadLogs() {
@@ -1820,7 +1720,6 @@ function connectWS() {
         state.drives = msg.data || [];
         renderDrives();
         renderStatusBar();
-        if (state.view === 'uploads') syncUploadDriveSelector();
         if (state.view === 'locks') syncLockDriveSelector();
       } else if (msg.type === 'uploads') {
         state.uploads = msg.data || [];
