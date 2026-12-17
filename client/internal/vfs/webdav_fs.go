@@ -4,6 +4,7 @@ package vfs
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/xml"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/billziss-gh/cgofuse/fuse"
 	"landrive/client/internal/config"
+	"landrive/client/internal/upload"
 )
 
 type davEntry struct {
@@ -30,13 +32,14 @@ type davEntry struct {
 }
 
 type davHandle struct {
-	mu       sync.Mutex
-	relPath  string
-	writable bool
-	dirty    bool
-	tmpFile  *os.File
-	ver      FileVersion
-	cursor   ReadCursor
+	mu            sync.Mutex
+	relPath       string
+	writable      bool
+	dirty         bool
+	tmpFile       *os.File
+	stageReadOnly bool
+	ver           FileVersion
+	cursor        ReadCursor
 }
 
 // WebDAVFS implements a pure-Go WebDAV WinFsp/FUSE filesystem compatible with Synology, QNAP, Nextcloud, AList, etc.
@@ -44,20 +47,24 @@ type WebDAVFS struct {
 	fuse.FileSystemBase
 	readySignal
 
-	baseURL    *url.URL
-	username   string
-	password   string
-	readOnly   bool
-	chunks     *ChunkCache
-	meta       *MetaCache
-	httpClient *http.Client
+	driveID     string
+	driveLetter string
+	uploader    *upload.Manager
+	asyncUpload bool
+	baseURL     *url.URL
+	username    string
+	password    string
+	readOnly    bool
+	chunks      *ChunkCache
+	meta        *MetaCache
+	httpClient  *http.Client
 
 	hMu    sync.RWMutex
 	nextFH atomic.Uint64
 	byFH   map[uint64]*davHandle
 }
 
-func NewWebDAVFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cacheSizeMB int, disk *DiskCache) (*WebDAVFS, error) {
+func NewWebDAVFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cacheSizeMB int, disk *DiskCache, uploader *upload.Manager, asyncUpload bool) (*WebDAVFS, error) {
 	rawURL := strings.TrimSpace(cfg.BaseURL)
 	if rawURL == "" {
 		return nil, fmt.Errorf("请填写 WebDAV 服务地址（例如 http://192.168.1.10:5005/）")
@@ -79,13 +86,17 @@ func NewWebDAVFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cacheS
 	}
 	fs := &WebDAVFS{
 		readySignal: newReadySignal(),
+		driveID:     cfg.ID,
+		driveLetter: config.NormalizeDriveLetter(cfg.DriveLetter),
+		uploader:    uploader,
+		asyncUpload: asyncUpload,
 		baseURL:     u,
 		username:    cfg.Username,
 		password:    cfg.GetPassword(),
 		readOnly:    cfg.ReadOnly,
 		chunks:      NewChunkCacheWithDisk(cfg.ID, cacheSizeMB, readAheadKB, disk),
 		meta:        NewMetaCache(fileInfoTimeoutMs),
-		httpClient:  &http.Client{Transport: tr, Timeout: 60 * time.Second},
+		httpClient:  &http.Client{Transport: tr, Timeout: 0},
 		byFH:        make(map[uint64]*davHandle),
 	}
 
@@ -116,7 +127,9 @@ func (fs *WebDAVFS) CloseBackend() {
 		if h.tmpFile != nil {
 			name := h.tmpFile.Name()
 			_ = h.tmpFile.Close()
-			_ = os.Remove(name)
+			if !h.stageReadOnly {
+				_ = os.Remove(name)
+			}
 		}
 		delete(fs.byFH, id)
 	}
@@ -369,6 +382,11 @@ func (fs *WebDAVFS) Getattr(p string, stat *fuse.Stat_t, fh uint64) int {
 		return 0
 	}
 
+	if pend, ok := fs.uploader.LookupPending(fs.driveID, clean); ok {
+		fillPosixStat(stat, false, pend.Size, pend.ModTime, fs.readOnly)
+		return 0
+	}
+
 	if ca, exists, hit := fs.meta.GetAttr(clean); hit {
 		if !exists {
 			return -fuse.ENOENT
@@ -421,11 +439,36 @@ func (fs *WebDAVFS) Readdir(p string, fill func(name string, stat *fuse.Stat_t, 
 	if err != nil {
 		return mapOSFileErr(err)
 	}
+	pendingList := fs.uploader.ListPendingInDir(fs.driveID, p)
+	pendingByName := make(map[string]upload.PendingFile, len(pendingList))
+	for _, pf := range pendingList {
+		pendingByName[strings.ToLower(pf.Name)] = pf
+	}
+	emitted := make(map[string]struct{}, len(pendingList))
 	for _, e := range entries {
+		low := strings.ToLower(e.name)
+		if pf, isPend := pendingByName[low]; isPend {
+			emitted[low] = struct{}{}
+			var st fuse.Stat_t
+			fillPosixStat(&st, false, pf.Size, pf.ModTime, fs.readOnly)
+			if !fill(e.name, &st, 0) {
+				return 0
+			}
+			continue
+		}
 		var st fuse.Stat_t
 		fillPosixStat(&st, e.isDir, e.size, e.modTime, fs.readOnly)
 		if !fill(e.name, &st, 0) {
 			return 0
+		}
+	}
+	for _, pf := range pendingList {
+		if _, done := emitted[strings.ToLower(pf.Name)]; !done {
+			var st fuse.Stat_t
+			fillPosixStat(&st, false, pf.Size, pf.ModTime, fs.readOnly)
+			if !fill(pf.Name, &st, 0) {
+				return 0
+			}
 		}
 	}
 	return 0
@@ -484,6 +527,22 @@ func (fs *WebDAVFS) openCommon(p string, flags int) (int, uint64) {
 	}
 
 	cleanPath := path.Clean("/" + strings.ReplaceAll(p, `\`, "/"))
+	if !writable {
+		if pend, ok := fs.uploader.LookupPending(fs.driveID, cleanPath); ok {
+			if sf, sErr := os.Open(pend.StagePath); sErr == nil {
+				fh := fs.nextFH.Add(1)
+				fs.hMu.Lock()
+				fs.byFH[fh] = &davHandle{
+					relPath:       cleanPath,
+					writable:      false,
+					tmpFile:       sf,
+					stageReadOnly: true,
+				}
+				fs.hMu.Unlock()
+				return 0, fh
+			}
+		}
+	}
 	var ver FileVersion
 	if (flags & fuse.O_TRUNC) == 0 {
 		if ca, exists, hit := fs.meta.GetAttr(cleanPath); hit && exists && !ca.IsDir {
@@ -527,7 +586,7 @@ func (fs *WebDAVFS) ensureTmpFile(h *davHandle, empty bool) error {
 	if h.tmpFile != nil {
 		return nil
 	}
-	tmp, err := os.CreateTemp("", "landrive-dav-*.tmp")
+	tmp, _, err := CreateStageFile("dav")
 	if err != nil {
 		return err
 	}
@@ -544,8 +603,46 @@ func (fs *WebDAVFS) ensureTmpFile(h *davHandle, empty bool) error {
 	return nil
 }
 
+func (fs *WebDAVFS) uploadStageToWebDAV(ctx context.Context, relPath, stagePath string, onProgress func(int64)) error {
+	src, err := os.Open(stagePath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	fi, err := src.Stat()
+	if err != nil {
+		return err
+	}
+	var body io.Reader = src
+	if onProgress != nil || ctx != nil {
+		body = &progressReader{ctx: ctx, r: src, onProgress: onProgress}
+	}
+	reqCtx := ctx
+	if reqCtx == nil {
+		reqCtx = context.Background()
+	}
+	req, err := http.NewRequestWithContext(reqCtx, "PUT", fs.targetURL(relPath), body)
+	if err != nil {
+		return err
+	}
+	req.ContentLength = fi.Size()
+	if fs.username != "" || fs.password != "" {
+		req.SetBasicAuth(fs.username, fs.password)
+	}
+	resp, err := fs.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("WebDAV PUT failed HTTP %d", resp.StatusCode)
+	}
+	fs.invalidateCache(relPath)
+	return nil
+}
+
 func (fs *WebDAVFS) uploadTmp(h *davHandle) error {
-	if h.tmpFile == nil || !h.dirty {
+	if h.tmpFile == nil || !h.dirty || h.stageReadOnly {
 		return nil
 	}
 	if _, err := h.tmpFile.Seek(0, io.SeekStart); err != nil {
@@ -667,6 +764,13 @@ func (fs *WebDAVFS) Flush(p string, fh uint64) int {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.tmpFile != nil && h.dirty && !h.stageReadOnly && fs.asyncUpload && fs.uploader != nil &&
+		!IsSyncOnlyFileName(h.relPath) && !fs.uploader.IsPanelUploading(fs.driveLetter, h.relPath) {
+		if fi, err := h.tmpFile.Stat(); err == nil && fi.Size() > AsyncUploadThresholdBytes {
+			// Defer large WebDAV PUT to background upload queue on Release so Explorer finishes immediately.
+			return 0
+		}
+	}
 	if err := fs.uploadTmp(h); err != nil {
 		return -fuse.EIO
 	}
@@ -686,13 +790,50 @@ func (fs *WebDAVFS) Release(p string, fh uint64) int {
 	fs.hMu.Unlock()
 	if ok {
 		h.mu.Lock()
-		_ = fs.uploadTmp(h)
+		defer h.mu.Unlock()
 		if h.tmpFile != nil {
+			if h.stageReadOnly {
+				_ = h.tmpFile.Close()
+				h.tmpFile = nil
+				return 0
+			}
 			name := h.tmpFile.Name()
+			if h.dirty && fs.asyncUpload && fs.uploader != nil &&
+				!IsSyncOnlyFileName(h.relPath) && !fs.uploader.IsPanelUploading(fs.driveLetter, h.relPath) {
+				if fi, err := h.tmpFile.Stat(); err == nil && fi.Size() > AsyncUploadThresholdBytes {
+					size := fi.Size()
+					modTime := fi.ModTime()
+					rel := h.relPath
+					_ = h.tmpFile.Close()
+					h.tmpFile = nil
+					h.dirty = false
+					if _, eErr := fs.uploader.EnqueueStagedUpload(upload.StagedUploadReq{
+						DriveID:     fs.driveID,
+						DriveLetter: fs.driveLetter,
+						RelPath:     rel,
+						StagePath:   name,
+						TotalBytes:  size,
+						ModTime:     modTime,
+						UploadFn: func(ctx context.Context, stagePath string, onProgress func(int64)) error {
+							return fs.uploadStageToWebDAV(ctx, rel, stagePath, onProgress)
+						},
+						OnDone: func(success bool) {
+							fs.invalidateCache(rel)
+						},
+					}); eErr == nil {
+						fs.invalidateCache(rel)
+						return 0
+					}
+					_ = fs.uploadStageToWebDAV(context.Background(), rel, name, nil)
+					_ = os.Remove(name)
+					return 0
+				}
+			}
+			_ = fs.uploadTmp(h)
 			_ = h.tmpFile.Close()
+			h.tmpFile = nil
 			_ = os.Remove(name)
 		}
-		h.mu.Unlock()
 	}
 	return 0
 }
@@ -754,6 +895,7 @@ func (fs *WebDAVFS) Unlink(p string) int {
 	if fs.readOnly {
 		return -fuse.EROFS
 	}
+	fs.uploader.CancelByPath(fs.driveID, p)
 	resp, err := fs.doReq("DELETE", p, nil, nil)
 	if err != nil {
 		return -fuse.EIO

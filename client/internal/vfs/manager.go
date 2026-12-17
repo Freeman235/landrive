@@ -4,6 +4,8 @@ package vfs
 
 import (
 	"fmt"
+	"net"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"landrive/client/internal/applog"
 	"landrive/client/internal/config"
 	"landrive/client/internal/transport"
+	"landrive/client/internal/upload"
 	"landrive/shared/protocol"
 )
 
@@ -32,6 +35,7 @@ type mountedEntry struct {
 	driveID      string
 	protocol     string
 	driveLetter  string
+	volumePrefix string
 	host         *fuse.FileSystemHost
 	fsImpl       MountableFS
 	ldFS         *LanDriveFS
@@ -50,6 +54,7 @@ type DriveManager struct {
 	mu        sync.Mutex
 	cfg       *config.ClientConfig
 	diskCache *DiskCache
+	uploader  *upload.Manager
 	entries   map[string]*mountedEntry
 
 	OnTOFU         transport.TOFUConfirmFunc
@@ -59,12 +64,70 @@ type DriveManager struct {
 }
 
 func NewDriveManager(cfg *config.ClientConfig) *DriveManager {
-	_, _, _, _, _, diskMB := cfg.GetOptions()
+	_, _, _, _, _, diskMB, _, _ := cfg.GetOptions()
 	return &DriveManager{
 		cfg:       cfg,
 		diskCache: NewDiskCache("", diskMB),
 		entries:   make(map[string]*mountedEntry),
 	}
+}
+
+func (m *DriveManager) SetUploadManager(u *upload.Manager) {
+	m.mu.Lock()
+	m.uploader = u
+	m.mu.Unlock()
+}
+
+func sanitizeUNCComponent(s, fallback string) string {
+	s = strings.TrimSpace(s)
+	replacer := strings.NewReplacer(
+		`\`, "_", `/`, "_", `:`, "_", `*`, "_", `?`, "_",
+		`"`, "_", `<`, "_", `>`, "_", `|`, "_", ",", " ",
+	)
+	s = strings.TrimSpace(replacer.Replace(s))
+	if s == "" {
+		return fallback
+	}
+	if len([]rune(s)) > 32 {
+		s = string([]rune(s)[:32])
+	}
+	return s
+}
+
+func buildNetworkVolumePrefix(drv *config.DriveConfig, letter string, existing map[string]*mountedEntry) string {
+	server := "LanDrive"
+	switch drv.Protocol {
+	case config.ProtoLanDrive:
+		raw := strings.TrimSpace(drv.ServerAddr)
+		if raw == "" {
+			raw = strings.TrimSpace(drv.Host)
+		}
+		if h, _, err := net.SplitHostPort(raw); err == nil && h != "" {
+			server = h
+		} else if raw != "" {
+			server = raw
+		}
+	case config.ProtoSMB, config.ProtoSFTP:
+		if strings.TrimSpace(drv.Host) != "" {
+			server = strings.TrimSpace(drv.Host)
+		}
+	case config.ProtoWebDAV:
+		if u, err := url.Parse(strings.TrimSpace(drv.BaseURL)); err == nil && u.Hostname() != "" {
+			server = u.Hostname()
+		}
+	}
+	safeHost := sanitizeUNCComponent(server, "LanDrive")
+	safeShare := sanitizeUNCComponent(drv.Name, strings.TrimSuffix(letter, ":"))
+	prefix := `\` + safeHost + `\` + safeShare
+
+	// Ensure UNC VolumePrefix uniqueness across concurrently mounted drives to avoid WinFsp name collision.
+	for id, e := range existing {
+		if id != drv.ID && (e.connected || e.connecting) && strings.EqualFold(e.volumePrefix, prefix) {
+			prefix = `\` + safeHost + `\` + safeShare + "-" + strings.TrimSuffix(letter, ":")
+			break
+		}
+	}
+	return prefix
 }
 
 func (m *DriveManager) emitChanged() {
@@ -233,19 +296,26 @@ func (m *DriveManager) Connect(driveID string) error {
 	if !ok {
 		return fmt.Errorf("未找到磁盘配置 (%s)", driveID)
 	}
-	_, _, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, _ := m.cfg.GetOptions()
+	_, _, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, _, mountAsNetwork, asyncUpload := m.cfg.GetOptions()
 
 	m.mu.Lock()
 	if cur, exists := m.entries[driveID]; exists && (cur.connected || cur.connecting) {
 		m.mu.Unlock()
 		return nil
 	}
+	letter := config.NormalizeDriveLetter(drv.DriveLetter)
+	volumePrefix := ""
+	if mountAsNetwork {
+		volumePrefix = buildNetworkVolumePrefix(drv, letter, m.entries)
+	}
+	uploader := m.uploader
 	entry := &mountedEntry{
-		driveID:     driveID,
-		protocol:    drv.Protocol,
-		driveLetter: config.NormalizeDriveLetter(drv.DriveLetter),
-		connecting:  true,
-		statusText:  "正在连接...",
+		driveID:      driveID,
+		protocol:     drv.Protocol,
+		driveLetter:  letter,
+		volumePrefix: volumePrefix,
+		connecting:   true,
+		statusText:   "正在连接...",
 	}
 	m.entries[driveID] = entry
 	m.mu.Unlock()
@@ -308,18 +378,18 @@ func (m *DriveManager) Connect(driveID string) error {
 			},
 		})
 		if err == nil {
-			ldFS = NewLanDriveFS(driveID, ldSess, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache)
+			ldFS = NewLanDriveFS(driveID, entry.driveLetter, ldSess, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache, uploader, asyncUpload)
 			fsImpl = ldFS
 		}
 
 	case config.ProtoSMB:
-		fsImpl, err = NewSMBUnionFS(drv, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache)
+		fsImpl, err = NewSMBUnionFS(drv, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache, uploader, asyncUpload)
 
 	case config.ProtoSFTP:
-		fsImpl, err = NewSFTPFS(drv, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache)
+		fsImpl, err = NewSFTPFS(drv, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache, uploader, asyncUpload)
 
 	case config.ProtoWebDAV:
-		fsImpl, err = NewWebDAVFS(drv, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache)
+		fsImpl, err = NewWebDAVFS(drv, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache, uploader, asyncUpload)
 
 	default:
 		err = fmt.Errorf("不支持的协议类型: %s", drv.Protocol)
@@ -337,7 +407,7 @@ func (m *DriveManager) Connect(driveID string) error {
 		return err
 	}
 
-	host, mErr := mountFuseHost(fsImpl, entry.driveLetter, volName, fileInfoTimeoutMs)
+	host, mErr := mountFuseHost(fsImpl, entry.driveLetter, volName, volumePrefix, fileInfoTimeoutMs)
 	if mErr != nil {
 		fsImpl.CloseBackend()
 		m.mu.Lock()
@@ -365,7 +435,11 @@ func (m *DriveManager) Connect(driveID string) error {
 	entry.space = space
 	m.mu.Unlock()
 
-	applog.Info(strings.ToUpper(drv.Protocol), driveID, "成功挂载磁盘「%s」至 %s", drv.Name, entry.driveLetter)
+	if volumePrefix != "" {
+		applog.Info(strings.ToUpper(drv.Protocol), driveID, "成功挂载网络磁盘「%s」至 %s (%s)", drv.Name, entry.driveLetter, volumePrefix)
+	} else {
+		applog.Info(strings.ToUpper(drv.Protocol), driveID, "成功挂载本地磁盘「%s」至 %s", drv.Name, entry.driveLetter)
+	}
 	m.emitChanged()
 	return nil
 }
@@ -393,8 +467,12 @@ func (m *DriveManager) Disconnect(driveID string) {
 	e.connected = false
 	e.connecting = false
 	e.statusText = "未连接"
+	uploader := m.uploader
 	m.mu.Unlock()
 
+	if uploader != nil {
+		uploader.CancelAllForDrive(driveID)
+	}
 	if host != nil && wasConnected {
 		_ = host.Unmount()
 		NotifyExplorerDriveRemoved(letter)
