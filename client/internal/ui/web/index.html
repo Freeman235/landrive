@@ -710,6 +710,9 @@
             <div class="form-full">
               <label class="check-line"><input type="checkbox" id="optAsyncUpload" /> 大文件后台异步上传（资源管理器快速显示复制完成，由客户端「上传」模块后台流式推送并显示真实进度）</label>
             </div>
+            <div class="form-full">
+              <label class="check-line"><input type="checkbox" id="optWatchdog" /> 启用断网 / 挂载失效守护程序（每 8 秒巡检盘符与连接健康，断网或挂载意外失效后只要能 ping 通目标地址即自动重新挂载）</label>
+            </div>
             <div class="field form-full">
               <label>默认磁盘挂载模式（单个磁盘也可在各自设置中单独指定）</label>
               <select id="optMountMode">
@@ -766,7 +769,7 @@
             <div class="proto-badge proto-landrive" style="width:56px;height:56px;border-radius:14px;font-size:15px;">LD</div>
             <div>
               <h2 style="font-size:18px;margin-bottom:2px;">LanDrive 多协议安全网络磁盘客户端</h2>
-              <div style="color:#6b7280;font-size:13px;">版本 v2.0.10 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
+              <div style="color:#6b7280;font-size:13px;">版本 v2.0.11 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
             </div>
           </div>
           <div style="font-size:13px;line-height:1.85;color:#374151;">
@@ -1105,6 +1108,8 @@ function renderDrives() {
       toggleBtn = `<button class="btn btn-outline btn-toggle" disabled>连接中...</button>`;
     } else if (d.connected) {
       toggleBtn = `<button class="btn btn-outline btn-toggle" onclick="disconnectDrive('${d.id}')">断开</button>`;
+    } else if (d.watchdog_waiting) {
+      toggleBtn = `<button class="btn btn-outline btn-toggle" title="停止自动重连守护" onclick="disconnectDrive('${d.id}')">停止守护</button>`;
     }
 
     let rightHtml = '';
@@ -1119,6 +1124,9 @@ function renderDrives() {
       }
     } else if (d.connecting) {
       rightHtml = `<div class="status-line"><span class="dot dot-busy"></span><span>正在连接挂载...</span></div>`;
+    } else if (d.watchdog_waiting) {
+      rightHtml = `<div class="status-line"><span class="dot dot-busy"></span><span>${esc(d.status_text || '守护等待网络恢复...')}</span></div>`
+        + (d.last_error ? `<div class="err-hint" title="${esc(d.last_error)}">${esc(d.last_error)}</div>` : '');
     } else if (d.last_error) {
       rightHtml = `<div class="status-line"><span class="dot dot-err"></span><span>连接异常</span></div>
         <div class="err-hint" title="${esc(d.last_error)}">${esc(d.last_error)}</div>`;
@@ -1649,6 +1657,7 @@ async function refreshOptionsView() {
       disk_cache_mb: d.disk_cache_mb,
       mount_as_network_drive: d.mount_as_network_drive,
       async_upload_enabled: d.async_upload_enabled,
+      auto_remount_watchdog: d.auto_remount_watchdog,
     };
     state.cacheStats = d.cache_stats || {};
     state.diskCacheStats = d.disk_cache_stats || {};
@@ -1676,6 +1685,7 @@ function renderOptions() {
   document.getElementById('optMinTray').checked = o.minimize_to_tray !== false;
   document.getElementById('optMountMode').value = (o.mount_as_network_drive === false) ? 'local' : 'network';
   document.getElementById('optAsyncUpload').checked = o.async_upload_enabled !== false;
+  document.getElementById('optWatchdog').checked = o.auto_remount_watchdog !== false;
   document.getElementById('optTimeout').value = o.file_info_timeout_ms ?? 1500;
   document.getElementById('optReadAhead').value = o.read_ahead_kb ?? 256;
   document.getElementById('optCacheMB').value = o.cache_size_mb ?? 128;
@@ -1701,6 +1711,7 @@ async function saveOptions() {
     disk_cache_mb: Number(document.getElementById('optDiskCacheMB').value || 0),
     mount_as_network_drive: document.getElementById('optMountMode').value !== 'local',
     async_upload_enabled: document.getElementById('optAsyncUpload').checked,
+    auto_remount_watchdog: document.getElementById('optWatchdog').checked,
   };
   const r = await api('/api/options', { method: 'POST', body: JSON.stringify(body) });
   state.options = body;

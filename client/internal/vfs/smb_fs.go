@@ -414,6 +414,28 @@ func (fs *SMBUnionFS) ClearCache() {
 	fs.meta.Clear()
 }
 
+func (fs *SMBUnionFS) HealthCheck() error {
+	fs.connMu.RLock()
+	gen := fs.connGen
+	var probe *smbMountedShare
+	if len(fs.shares) > 0 {
+		probe = fs.shares[0]
+	}
+	fs.connMu.RUnlock()
+	if probe == nil {
+		return fmt.Errorf("SMB 共享未挂载")
+	}
+	if _, err := probe.share.Stat("."); err != nil {
+		if isSMBConnErr(err) {
+			if rErr := fs.reconnect(gen, err); rErr == nil {
+				return nil
+			}
+		}
+		return err
+	}
+	return nil
+}
+
 func (fs *SMBUnionFS) invalidatePathCache(p string) {
 	norm := normalizeCachePath(p)
 	fs.chunks.InvalidateFile(p)

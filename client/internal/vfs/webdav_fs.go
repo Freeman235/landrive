@@ -122,6 +122,30 @@ func (fs *WebDAVFS) ClearCache() {
 	fs.meta.Clear()
 }
 
+func (fs *WebDAVFS) HealthCheck() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	const body = `<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/></D:prop></D:propfind>`
+	req, err := http.NewRequestWithContext(ctx, "PROPFIND", fs.targetURL("/"), strings.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Depth", "0")
+	req.Header.Set("Content-Type", "application/xml; charset=utf-8")
+	if fs.username != "" || fs.password != "" {
+		req.SetBasicAuth(fs.username, fs.password)
+	}
+	resp, err := fs.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	if resp.StatusCode >= 200 && resp.StatusCode < 400 {
+		return nil
+	}
+	return fmt.Errorf("WebDAV 健康检查失败 HTTP %d", resp.StatusCode)
+}
+
 func (fs *WebDAVFS) CloseBackend() {
 	fs.ClearCache()
 	fs.hMu.Lock()

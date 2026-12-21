@@ -211,9 +211,9 @@ func (wc *WebConsole) auth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (wc *WebConsole) handleBootstrap(w http.ResponseWriter, r *http.Request) {
-	autoStart, minTray, fiTimeout, raKB, cacheMB, diskMB, mountNet, asyncUp := wc.cfg.GetOptions()
+	autoStart, minTray, fiTimeout, raKB, cacheMB, diskMB, mountNet, asyncUp, watchdogOn := wc.cfg.GetOptions()
 	writeJSONResp(w, http.StatusOK, map[string]interface{}{
-		"version":           "2.0.10",
+		"version":           "2.0.11",
 		"drives":            wc.mgr.ListViews(),
 		"available_letters": vfs.ListAvailableDrives(""),
 		"winfsp":            vfs.EnsureWinFspEnv(),
@@ -229,6 +229,7 @@ func (wc *WebConsole) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 			"disk_cache_mb":          diskMB,
 			"mount_as_network_drive": mountNet,
 			"async_upload_enabled":   asyncUp,
+			"auto_remount_watchdog":  watchdogOn,
 		},
 	})
 }
@@ -618,7 +619,7 @@ func (wc *WebConsole) handleLogsClear(w http.ResponseWriter, r *http.Request) {
 func (wc *WebConsole) handleOptions(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		autoStart, minTray, fiTimeout, raKB, cacheMB, diskMB, mountNet, asyncUp := wc.cfg.GetOptions()
+		autoStart, minTray, fiTimeout, raKB, cacheMB, diskMB, mountNet, asyncUp, watchdogOn := wc.cfg.GetOptions()
 		writeJSONResp(w, http.StatusOK, map[string]interface{}{
 			"auto_start":             autoStart,
 			"minimize_to_tray":       minTray,
@@ -628,26 +629,32 @@ func (wc *WebConsole) handleOptions(w http.ResponseWriter, r *http.Request) {
 			"disk_cache_mb":          diskMB,
 			"mount_as_network_drive": mountNet,
 			"async_upload_enabled":   asyncUp,
+			"auto_remount_watchdog":  watchdogOn,
 			"cache_stats":            wc.mgr.GetTotalCacheStats(),
 			"disk_cache_stats":       wc.mgr.GetDiskCacheStats(),
 			"winfsp":                 vfs.EnsureWinFspEnv(),
 		})
 	case http.MethodPost:
 		var body struct {
-			AutoStart           bool `json:"auto_start"`
-			MinimizeToTray      bool `json:"minimize_to_tray"`
-			FileInfoTimeoutMs   int  `json:"file_info_timeout_ms"`
-			ReadAheadKB         int  `json:"read_ahead_kb"`
-			CacheSizeMB         int  `json:"cache_size_mb"`
-			DiskCacheMB         int  `json:"disk_cache_mb"`
-			MountAsNetworkDrive bool `json:"mount_as_network_drive"`
-			AsyncUploadEnabled  bool `json:"async_upload_enabled"`
+			AutoStart           bool  `json:"auto_start"`
+			MinimizeToTray      bool  `json:"minimize_to_tray"`
+			FileInfoTimeoutMs   int   `json:"file_info_timeout_ms"`
+			ReadAheadKB         int   `json:"read_ahead_kb"`
+			CacheSizeMB         int   `json:"cache_size_mb"`
+			DiskCacheMB         int   `json:"disk_cache_mb"`
+			MountAsNetworkDrive bool  `json:"mount_as_network_drive"`
+			AsyncUploadEnabled  bool  `json:"async_upload_enabled"`
+			AutoRemountWatchdog *bool `json:"auto_remount_watchdog"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "invalid json"})
 			return
 		}
-		if err := wc.cfg.UpdateOptions(body.AutoStart, body.MinimizeToTray, body.FileInfoTimeoutMs, body.ReadAheadKB, body.CacheSizeMB, body.DiskCacheMB, body.MountAsNetworkDrive, body.AsyncUploadEnabled); err != nil {
+		watchdogOn := true
+		if body.AutoRemountWatchdog != nil {
+			watchdogOn = *body.AutoRemountWatchdog
+		}
+		if err := wc.cfg.UpdateOptions(body.AutoStart, body.MinimizeToTray, body.FileInfoTimeoutMs, body.ReadAheadKB, body.CacheSizeMB, body.DiskCacheMB, body.MountAsNetworkDrive, body.AsyncUploadEnabled, watchdogOn); err != nil {
 			writeJSONResp(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
 			return
 		}
@@ -657,8 +664,8 @@ func (wc *WebConsole) handleOptions(w http.ResponseWriter, r *http.Request) {
 		if !body.MountAsNetworkDrive {
 			modeStr = "本地磁盘"
 		}
-		applog.Info("OPTIONS", "", "全局选项已保存（默认挂载模式=%s，异步后台上传=%v，元数据缓存=%dms，内存读缓存=%dMB，本地SSD缓存=%dMB）",
-			modeStr, body.AsyncUploadEnabled, body.FileInfoTimeoutMs, body.CacheSizeMB, body.DiskCacheMB)
+		applog.Info("OPTIONS", "", "全局选项已保存（默认挂载模式=%s，断网挂载守护=%v，异步后台上传=%v，元数据缓存=%dms，内存读缓存=%dMB，本地SSD缓存=%dMB）",
+			modeStr, watchdogOn, body.AsyncUploadEnabled, body.FileInfoTimeoutMs, body.CacheSizeMB, body.DiskCacheMB)
 		writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "disk_cache_stats": wc.mgr.GetDiskCacheStats()})
 	default:
 		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})

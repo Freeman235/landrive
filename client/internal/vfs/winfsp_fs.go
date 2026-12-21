@@ -106,6 +106,20 @@ func (fs *LanDriveFS) ClearCache() {
 	fs.meta.Clear()
 }
 
+func (fs *LanDriveFS) HealthCheck() error {
+	sess := fs.getSession()
+	if sess == nil || sess.IsClosed() {
+		return fmt.Errorf("LanDrive 会话已断开")
+	}
+	var resp protocol.HeartbeatResp
+	if err := sess.CallJSON(protocol.OpHeartbeat, protocol.HeartbeatReq{
+		ClientTimeUnixMs: time.Now().UnixMilli(),
+	}, &resp); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (fs *LanDriveFS) CloseBackend() {
 	fs.ClearCache()
 	sess := fs.getSession()

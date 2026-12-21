@@ -170,6 +170,14 @@ func (fs *SFTPFS) ClearCache() {
 	fs.meta.Clear()
 }
 
+func (fs *SFTPFS) HealthCheck() error {
+	if fs.client == nil {
+		return fmt.Errorf("SFTP 客户端未连接")
+	}
+	_, err := fs.client.Stat(fs.basePath)
+	return err
+}
+
 func (fs *SFTPFS) invalidatePathCache(p string) {
 	norm := normalizeCachePath(p)
 	fs.chunks.InvalidateFile(p)

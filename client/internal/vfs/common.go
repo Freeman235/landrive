@@ -27,6 +27,7 @@ type MountableFS interface {
 	GetSpaceInfo() SpaceInfo
 	GetCacheStats() CacheStats
 	ClearCache()
+	HealthCheck() error
 	CloseBackend()
 }
 
@@ -126,7 +127,8 @@ func (r *ReadAheadBuf) Read(dst []byte, offset int64, fetchFn func(buf []byte, o
 // mountFuseHost mounts any MountableFS on driveLetter and waits for the real WinFsp Init() signal before returning.
 // When volumePrefix is non-empty (e.g. `\192.168.5.173\绿联NAS`), WinFsp registers the mount as a Windows Network Drive
 // (\Device\WinFsp.Net / DRIVE_REMOTE) so Windows Search Indexer, Defender, and Explorer stop background-scanning it.
-func mountFuseHost(fsImpl MountableFS, driveLetter, volName, volumePrefix string, fileInfoTimeoutMs int) (*fuse.FileSystemHost, error) {
+// If onUnexpectedExit is provided, it is invoked when host.Mount returns after successful initialization.
+func mountFuseHost(fsImpl MountableFS, driveLetter, volName, volumePrefix string, fileInfoTimeoutMs int, onUnexpectedExit func()) (*fuse.FileSystemHost, error) {
 	st := EnsureWinFspEnv()
 	if !st.Installed {
 		return nil, fmt.Errorf("未检测到 WinFsp 驱动，请先安装或修复 WinFsp")
@@ -164,10 +166,23 @@ func mountFuseHost(fsImpl MountableFS, driveLetter, volName, volumePrefix string
 	}
 
 	mountErrCh := make(chan error, 1)
+	var initializedMu sync.Mutex
+	initialized := false
 	go func() {
 		ok := host.Mount(driveLetter, mountOpts)
-		if !ok {
-			mountErrCh <- fmt.Errorf("WinFsp 挂载盘符 %s 失败（请检查 WinFsp 服务状态或盘符是否冲突）", driveLetter)
+		initializedMu.Lock()
+		wasInit := initialized
+		initializedMu.Unlock()
+		if !wasInit {
+			if !ok {
+				mountErrCh <- fmt.Errorf("WinFsp 挂载盘符 %s 失败（请检查 WinFsp 服务状态或盘符是否冲突）", driveLetter)
+			} else {
+				mountErrCh <- fmt.Errorf("WinFsp 挂载盘符 %s 提前退出", driveLetter)
+			}
+			return
+		}
+		if onUnexpectedExit != nil {
+			onUnexpectedExit()
 		}
 	}()
 
@@ -175,6 +190,9 @@ func mountFuseHost(fsImpl MountableFS, driveLetter, volName, volumePrefix string
 	case mErr := <-mountErrCh:
 		return nil, mErr
 	case <-fsImpl.ReadyChan():
+		initializedMu.Lock()
+		initialized = true
+		initializedMu.Unlock()
 		// Wait until the kernel DosDevice symlink is genuinely reachable before broadcasting to Explorer.
 		rootPath := driveLetter + `\`
 		deadline := time.Now().Add(3 * time.Second)

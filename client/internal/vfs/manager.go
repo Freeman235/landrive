@@ -29,34 +29,41 @@ type DriveRuntimeView struct {
 	AccessLevel        string    `json:"access_level,omitempty"`
 	FingerprintPretty  string    `json:"fingerprint_pretty,omitempty"`
 	EffectiveMountMode string    `json:"effective_mount_mode"` // "network" | "local"
+	WatchdogWaiting    bool      `json:"watchdog_waiting,omitempty"`
 	Space              SpaceInfo `json:"space"`
 }
 
 type mountedEntry struct {
-	driveID      string
-	protocol     string
-	driveLetter  string
-	volumePrefix string
-	host         *fuse.FileSystemHost
-	fsImpl       MountableFS
-	ldFS         *LanDriveFS
-	ldSess       *transport.Session
-	connecting   bool
-	connected    bool
-	statusText   string
-	lastError    string
-	space        SpaceInfo
-	reconnecting bool
-	stopReconnCh chan struct{}
+	driveID          string
+	protocol         string
+	driveLetter      string
+	volumePrefix     string
+	host             *fuse.FileSystemHost
+	fsImpl           MountableFS
+	ldFS             *LanDriveFS
+	ldSess           *transport.Session
+	connecting       bool
+	connected        bool
+	desiredConnected bool
+	watchdogWaiting  bool
+	watchdogPaused   bool
+	unhealthyCount   int
+	statusText       string
+	lastError        string
+	space            SpaceInfo
+	reconnecting     bool
+	stopReconnCh     chan struct{}
 }
 
 // DriveManager manages concurrent multi-protocol mounts (LanDrive, SMB Union, SFTP, WebDAV).
 type DriveManager struct {
-	mu        sync.Mutex
-	cfg       *config.ClientConfig
-	diskCache *DiskCache
-	uploader  *upload.Manager
-	entries   map[string]*mountedEntry
+	mu             sync.Mutex
+	cfg            *config.ClientConfig
+	diskCache      *DiskCache
+	uploader       *upload.Manager
+	entries        map[string]*mountedEntry
+	stopWatchdogCh chan struct{}
+	stopWatchOnce  sync.Once
 
 	OnTOFU         transport.TOFUConfirmFunc
 	OnFPMismatch   transport.FingerprintMismatchFunc
@@ -65,12 +72,23 @@ type DriveManager struct {
 }
 
 func NewDriveManager(cfg *config.ClientConfig) *DriveManager {
-	_, _, _, _, _, diskMB, _, _ := cfg.GetOptions()
-	return &DriveManager{
-		cfg:       cfg,
-		diskCache: NewDiskCache("", diskMB),
-		entries:   make(map[string]*mountedEntry),
+	_, _, _, _, _, diskMB, _, _, _ := cfg.GetOptions()
+	m := &DriveManager{
+		cfg:            cfg,
+		diskCache:      NewDiskCache("", diskMB),
+		entries:        make(map[string]*mountedEntry),
+		stopWatchdogCh: make(chan struct{}),
 	}
+	go m.watchdogLoop()
+	return m
+}
+
+func (m *DriveManager) StopWatchdog() {
+	m.stopWatchOnce.Do(func() {
+		if m.stopWatchdogCh != nil {
+			close(m.stopWatchdogCh)
+		}
+	})
 }
 
 func (m *DriveManager) SetUploadManager(u *upload.Manager) {
@@ -150,7 +168,7 @@ func (m *DriveManager) emitChanged() {
 
 func (m *DriveManager) ListViews() []DriveRuntimeView {
 	drives := m.cfg.ListDrives()
-	_, _, _, _, _, _, globalMountNet, _ := m.cfg.GetOptions()
+	_, _, _, _, _, _, globalMountNet, _, _ := m.cfg.GetOptions()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -169,6 +187,7 @@ func (m *DriveManager) ListViews() []DriveRuntimeView {
 		if e, ok := m.entries[d.ID]; ok {
 			v.Connected = e.connected
 			v.Connecting = e.connecting
+			v.WatchdogWaiting = e.watchdogWaiting && e.desiredConnected && !e.connected && !e.connecting && !e.watchdogPaused
 			v.StatusText = e.statusText
 			v.LastError = e.lastError
 			v.Space = e.space
@@ -253,7 +272,7 @@ func (m *DriveManager) DisconnectAll() {
 	m.mu.Lock()
 	ids := make([]string, 0, len(m.entries))
 	for id, e := range m.entries {
-		if e.connected || e.connecting {
+		if e.connected || e.connecting || e.desiredConnected {
 			ids = append(ids, id)
 		}
 	}
@@ -321,10 +340,12 @@ func (m *DriveManager) Connect(driveID string) error {
 	if !ok {
 		return fmt.Errorf("未找到磁盘配置 (%s)", driveID)
 	}
-	_, _, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, _, mountAsNetwork, asyncUpload := m.cfg.GetOptions()
+	_, _, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, _, mountAsNetwork, asyncUpload, watchdogEnabled := m.cfg.GetOptions()
 
 	m.mu.Lock()
 	if cur, exists := m.entries[driveID]; exists && (cur.connected || cur.connecting) {
+		cur.desiredConnected = true
+		cur.watchdogPaused = false
 		m.mu.Unlock()
 		return nil
 	}
@@ -335,12 +356,16 @@ func (m *DriveManager) Connect(driveID string) error {
 	}
 	uploader := m.uploader
 	entry := &mountedEntry{
-		driveID:      driveID,
-		protocol:     drv.Protocol,
-		driveLetter:  letter,
-		volumePrefix: volumePrefix,
-		connecting:   true,
-		statusText:   "正在连接...",
+		driveID:          driveID,
+		protocol:         drv.Protocol,
+		driveLetter:      letter,
+		volumePrefix:     volumePrefix,
+		connecting:       true,
+		desiredConnected: true,
+		watchdogWaiting:  false,
+		watchdogPaused:   false,
+		unhealthyCount:   0,
+		statusText:       "正在连接...",
 	}
 	m.entries[driveID] = entry
 	m.mu.Unlock()
@@ -421,25 +446,46 @@ func (m *DriveManager) Connect(driveID string) error {
 	}
 
 	if err != nil {
+		permAuthErr := isPermanentAuthOrCertError(err)
 		m.mu.Lock()
 		entry.connecting = false
 		entry.connected = false
-		entry.statusText = "连接失败"
 		entry.lastError = err.Error()
+		if permAuthErr {
+			entry.watchdogPaused = true
+			entry.watchdogWaiting = false
+			entry.statusText = "认证或配置失败"
+		} else if watchdogEnabled && entry.desiredConnected {
+			entry.watchdogWaiting = true
+			entry.statusText = "连接失败，守护等待连通..."
+		} else {
+			entry.statusText = "连接失败"
+		}
 		m.mu.Unlock()
-		applog.Error(strings.ToUpper(drv.Protocol), driveID, "连接磁盘「%s」失败: %v", drv.Name, err)
+		if permAuthErr {
+			applog.Error(strings.ToUpper(drv.Protocol), driveID, "连接磁盘「%s」认证/证书校验失败，守护程序已暂停该盘自动重连: %v", drv.Name, err)
+		} else {
+			applog.Error(strings.ToUpper(drv.Protocol), driveID, "连接磁盘「%s」失败: %v", drv.Name, err)
+		}
 		m.emitChanged()
 		return err
 	}
 
-	host, mErr := mountFuseHost(fsImpl, entry.driveLetter, volName, volumePrefix, fileInfoTimeoutMs)
+	host, mErr := mountFuseHost(fsImpl, entry.driveLetter, volName, volumePrefix, fileInfoTimeoutMs, func() {
+		m.handleUnexpectedMountExit(driveID, entry)
+	})
 	if mErr != nil {
 		fsImpl.CloseBackend()
 		m.mu.Lock()
 		entry.connecting = false
 		entry.connected = false
-		entry.statusText = "挂载失败"
 		entry.lastError = mErr.Error()
+		if watchdogEnabled && entry.desiredConnected {
+			entry.watchdogWaiting = true
+			entry.statusText = "挂载失败，守护等待重试..."
+		} else {
+			entry.statusText = "挂载失败"
+		}
 		m.mu.Unlock()
 		applog.Error("WINFSP", driveID, "挂载磁盘「%s」到 %s 失败: %v", drv.Name, entry.driveLetter, mErr)
 		m.emitChanged()
@@ -455,6 +501,9 @@ func (m *DriveManager) Connect(driveID string) error {
 	entry.ldSess = ldSess
 	entry.connecting = false
 	entry.connected = true
+	entry.watchdogWaiting = false
+	entry.watchdogPaused = false
+	entry.unhealthyCount = 0
 	entry.statusText = "已连接"
 	entry.lastError = ""
 	entry.space = space
@@ -491,7 +540,12 @@ func (m *DriveManager) Disconnect(driveID string) {
 	e.ldSess = nil
 	e.connected = false
 	e.connecting = false
+	e.desiredConnected = false
+	e.watchdogWaiting = false
+	e.watchdogPaused = false
+	e.unhealthyCount = 0
 	e.statusText = "未连接"
+	e.lastError = ""
 	uploader := m.uploader
 	m.mu.Unlock()
 

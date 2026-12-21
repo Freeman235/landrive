@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"landrive/client/internal/config"
 	"landrive/client/internal/upload"
 )
 
@@ -435,5 +436,36 @@ func TestRenamePendingAtomicRfpartUpload(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatalf("timed out waiting for OnDone")
+	}
+}
+
+func TestWatchdogEndpointAndAuthClassification(t *testing.T) {
+	cases := []struct {
+		drv      config.DriveConfig
+		wantHost string
+		wantPort int
+	}{
+		{config.DriveConfig{Protocol: config.ProtoLanDrive, ServerAddr: "172.16.29.146:9443"}, "172.16.29.146", 9443},
+		{config.DriveConfig{Protocol: config.ProtoLanDrive, ServerAddr: "172.16.29.146"}, "172.16.29.146", 9443},
+		{config.DriveConfig{Protocol: config.ProtoSMB, Host: "192.168.5.173"}, "192.168.5.173", 445},
+		{config.DriveConfig{Protocol: config.ProtoSFTP, Host: "10.0.0.8", Port: 2222}, "10.0.0.8", 2222},
+		{config.DriveConfig{Protocol: config.ProtoWebDAV, BaseURL: "https://nas.local:5006/dav"}, "nas.local", 5006},
+		{config.DriveConfig{Protocol: config.ProtoWebDAV, BaseURL: "http://nas.local/dav"}, "nas.local", 80},
+	}
+	for _, tc := range cases {
+		h, p := extractDriveEndpoint(&tc.drv)
+		if h != tc.wantHost || p != tc.wantPort {
+			t.Fatalf("extractDriveEndpoint(%+v) = (%q, %d), want (%q, %d)", tc.drv, h, p, tc.wantHost, tc.wantPort)
+		}
+	}
+
+	if !isPermanentAuthOrCertError(errors.New("SMB 认证失败: logon failure")) {
+		t.Fatalf("expected auth failure to pause watchdog")
+	}
+	if isPermanentAuthOrCertError(errors.New("dial tcp 192.168.5.173:445: i/o timeout")) {
+		t.Fatalf("expected transient network timeout NOT to pause watchdog")
+	}
+	if !pingHostICMP("127.0.0.1", time.Second) {
+		t.Fatalf("expected localhost ICMP ping to succeed")
 	}
 }
