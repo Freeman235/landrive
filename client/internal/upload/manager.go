@@ -205,6 +205,22 @@ func (m *Manager) LookupPending(driveID, relPath string) (PendingFile, bool) {
 	return *p, true
 }
 
+// UpdatePendingModTime records a caller-requested modification timestamp (e.g. from CopyFileEx SetFileTime)
+// on a pending background upload so Getattr/Readdir immediately reflect it and remote upload preserves it.
+func (m *Manager) UpdatePendingModTime(driveID, relPath string, mtime time.Time) bool {
+	if m == nil || mtime.IsZero() {
+		return false
+	}
+	key := pendingKey(driveID, relPath)
+	m.mu.Lock()
+	p, ok := m.pending[key]
+	if ok && p != nil {
+		p.ModTime = mtime
+	}
+	m.mu.Unlock()
+	return ok && p != nil
+}
+
 // ListPendingInDir returns all queued/uploading files whose immediate parent directory is dirPath.
 func (m *Manager) ListPendingInDir(driveID, dirPath string) []PendingFile {
 	if m == nil {

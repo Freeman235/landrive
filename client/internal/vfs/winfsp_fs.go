@@ -26,10 +26,12 @@ type localHandle struct {
 	dirty    atomic.Bool
 	revoked  atomic.Bool
 
-	stageMu       sync.Mutex
-	stageFile     *os.File
-	stagePath     string
-	stageReadOnly bool
+	stageMu        sync.Mutex
+	stageFile      *os.File
+	stagePath      string
+	stageReadOnly  bool
+	stageCommitted bool
+	stageMtime     time.Time
 
 	verMu  sync.RWMutex
 	ver    FileVersion
@@ -260,6 +262,58 @@ func (fs *LanDriveFS) Statfs(path string, stat *fuse.Statfs_t) int {
 	return 0
 }
 
+func (fs *LanDriveFS) lookupActiveStage(p string) (size int64, modTime time.Time, ok bool) {
+	target := normalizeCachePath(p)
+	fs.hMu.RLock()
+	handles := make([]*localHandle, 0, len(fs.byFH))
+	for _, lh := range fs.byFH {
+		handles = append(handles, lh)
+	}
+	fs.hMu.RUnlock()
+
+	for _, lh := range handles {
+		lh.stageMu.Lock()
+		if lh.stageFile != nil && !lh.stageReadOnly && !lh.stageCommitted && normalizeCachePath(lh.relPath) == target {
+			fi, err := lh.stageFile.Stat()
+			mt := lh.stageMtime
+			lh.stageMu.Unlock()
+			if err == nil {
+				if mt.IsZero() {
+					mt = fi.ModTime()
+				}
+				return fi.Size(), mt, true
+			}
+			continue
+		}
+		lh.stageMu.Unlock()
+	}
+	return 0, time.Time{}, false
+}
+
+func (fs *LanDriveFS) setActiveStageModTime(p string, mtime time.Time) bool {
+	if mtime.IsZero() {
+		return false
+	}
+	target := normalizeCachePath(p)
+	fs.hMu.RLock()
+	handles := make([]*localHandle, 0, len(fs.byFH))
+	for _, lh := range fs.byFH {
+		handles = append(handles, lh)
+	}
+	fs.hMu.RUnlock()
+
+	updated := false
+	for _, lh := range handles {
+		lh.stageMu.Lock()
+		if lh.stageFile != nil && !lh.stageReadOnly && !lh.stageCommitted && normalizeCachePath(lh.relPath) == target {
+			lh.stageMtime = mtime
+			updated = true
+		}
+		lh.stageMu.Unlock()
+	}
+	return updated
+}
+
 func (fs *LanDriveFS) Getattr(path string, stat *fuse.Stat_t, fh uint64) int {
 	sess := fs.getSession()
 	if sess == nil || sess.IsClosed() {
@@ -277,9 +331,13 @@ func (fs *LanDriveFS) Getattr(path string, stat *fuse.Stat_t, fh uint64) int {
 			lh.stageMu.Lock()
 			if lh.stageFile != nil {
 				fi, sErr := lh.stageFile.Stat()
+				mt := lh.stageMtime
 				lh.stageMu.Unlock()
 				if sErr == nil {
-					fillPosixStat(stat, false, fi.Size(), fi.ModTime(), readOnlyShare)
+					if mt.IsZero() {
+						mt = fi.ModTime()
+					}
+					fillPosixStat(stat, false, fi.Size(), mt, readOnlyShare)
 					return 0
 				}
 			} else {
@@ -290,6 +348,11 @@ func (fs *LanDriveFS) Getattr(path string, stat *fuse.Stat_t, fh uint64) int {
 				bypassCache = true
 			}
 		}
+	}
+
+	if sz, mt, active := fs.lookupActiveStage(path); active {
+		fillPosixStat(stat, false, sz, mt, readOnlyShare)
+		return 0
 	}
 
 	if pend, ok := fs.uploader.LookupPending(fs.driveID, path); ok {
@@ -611,7 +674,46 @@ func (fs *LanDriveFS) Read(path string, buff []byte, ofst int64, fh uint64) int 
 		}
 		return n
 	}
+	stageCommitted := lh.stageCommitted
 	lh.stageMu.Unlock()
+	if stageCommitted {
+		if pend, ok := fs.uploader.LookupPending(fs.driveID, lh.relPath); ok {
+			if sf, sErr := os.Open(pend.StagePath); sErr == nil {
+				n, rErr := sf.ReadAt(buff, ofst)
+				_ = sf.Close()
+				if rErr != nil && rErr != io.EOF {
+					return -fuse.EIO
+				}
+				return n
+			}
+		}
+		if lh.remoteID == 0 {
+			return fs.chunks.Read(lh.relPath, lh.getVer(), buff, ofst, &lh.cursor, func(dst []byte, off int64) (int, int) {
+				var oResp protocol.OpenCreateResp
+				if err := sess.CallJSON(protocol.OpOpenCreate, protocol.OpenCreateReq{
+					RelPath:             lh.relPath,
+					DesiredAccess:       protocol.AccessGenericRead,
+					ShareMode:           protocol.ShareRead | protocol.ShareWrite | protocol.ShareDelete,
+					CreationDisposition: protocol.OpenExisting,
+				}, &oResp); err != nil {
+					return 0, -fuse.EIO
+				}
+				if oResp.Code != protocol.ErrOK {
+					return 0, mapProtoErr(oResp.Code)
+				}
+				n, code, err := sess.ReadAt(oResp.HandleID, dst, off)
+				var cResp protocol.CloseResp
+				_ = sess.CallJSON(protocol.OpClose, protocol.CloseReq{HandleID: oResp.HandleID}, &cResp)
+				if err != nil {
+					return 0, -fuse.EIO
+				}
+				if code != protocol.ErrOK {
+					return 0, mapProtoErr(code)
+				}
+				return n, 0
+			})
+		}
+	}
 
 	return fs.chunks.Read(lh.relPath, lh.getVer(), buff, ofst, &lh.cursor, func(dst []byte, off int64) (int, int) {
 		n, code, err := sess.ReadAt(lh.remoteID, dst, off)
@@ -668,10 +770,10 @@ func (fs *LanDriveFS) Flush(path string, fh uint64) int {
 		return rc
 	}
 	lh.stageMu.Lock()
-	isStaged := lh.stageFile != nil
+	isStaged := lh.stageFile != nil || lh.stageCommitted
 	lh.stageMu.Unlock()
 	if isStaged {
-		return 0
+		return fs.commitStageHandle(lh)
 	}
 	// Only call remote FlushFileBuffers when writes or truncates actually occurred on this handle.
 	if (lh.flags&fuse.O_ACCMODE) == fuse.O_RDONLY || !lh.dirty.Swap(false) {
@@ -685,10 +787,28 @@ func (fs *LanDriveFS) Flush(path string, fh uint64) int {
 }
 
 func (fs *LanDriveFS) Fsync(path string, datasync bool, fh uint64) int {
+	lh, rc := fs.lookupFH(fh)
+	if rc != 0 {
+		return rc
+	}
+	lh.stageMu.Lock()
+	sf := lh.stageFile
+	ro := lh.stageReadOnly
+	committed := lh.stageCommitted
+	lh.stageMu.Unlock()
+	if sf != nil {
+		if !ro {
+			_ = sf.Sync()
+		}
+		return 0
+	}
+	if committed {
+		return 0
+	}
 	return fs.Flush(path, fh)
 }
 
-func (fs *LanDriveFS) uploadStageToServer(ctx context.Context, relPath, stagePath string, onProgress func(written int64)) error {
+func (fs *LanDriveFS) uploadStageToServer(ctx context.Context, relPath, stagePath string, desiredMtime time.Time, onProgress func(written int64)) error {
 	sess := fs.getSession()
 	if sess == nil || sess.IsClosed() {
 		return fmt.Errorf("LanDrive 连接已断开")
@@ -763,7 +883,89 @@ func (fs *LanDriveFS) uploadStageToServer(ctx context.Context, relPath, stagePat
 	var fr protocol.FlushResp
 	_ = sess.CallJSON(protocol.OpFlush, protocol.FlushReq{HandleID: remoteID}, &fr)
 	closeRemote()
+	if pend, ok := fs.uploader.LookupPending(fs.driveID, relPath); ok && !pend.ModTime.IsZero() {
+		desiredMtime = pend.ModTime
+	}
+	if !desiredMtime.IsZero() {
+		mtNs := desiredMtime.UnixNano()
+		var stResp protocol.SetTimesResp
+		_ = sess.CallJSON(protocol.OpSetTimes, protocol.SetTimesReq{
+			RelPath:      relPath,
+			AccessTimeNs: mtNs,
+			ModifyTimeNs: mtNs,
+		}, &stResp)
+	}
 	return nil
+}
+
+func (fs *LanDriveFS) commitStageHandle(lh *localHandle) int {
+	lh.stageMu.Lock()
+	if lh.stageFile == nil || lh.stageReadOnly || lh.stageCommitted {
+		lh.stageMu.Unlock()
+		return 0
+	}
+	sf := lh.stageFile
+	sp := lh.stagePath
+	rel := lh.relPath
+	desiredMtime := lh.stageMtime
+	lh.stageFile = nil
+	lh.stageCommitted = true
+	lh.stageMu.Unlock()
+
+	fi, statErr := sf.Stat()
+	_ = sf.Close()
+	var size int64
+	modTime := desiredMtime
+	if statErr == nil && fi != nil {
+		size = fi.Size()
+		if modTime.IsZero() {
+			modTime = fi.ModTime()
+		}
+	}
+	if size <= 0 {
+		_ = os.Remove(sp)
+		if !desiredMtime.IsZero() {
+			if sess := fs.getSession(); sess != nil && !sess.IsClosed() {
+				mtNs := desiredMtime.UnixNano()
+				var stResp protocol.SetTimesResp
+				_ = sess.CallJSON(protocol.OpSetTimes, protocol.SetTimesReq{
+					RelPath:      rel,
+					AccessTimeNs: mtNs,
+					ModifyTimeNs: mtNs,
+				}, &stResp)
+			}
+		}
+		fs.invalidatePathCache(rel)
+		return 0
+	}
+	if size > AsyncUploadThresholdBytes && fs.asyncUpload && fs.uploader != nil {
+		_, err := fs.uploader.EnqueueStagedUpload(upload.StagedUploadReq{
+			DriveID:     fs.driveID,
+			DriveLetter: fs.driveLetter,
+			RelPath:     rel,
+			StagePath:   sp,
+			TotalBytes:  size,
+			ModTime:     modTime,
+			UploadFn: func(ctx context.Context, stagePath string, onProgress func(int64)) error {
+				return fs.uploadStageToServer(ctx, rel, stagePath, desiredMtime, onProgress)
+			},
+			OnDone: func(success bool) {
+				fs.invalidatePathCache(rel)
+			},
+		})
+		if err == nil {
+			fs.invalidatePathCache(rel)
+			return 0
+		}
+	}
+	// Small files (<= 256 KB) or fallback: flush synchronously before CloseHandle returns.
+	err := fs.uploadStageToServer(context.Background(), rel, sp, desiredMtime, nil)
+	_ = os.Remove(sp)
+	fs.invalidatePathCache(rel)
+	if err != nil {
+		return -fuse.EIO
+	}
+	return 0
 }
 
 func (fs *LanDriveFS) Release(path string, fh uint64) int {
@@ -780,56 +982,19 @@ func (fs *LanDriveFS) Release(path string, fh uint64) int {
 		return 0
 	}
 
+	fs.commitStageHandle(lh)
+
 	lh.stageMu.Lock()
 	sf := lh.stageFile
-	sp := lh.stagePath
-	ro := lh.stageReadOnly
+	committed := lh.stageCommitted
 	lh.stageFile = nil
 	lh.stageMu.Unlock()
 
 	if sf != nil {
-		if ro {
-			_ = sf.Close()
-			return 0
-		}
-		fi, statErr := sf.Stat()
 		_ = sf.Close()
-		var size int64
-		var modTime time.Time
-		if statErr == nil && fi != nil {
-			size = fi.Size()
-			modTime = fi.ModTime()
-		}
-		if size <= 0 {
-			_ = os.Remove(sp)
-			fs.invalidatePathCache(lh.relPath)
-			return 0
-		}
-		if size > AsyncUploadThresholdBytes && fs.asyncUpload && fs.uploader != nil {
-			rel := lh.relPath
-			_, err := fs.uploader.EnqueueStagedUpload(upload.StagedUploadReq{
-				DriveID:     fs.driveID,
-				DriveLetter: fs.driveLetter,
-				RelPath:     rel,
-				StagePath:   sp,
-				TotalBytes:  size,
-				ModTime:     modTime,
-				UploadFn: func(ctx context.Context, stagePath string, onProgress func(int64)) error {
-					return fs.uploadStageToServer(ctx, rel, stagePath, onProgress)
-				},
-				OnDone: func(success bool) {
-					fs.invalidatePathCache(rel)
-				},
-			})
-			if err == nil {
-				fs.invalidatePathCache(rel)
-				return 0
-			}
-		}
-		// Small files (<= 256 KB) or fallback: flush synchronously before closing.
-		_ = fs.uploadStageToServer(context.Background(), lh.relPath, sp, nil)
-		_ = os.Remove(sp)
-		fs.invalidatePathCache(lh.relPath)
+		return 0
+	}
+	if committed {
 		return 0
 	}
 
@@ -932,6 +1097,9 @@ func (fs *LanDriveFS) Utimens(path string, tmsp []fuse.Timespec) int {
 		}
 		if tmsp[1].Sec > 0 {
 			mtimeNs = tmsp[1].Sec*1e9 + tmsp[1].Nsec
+			mt := time.Unix(0, mtimeNs)
+			fs.setActiveStageModTime(path, mt)
+			fs.uploader.UpdatePendingModTime(fs.driveID, path, mt)
 		}
 	}
 	var resp protocol.SetTimesResp

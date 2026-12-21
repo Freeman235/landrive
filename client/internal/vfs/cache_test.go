@@ -293,3 +293,62 @@ func TestMountModeResolution(t *testing.T) {
 		t.Fatalf("expected explicit drive mode=network to override global=local")
 	}
 }
+
+func TestPendingModTimePreservationDuringBackgroundUpload(t *testing.T) {
+	mgr := upload.NewManager()
+
+	sf, sp, err := CreateStageFile("mtime-test")
+	if err != nil {
+		t.Fatalf("CreateStageFile failed: %v", err)
+	}
+	payload := make([]byte, 300*1024)
+	if _, err := sf.Write(payload); err != nil {
+		t.Fatalf("write stage failed: %v", err)
+	}
+	_ = sf.Close()
+
+	origMtime := time.Date(2025, 6, 15, 10, 30, 0, 0, time.UTC)
+	updatedMtime := time.Date(2026, 3, 20, 8, 15, 42, 0, time.UTC)
+
+	gate := make(chan struct{})
+	done := make(chan time.Time, 1)
+
+	_, err = mgr.EnqueueStagedUpload(upload.StagedUploadReq{
+		DriveID:     "drv-nas",
+		DriveLetter: "U:",
+		RelPath:     "/Clash/hy2-home.yaml",
+		StagePath:   sp,
+		TotalBytes:  int64(len(payload)),
+		ModTime:     origMtime,
+		UploadFn: func(ctx context.Context, stagePath string, onProgress func(int64)) error {
+			<-gate
+			if pend, ok := mgr.LookupPending("drv-nas", "/Clash/hy2-home.yaml"); ok {
+				done <- pend.ModTime
+			} else {
+				done <- time.Time{}
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("EnqueueStagedUpload failed: %v", err)
+	}
+
+	if !mgr.UpdatePendingModTime("drv-nas", "/clash/HY2-HOME.YAML", updatedMtime) {
+		t.Fatalf("expected UpdatePendingModTime to match case-insensitively")
+	}
+	pend, ok := mgr.LookupPending("drv-nas", "/Clash/hy2-home.yaml")
+	if !ok || !pend.ModTime.Equal(updatedMtime) {
+		t.Fatalf("expected updated mtime %v, got ok=%v mtime=%v", updatedMtime, ok, pend.ModTime)
+	}
+
+	close(gate)
+	select {
+	case gotMtime := <-done:
+		if !gotMtime.Equal(updatedMtime) {
+			t.Fatalf("expected upload worker to observe updated mtime %v, got %v", updatedMtime, gotMtime)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for upload worker")
+	}
+}

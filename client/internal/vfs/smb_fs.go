@@ -29,18 +29,20 @@ type smbMountedShare struct {
 }
 
 type smbHandle struct {
-	mu            sync.Mutex
-	ms            *smbMountedShare
-	file          *smb2.File
-	stageFile     *os.File
-	stagePath     string
-	stageReadOnly bool
-	alias         string
-	relPath       string
-	fullPath      string
-	osFlags       int
-	dirty         bool
-	unlinked      bool
+	mu             sync.Mutex
+	ms             *smbMountedShare
+	file           *smb2.File
+	stageFile      *os.File
+	stagePath      string
+	stageReadOnly  bool
+	stageCommitted bool
+	stageMtime     time.Time
+	alias          string
+	relPath        string
+	fullPath       string
+	osFlags        int
+	dirty          bool
+	unlinked       bool
 
 	verMu  sync.RWMutex
 	ver    FileVersion
@@ -307,6 +309,14 @@ func (fs *SMBUnionFS) closeHandlesForPath(p string, markUnlinked bool) []*smbHan
 			h.closeFileLocked()
 			if markUnlinked {
 				h.unlinked = true
+				if h.stageFile != nil && !h.stageReadOnly && !h.stageCommitted {
+					_ = h.stageFile.Close()
+					h.stageFile = nil
+					h.stageCommitted = true
+					if h.stagePath != "" {
+						_ = os.Remove(h.stagePath)
+					}
+				}
 			}
 			matched = append(matched, h)
 		}
@@ -425,6 +435,58 @@ func (fs *SMBUnionFS) Statfs(p string, stat *fuse.Statfs_t) int {
 	return 0
 }
 
+func (fs *SMBUnionFS) lookupActiveStage(p string) (size int64, modTime time.Time, ok bool) {
+	target := normalizeCachePath(p)
+	fs.hMu.RLock()
+	handles := make([]*smbHandle, 0, len(fs.byFH))
+	for _, h := range fs.byFH {
+		handles = append(handles, h)
+	}
+	fs.hMu.RUnlock()
+
+	for _, h := range handles {
+		h.mu.Lock()
+		if h.stageFile != nil && !h.stageReadOnly && !h.stageCommitted && !h.unlinked && normalizeCachePath(h.fullPath) == target {
+			fi, err := h.stageFile.Stat()
+			mt := h.stageMtime
+			h.mu.Unlock()
+			if err == nil {
+				if mt.IsZero() {
+					mt = fi.ModTime()
+				}
+				return fi.Size(), mt, true
+			}
+			continue
+		}
+		h.mu.Unlock()
+	}
+	return 0, time.Time{}, false
+}
+
+func (fs *SMBUnionFS) setActiveStageModTime(p string, mtime time.Time) bool {
+	if mtime.IsZero() {
+		return false
+	}
+	target := normalizeCachePath(p)
+	fs.hMu.RLock()
+	handles := make([]*smbHandle, 0, len(fs.byFH))
+	for _, h := range fs.byFH {
+		handles = append(handles, h)
+	}
+	fs.hMu.RUnlock()
+
+	updated := false
+	for _, h := range handles {
+		h.mu.Lock()
+		if h.stageFile != nil && !h.stageReadOnly && !h.stageCommitted && !h.unlinked && normalizeCachePath(h.fullPath) == target {
+			h.stageMtime = mtime
+			updated = true
+		}
+		h.mu.Unlock()
+	}
+	return updated
+}
+
 func (fs *SMBUnionFS) Getattr(p string, stat *fuse.Stat_t, fh uint64) int {
 	bypassCache := false
 	if fh != ^uint64(0) && fh != 0 {
@@ -435,9 +497,13 @@ func (fs *SMBUnionFS) Getattr(p string, stat *fuse.Stat_t, fh uint64) int {
 			h.mu.Lock()
 			if h.stageFile != nil {
 				fi, err := h.stageFile.Stat()
+				mt := h.stageMtime
 				h.mu.Unlock()
 				if err == nil {
-					fillPosixStat(stat, false, fi.Size(), fi.ModTime(), fs.readOnly)
+					if mt.IsZero() {
+						mt = fi.ModTime()
+					}
+					fillPosixStat(stat, false, fi.Size(), mt, fs.readOnly)
 					return 0
 				}
 			} else if h.dirty && h.file != nil {
@@ -452,6 +518,11 @@ func (fs *SMBUnionFS) Getattr(p string, stat *fuse.Stat_t, fh uint64) int {
 				h.mu.Unlock()
 			}
 		}
+	}
+
+	if sz, mt, active := fs.lookupActiveStage(p); active {
+		fillPosixStat(stat, false, sz, mt, fs.readOnly)
+		return 0
 	}
 
 	if pend, ok := fs.uploader.LookupPending(fs.driveID, p); ok {
@@ -775,8 +846,35 @@ func (fs *SMBUnionFS) Read(p string, buff []byte, ofst int64, fh uint64) int {
 		}
 		return n
 	}
+	stageCommitted := h.stageCommitted
 	fullPath := h.fullPath
+	ms := h.ms
+	relPath := h.relPath
 	h.mu.Unlock()
+	if stageCommitted {
+		if pend, ok := fs.uploader.LookupPending(fs.driveID, fullPath); ok {
+			if sf, sErr := os.Open(pend.StagePath); sErr == nil {
+				n, rErr := sf.ReadAt(buff, ofst)
+				_ = sf.Close()
+				if rErr != nil && rErr != io.EOF {
+					return -fuse.EIO
+				}
+				return n
+			}
+		}
+		return fs.chunks.Read(fullPath, h.getVer(), buff, ofst, &h.cursor, func(dst []byte, off int64) (int, int) {
+			f, oErr := ms.share.Open(relPath)
+			if oErr != nil {
+				return 0, mapOSFileErr(oErr)
+			}
+			n, err := f.ReadAt(dst, off)
+			_ = f.Close()
+			if err != nil && err != io.EOF {
+				return 0, mapOSFileErr(err)
+			}
+			return n, 0
+		})
+	}
 	return fs.chunks.Read(fullPath, h.getVer(), buff, ofst, &h.cursor, func(dst []byte, off int64) (int, int) {
 		h.mu.Lock()
 		f, oErr := h.ensureOpenLocked()
@@ -833,10 +931,34 @@ func (fs *SMBUnionFS) Write(p string, buff []byte, ofst int64, fh uint64) int {
 	return n
 }
 
-func (fs *SMBUnionFS) Flush(p string, fh uint64) int               { return 0 }
-func (fs *SMBUnionFS) Fsync(p string, datasync bool, fh uint64) int { return 0 }
+func (fs *SMBUnionFS) Flush(p string, fh uint64) int {
+	fs.hMu.RLock()
+	h, ok := fs.byFH[fh]
+	fs.hMu.RUnlock()
+	if !ok {
+		return 0
+	}
+	return fs.commitStageHandle(h)
+}
 
-func (fs *SMBUnionFS) uploadStageToSMB(ctx context.Context, ms *smbMountedShare, sub, stagePath string, onProgress func(int64)) error {
+func (fs *SMBUnionFS) Fsync(p string, datasync bool, fh uint64) int {
+	fs.hMu.RLock()
+	h, ok := fs.byFH[fh]
+	fs.hMu.RUnlock()
+	if !ok {
+		return 0
+	}
+	h.mu.Lock()
+	sf := h.stageFile
+	ro := h.stageReadOnly
+	h.mu.Unlock()
+	if sf != nil && !ro {
+		_ = sf.Sync()
+	}
+	return 0
+}
+
+func (fs *SMBUnionFS) uploadStageToSMB(ctx context.Context, ms *smbMountedShare, sub, fullPath, stagePath string, desiredMtime time.Time, onProgress func(int64)) error {
 	src, err := os.Open(stagePath)
 	if err != nil {
 		return err
@@ -854,7 +976,90 @@ func (fs *SMBUnionFS) uploadStageToSMB(ctx context.Context, ms *smbMountedShare,
 		}
 		return err
 	}
-	return dst.Close()
+	if err := dst.Close(); err != nil {
+		return err
+	}
+	if pend, ok := fs.uploader.LookupPending(fs.driveID, fullPath); ok && !pend.ModTime.IsZero() {
+		desiredMtime = pend.ModTime
+	}
+	if !desiredMtime.IsZero() {
+		_ = ms.share.Chtimes(sub, desiredMtime, desiredMtime)
+	}
+	return nil
+}
+
+// commitStageHandle flushes a staged write synchronously (for files <= 256 KB) or registers it in the
+// background upload overlay (for files > 256 KB) during WinFsp Flush (IRP_MJ_CLEANUP) BEFORE CloseHandle returns.
+// This ensures file managers (Explorer, Files App, etc.) verifying size/content/mtime immediately after copy/move
+// always see the real data rather than the 0-byte creation stub.
+func (fs *SMBUnionFS) commitStageHandle(h *smbHandle) int {
+	h.mu.Lock()
+	if h.stageFile == nil || h.stageReadOnly || h.stageCommitted {
+		h.mu.Unlock()
+		return 0
+	}
+	sf := h.stageFile
+	sp := h.stagePath
+	ms := h.ms
+	sub := h.relPath
+	fullPath := h.fullPath
+	desiredMtime := h.stageMtime
+	unlinked := h.unlinked
+	h.stageFile = nil
+	h.stageCommitted = true
+	h.mu.Unlock()
+
+	fi, statErr := sf.Stat()
+	_ = sf.Close()
+	if unlinked {
+		_ = os.Remove(sp)
+		return 0
+	}
+
+	var size int64
+	modTime := desiredMtime
+	if statErr == nil && fi != nil {
+		size = fi.Size()
+		if modTime.IsZero() {
+			modTime = fi.ModTime()
+		}
+	}
+	if size <= 0 {
+		_ = os.Remove(sp)
+		if !desiredMtime.IsZero() && ms != nil {
+			_ = ms.share.Chtimes(sub, desiredMtime, desiredMtime)
+		}
+		fs.invalidatePathCache(fullPath)
+		return 0
+	}
+	if size > AsyncUploadThresholdBytes && fs.asyncUpload && fs.uploader != nil {
+		_, err := fs.uploader.EnqueueStagedUpload(upload.StagedUploadReq{
+			DriveID:     fs.driveID,
+			DriveLetter: fs.driveLetter,
+			RelPath:     fullPath,
+			StagePath:   sp,
+			TotalBytes:  size,
+			ModTime:     modTime,
+			UploadFn: func(ctx context.Context, stagePath string, onProgress func(int64)) error {
+				return fs.uploadStageToSMB(ctx, ms, sub, fullPath, stagePath, desiredMtime, onProgress)
+			},
+			OnDone: func(success bool) {
+				fs.invalidatePathCache(fullPath)
+			},
+		})
+		if err == nil {
+			fs.invalidatePathCache(fullPath)
+			return 0
+		}
+	}
+	err := fs.uploadStageToSMB(context.Background(), ms, sub, fullPath, sp, desiredMtime, nil)
+	_ = os.Remove(sp)
+	fs.invalidatePathCache(fullPath)
+	if err != nil {
+		applog.Error("SMB", fs.driveID, "写入文件 %s 到 NAS 失败: %v", fullPath, err)
+		return mapOSFileErr(err)
+	}
+	return 0
 }
 
 func (fs *SMBUnionFS) Release(p string, fh uint64) int {
@@ -867,58 +1072,17 @@ func (fs *SMBUnionFS) Release(p string, fh uint64) int {
 	if !ok {
 		return 0
 	}
+	// Commit any staged write if Flush was skipped; no-op if already committed in Flush.
+	fs.commitStageHandle(h)
+
 	h.mu.Lock()
 	sf := h.stageFile
-	sp := h.stagePath
-	ro := h.stageReadOnly
-	ms := h.ms
-	sub := h.relPath
-	fullPath := h.fullPath
 	h.stageFile = nil
 	h.closeFileLocked()
 	h.mu.Unlock()
 
 	if sf != nil {
-		if ro {
-			_ = sf.Close()
-			return 0
-		}
-		fi, statErr := sf.Stat()
 		_ = sf.Close()
-		var size int64
-		var modTime time.Time
-		if statErr == nil && fi != nil {
-			size = fi.Size()
-			modTime = fi.ModTime()
-		}
-		if size <= 0 {
-			_ = os.Remove(sp)
-			fs.invalidatePathCache(fullPath)
-			return 0
-		}
-		if size > AsyncUploadThresholdBytes && fs.asyncUpload && fs.uploader != nil {
-			_, err := fs.uploader.EnqueueStagedUpload(upload.StagedUploadReq{
-				DriveID:     fs.driveID,
-				DriveLetter: fs.driveLetter,
-				RelPath:     fullPath,
-				StagePath:   sp,
-				TotalBytes:  size,
-				ModTime:     modTime,
-				UploadFn: func(ctx context.Context, stagePath string, onProgress func(int64)) error {
-					return fs.uploadStageToSMB(ctx, ms, sub, stagePath, onProgress)
-				},
-				OnDone: func(success bool) {
-					fs.invalidatePathCache(fullPath)
-				},
-			})
-			if err == nil {
-				fs.invalidatePathCache(fullPath)
-				return 0
-			}
-		}
-		_ = fs.uploadStageToSMB(context.Background(), ms, sub, sp, nil)
-		_ = os.Remove(sp)
-		fs.invalidatePathCache(fullPath)
 	}
 	return 0
 }
@@ -1094,6 +1258,8 @@ func (fs *SMBUnionFS) Utimens(p string, tmsp []fuse.Timespec) int {
 	if mtime.IsZero() {
 		mtime = time.Now()
 	}
+	fs.setActiveStageModTime(p, mtime)
+	fs.uploader.UpdatePendingModTime(fs.driveID, p, mtime)
 	_ = ms.share.Chtimes(sub, atime, mtime)
 	fs.meta.Invalidate(p)
 	return 0

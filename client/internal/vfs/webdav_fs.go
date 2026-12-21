@@ -32,14 +32,16 @@ type davEntry struct {
 }
 
 type davHandle struct {
-	mu            sync.Mutex
-	relPath       string
-	writable      bool
-	dirty         bool
-	tmpFile       *os.File
-	stageReadOnly bool
-	ver           FileVersion
-	cursor        ReadCursor
+	mu             sync.Mutex
+	relPath        string
+	writable       bool
+	dirty          bool
+	tmpFile        *os.File
+	stageReadOnly  bool
+	stageCommitted bool
+	stageMtime     time.Time
+	ver            FileVersion
+	cursor         ReadCursor
 }
 
 // WebDAVFS implements a pure-Go WebDAV WinFsp/FUSE filesystem compatible with Synology, QNAP, Nextcloud, AList, etc.
@@ -360,18 +362,75 @@ func (fs *WebDAVFS) Statfs(p string, stat *fuse.Statfs_t) int {
 	return 0
 }
 
+func (fs *WebDAVFS) lookupActiveStage(cleanPath string) (size int64, modTime time.Time, ok bool) {
+	target := normalizeCachePath(cleanPath)
+	fs.hMu.RLock()
+	handles := make([]*davHandle, 0, len(fs.byFH))
+	for _, h := range fs.byFH {
+		handles = append(handles, h)
+	}
+	fs.hMu.RUnlock()
+
+	for _, h := range handles {
+		h.mu.Lock()
+		if h.tmpFile != nil && !h.stageReadOnly && !h.stageCommitted && normalizeCachePath(h.relPath) == target {
+			fi, err := h.tmpFile.Stat()
+			mt := h.stageMtime
+			h.mu.Unlock()
+			if err == nil {
+				if mt.IsZero() {
+					mt = fi.ModTime()
+				}
+				return fi.Size(), mt, true
+			}
+			continue
+		}
+		h.mu.Unlock()
+	}
+	return 0, time.Time{}, false
+}
+
+func (fs *WebDAVFS) setActiveStageModTime(p string, mtime time.Time) {
+	if mtime.IsZero() {
+		return
+	}
+	target := normalizeCachePath(p)
+	fs.hMu.RLock()
+	handles := make([]*davHandle, 0, len(fs.byFH))
+	for _, h := range fs.byFH {
+		handles = append(handles, h)
+	}
+	fs.hMu.RUnlock()
+
+	for _, h := range handles {
+		h.mu.Lock()
+		if h.tmpFile != nil && !h.stageReadOnly && !h.stageCommitted && normalizeCachePath(h.relPath) == target {
+			h.stageMtime = mtime
+		}
+		h.mu.Unlock()
+	}
+}
+
 func (fs *WebDAVFS) Getattr(p string, stat *fuse.Stat_t, fh uint64) int {
 	if fh != ^uint64(0) && fh != 0 {
 		fs.hMu.RLock()
 		h, ok := fs.byFH[fh]
 		fs.hMu.RUnlock()
-		if ok && h.tmpFile != nil {
+		if ok {
 			h.mu.Lock()
-			fi, err := h.tmpFile.Stat()
-			h.mu.Unlock()
-			if err == nil {
-				fillPosixStat(stat, false, fi.Size(), fi.ModTime(), fs.readOnly)
-				return 0
+			if h.tmpFile != nil {
+				fi, err := h.tmpFile.Stat()
+				mt := h.stageMtime
+				h.mu.Unlock()
+				if err == nil {
+					if mt.IsZero() {
+						mt = fi.ModTime()
+					}
+					fillPosixStat(stat, false, fi.Size(), mt, fs.readOnly)
+					return 0
+				}
+			} else {
+				h.mu.Unlock()
 			}
 		}
 	}
@@ -379,6 +438,11 @@ func (fs *WebDAVFS) Getattr(p string, stat *fuse.Stat_t, fh uint64) int {
 	clean := path.Clean("/" + strings.ReplaceAll(p, `\`, "/"))
 	if clean == "/" {
 		fillPosixStat(stat, true, 0, time.Now(), fs.readOnly)
+		return 0
+	}
+
+	if sz, mt, active := fs.lookupActiveStage(clean); active {
+		fillPosixStat(stat, false, sz, mt, fs.readOnly)
 		return 0
 	}
 
@@ -690,7 +754,21 @@ func (fs *WebDAVFS) Read(p string, buff []byte, ofst int64, fh uint64) int {
 		}
 		return n
 	}
+	stageCommitted := h.stageCommitted
+	relPath := h.relPath
 	h.mu.Unlock()
+	if stageCommitted {
+		if pend, ok := fs.uploader.LookupPending(fs.driveID, relPath); ok {
+			if sf, sErr := os.Open(pend.StagePath); sErr == nil {
+				n, rErr := sf.ReadAt(buff, ofst)
+				_ = sf.Close()
+				if rErr != nil && rErr != io.EOF {
+					return -fuse.EIO
+				}
+				return n
+			}
+		}
+	}
 
 	return fs.chunks.Read(h.relPath, h.ver, buff, ofst, &h.cursor, func(dst []byte, off int64) (int, int) {
 		end := off + int64(len(dst)) - 1
@@ -755,19 +833,51 @@ func (fs *WebDAVFS) Write(p string, buff []byte, ofst int64, fh uint64) int {
 	return n
 }
 
-func (fs *WebDAVFS) Flush(p string, fh uint64) int {
-	fs.hMu.RLock()
-	h, ok := fs.byFH[fh]
-	fs.hMu.RUnlock()
-	if !ok {
-		return 0
-	}
+func (fs *WebDAVFS) commitStageHandle(h *davHandle) int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.tmpFile != nil && h.dirty && !h.stageReadOnly && fs.asyncUpload && fs.uploader != nil &&
+	if h.tmpFile == nil || h.stageReadOnly || h.stageCommitted {
+		return 0
+	}
+	if !h.dirty {
+		return 0
+	}
+	name := h.tmpFile.Name()
+	if fs.asyncUpload && fs.uploader != nil &&
 		!IsSyncOnlyFileName(h.relPath) && !fs.uploader.IsPanelUploading(fs.driveLetter, h.relPath) {
 		if fi, err := h.tmpFile.Stat(); err == nil && fi.Size() > AsyncUploadThresholdBytes {
-			// Defer large WebDAV PUT to background upload queue on Release so Explorer finishes immediately.
+			size := fi.Size()
+			modTime := h.stageMtime
+			if modTime.IsZero() {
+				modTime = fi.ModTime()
+			}
+			rel := h.relPath
+			_ = h.tmpFile.Close()
+			h.tmpFile = nil
+			h.dirty = false
+			h.stageCommitted = true
+			if _, eErr := fs.uploader.EnqueueStagedUpload(upload.StagedUploadReq{
+				DriveID:     fs.driveID,
+				DriveLetter: fs.driveLetter,
+				RelPath:     rel,
+				StagePath:   name,
+				TotalBytes:  size,
+				ModTime:     modTime,
+				UploadFn: func(ctx context.Context, stagePath string, onProgress func(int64)) error {
+					return fs.uploadStageToWebDAV(ctx, rel, stagePath, onProgress)
+				},
+				OnDone: func(success bool) {
+					fs.invalidateCache(rel)
+				},
+			}); eErr == nil {
+				fs.invalidateCache(rel)
+				return 0
+			}
+			err := fs.uploadStageToWebDAV(context.Background(), rel, name, nil)
+			_ = os.Remove(name)
+			if err != nil {
+				return -fuse.EIO
+			}
 			return 0
 		}
 	}
@@ -777,8 +887,29 @@ func (fs *WebDAVFS) Flush(p string, fh uint64) int {
 	return 0
 }
 
+func (fs *WebDAVFS) Flush(p string, fh uint64) int {
+	fs.hMu.RLock()
+	h, ok := fs.byFH[fh]
+	fs.hMu.RUnlock()
+	if !ok {
+		return 0
+	}
+	return fs.commitStageHandle(h)
+}
+
 func (fs *WebDAVFS) Fsync(p string, datasync bool, fh uint64) int {
-	return fs.Flush(p, fh)
+	fs.hMu.RLock()
+	h, ok := fs.byFH[fh]
+	fs.hMu.RUnlock()
+	if !ok {
+		return 0
+	}
+	h.mu.Lock()
+	if h.tmpFile != nil && !h.stageReadOnly {
+		_ = h.tmpFile.Sync()
+	}
+	h.mu.Unlock()
+	return 0
 }
 
 func (fs *WebDAVFS) Release(p string, fh uint64) int {
@@ -789,6 +920,7 @@ func (fs *WebDAVFS) Release(p string, fh uint64) int {
 	}
 	fs.hMu.Unlock()
 	if ok {
+		fs.commitStageHandle(h)
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		if h.tmpFile != nil {
@@ -798,38 +930,6 @@ func (fs *WebDAVFS) Release(p string, fh uint64) int {
 				return 0
 			}
 			name := h.tmpFile.Name()
-			if h.dirty && fs.asyncUpload && fs.uploader != nil &&
-				!IsSyncOnlyFileName(h.relPath) && !fs.uploader.IsPanelUploading(fs.driveLetter, h.relPath) {
-				if fi, err := h.tmpFile.Stat(); err == nil && fi.Size() > AsyncUploadThresholdBytes {
-					size := fi.Size()
-					modTime := fi.ModTime()
-					rel := h.relPath
-					_ = h.tmpFile.Close()
-					h.tmpFile = nil
-					h.dirty = false
-					if _, eErr := fs.uploader.EnqueueStagedUpload(upload.StagedUploadReq{
-						DriveID:     fs.driveID,
-						DriveLetter: fs.driveLetter,
-						RelPath:     rel,
-						StagePath:   name,
-						TotalBytes:  size,
-						ModTime:     modTime,
-						UploadFn: func(ctx context.Context, stagePath string, onProgress func(int64)) error {
-							return fs.uploadStageToWebDAV(ctx, rel, stagePath, onProgress)
-						},
-						OnDone: func(success bool) {
-							fs.invalidateCache(rel)
-						},
-					}); eErr == nil {
-						fs.invalidateCache(rel)
-						return 0
-					}
-					_ = fs.uploadStageToWebDAV(context.Background(), rel, name, nil)
-					_ = os.Remove(name)
-					return 0
-				}
-			}
-			_ = fs.uploadTmp(h)
 			_ = h.tmpFile.Close()
 			h.tmpFile = nil
 			_ = os.Remove(name)
@@ -917,5 +1017,12 @@ func (fs *WebDAVFS) Access(p string, mask uint32) int {
 func (fs *WebDAVFS) Chmod(p string, mode uint32) int            { return 0 }
 func (fs *WebDAVFS) Chown(p string, uid uint32, gid uint32) int { return 0 }
 func (fs *WebDAVFS) Chflags(p string, flags uint32) int         { return 0 }
-func (fs *WebDAVFS) Utimens(p string, tmsp []fuse.Timespec) int { return 0 }
+func (fs *WebDAVFS) Utimens(p string, tmsp []fuse.Timespec) int {
+	if len(tmsp) >= 2 && tmsp[1].Sec > 0 {
+		mt := time.Unix(tmsp[1].Sec, tmsp[1].Nsec)
+		fs.setActiveStageModTime(p, mt)
+		fs.uploader.UpdatePendingModTime(fs.driveID, p, mt)
+	}
+	return 0
+}
 func (fs *WebDAVFS) Setcrtime(p string, tmsp fuse.Timespec) int { return 0 }
