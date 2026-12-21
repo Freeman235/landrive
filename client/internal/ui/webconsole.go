@@ -213,7 +213,7 @@ func (wc *WebConsole) auth(next http.HandlerFunc) http.HandlerFunc {
 func (wc *WebConsole) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	autoStart, minTray, fiTimeout, raKB, cacheMB, diskMB, mountNet, asyncUp := wc.cfg.GetOptions()
 	writeJSONResp(w, http.StatusOK, map[string]interface{}{
-		"version":           "2.0.6",
+		"version":           "2.0.7",
 		"drives":            wc.mgr.ListViews(),
 		"available_letters": vfs.ListAvailableDrives(""),
 		"winfsp":            vfs.EnsureWinFspEnv(),
@@ -652,8 +652,13 @@ func (wc *WebConsole) handleOptions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		wc.mgr.UpdateDiskCacheMB(body.DiskCacheMB)
-		applog.Info("OPTIONS", "", "全局选项已保存（网络盘模式=%v，异步后台上传=%v，元数据缓存=%dms，内存读缓存=%dMB，本地SSD缓存=%dMB）",
-			body.MountAsNetworkDrive, body.AsyncUploadEnabled, body.FileInfoTimeoutMs, body.CacheSizeMB, body.DiskCacheMB)
+		wc.BroadcastDrives()
+		modeStr := "网络磁盘"
+		if !body.MountAsNetworkDrive {
+			modeStr = "本地磁盘"
+		}
+		applog.Info("OPTIONS", "", "全局选项已保存（默认挂载模式=%s，异步后台上传=%v，元数据缓存=%dms，内存读缓存=%dMB，本地SSD缓存=%dMB）",
+			modeStr, body.AsyncUploadEnabled, body.FileInfoTimeoutMs, body.CacheSizeMB, body.DiskCacheMB)
 		writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "disk_cache_stats": wc.mgr.GetDiskCacheStats()})
 	default:
 		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})

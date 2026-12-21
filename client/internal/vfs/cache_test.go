@@ -278,3 +278,18 @@ func TestAsyncUploadStageAndPendingOverlay(t *testing.T) {
 		t.Fatalf("expected local stage file cleaned up after completion")
 	}
 }
+
+func TestMountModeResolution(t *testing.T) {
+	if !resolveMountAsNetwork("", true) {
+		t.Fatalf("expected empty drive mode with global=network to resolve to network")
+	}
+	if resolveMountAsNetwork("", false) {
+		t.Fatalf("expected empty drive mode with global=local to resolve to local")
+	}
+	if resolveMountAsNetwork("local", true) {
+		t.Fatalf("expected explicit drive mode=local to override global=network")
+	}
+	if !resolveMountAsNetwork("network", false) {
+		t.Fatalf("expected explicit drive mode=network to override global=local")
+	}
+}

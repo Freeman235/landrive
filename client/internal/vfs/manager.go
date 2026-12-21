@@ -25,10 +25,11 @@ type DriveRuntimeView struct {
 	Connecting        bool      `json:"connecting"`
 	StatusText        string    `json:"status_text"`
 	LastError         string    `json:"last_error,omitempty"`
-	Role              string    `json:"role,omitempty"`
-	AccessLevel       string    `json:"access_level,omitempty"`
-	FingerprintPretty string    `json:"fingerprint_pretty,omitempty"`
-	Space             SpaceInfo `json:"space"`
+	Role               string    `json:"role,omitempty"`
+	AccessLevel        string    `json:"access_level,omitempty"`
+	FingerprintPretty  string    `json:"fingerprint_pretty,omitempty"`
+	EffectiveMountMode string    `json:"effective_mount_mode"` // "network" | "local"
+	Space              SpaceInfo `json:"space"`
 }
 
 type mountedEntry struct {
@@ -130,6 +131,17 @@ func buildNetworkVolumePrefix(drv *config.DriveConfig, letter string, existing m
 	return prefix
 }
 
+func resolveMountAsNetwork(driveMountMode string, globalMountAsNetwork bool) bool {
+	switch strings.ToLower(strings.TrimSpace(driveMountMode)) {
+	case "local":
+		return false
+	case "network":
+		return true
+	default:
+		return globalMountAsNetwork
+	}
+}
+
 func (m *DriveManager) emitChanged() {
 	if m.OnChanged != nil {
 		go m.OnChanged()
@@ -138,15 +150,21 @@ func (m *DriveManager) emitChanged() {
 
 func (m *DriveManager) ListViews() []DriveRuntimeView {
 	drives := m.cfg.ListDrives()
+	_, _, _, _, _, _, globalMountNet, _ := m.cfg.GetOptions()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	views := make([]DriveRuntimeView, 0, len(drives))
 	for _, d := range drives {
+		effMode := "local"
+		if resolveMountAsNetwork(d.MountMode, globalMountNet) {
+			effMode = "network"
+		}
 		v := DriveRuntimeView{
-			DriveConfig: d,
-			StatusText:  "未连接",
-			Space:       SpaceInfo{Unlimited: d.Protocol == config.ProtoWebDAV},
+			DriveConfig:        d,
+			StatusText:         "未连接",
+			EffectiveMountMode: effMode,
+			Space:              SpaceInfo{Unlimited: d.Protocol == config.ProtoWebDAV},
 		}
 		if e, ok := m.entries[d.ID]; ok {
 			v.Connected = e.connected
@@ -154,6 +172,13 @@ func (m *DriveManager) ListViews() []DriveRuntimeView {
 			v.StatusText = e.statusText
 			v.LastError = e.lastError
 			v.Space = e.space
+			if e.connected || e.connecting {
+				if e.volumePrefix != "" {
+					v.EffectiveMountMode = "network"
+				} else {
+					v.EffectiveMountMode = "local"
+				}
+			}
 			if e.ldSess != nil {
 				v.Role = e.ldSess.Role
 				v.AccessLevel = e.ldSess.AccessLevel
@@ -305,7 +330,7 @@ func (m *DriveManager) Connect(driveID string) error {
 	}
 	letter := config.NormalizeDriveLetter(drv.DriveLetter)
 	volumePrefix := ""
-	if mountAsNetwork {
+	if resolveMountAsNetwork(drv.MountMode, mountAsNetwork) {
 		volumePrefix = buildNetworkVolumePrefix(drv, letter, m.entries)
 	}
 	uploader := m.uploader

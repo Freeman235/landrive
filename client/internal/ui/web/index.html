@@ -708,10 +708,15 @@
               <label class="check-line"><input type="checkbox" id="optMinTray" /> 关闭主窗口时保持后台挂载与托盘驻留（双击托盘图标可重新打开主界面）</label>
             </div>
             <div class="form-full">
-              <label class="check-line"><input type="checkbox" id="optMountNet" /> 默认挂载为 Windows 网络磁盘（「网络位置」，推荐开启以避免 Windows 搜索索引/杀毒后台频繁扫描）</label>
-            </div>
-            <div class="form-full">
               <label class="check-line"><input type="checkbox" id="optAsyncUpload" /> 大文件后台异步上传（资源管理器快速显示复制完成，由客户端「上传」模块后台流式推送并显示真实进度）</label>
+            </div>
+            <div class="field form-full">
+              <label>默认磁盘挂载模式（单个磁盘也可在各自设置中单独指定）</label>
+              <select id="optMountMode">
+                <option value="network">网络磁盘（默认 · 显示在「网络位置」，避免 Windows 搜索索引/杀毒后台频繁扫描）</option>
+                <option value="local">本地磁盘（显示在「设备和驱动器」，兼容部分仅支持本地盘符的软件）</option>
+              </select>
+              <div style="font-size:11.5px;color:#6b7280;margin-top:3px;">默认挂载为网络磁盘；如需改为本地磁盘，切换保存后重新连接对应磁盘即可生效。</div>
             </div>
             <div class="field">
               <label>元数据与目录缓存时间 FileInfoTimeout（毫秒，推荐 1500）</label>
@@ -761,7 +766,7 @@
             <div class="proto-badge proto-landrive" style="width:56px;height:56px;border-radius:14px;font-size:15px;">LD</div>
             <div>
               <h2 style="font-size:18px;margin-bottom:2px;">LanDrive 多协议安全网络磁盘客户端</h2>
-              <div style="color:#6b7280;font-size:13px;">版本 v2.0.6 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
+              <div style="color:#6b7280;font-size:13px;">版本 v2.0.7 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
             </div>
           </div>
           <div style="font-size:13px;line-height:1.85;color:#374151;">
@@ -899,6 +904,14 @@
         </div>
 
         <!-- Common toggles -->
+        <div class="field form-full">
+          <label>挂载磁盘类型</label>
+          <select id="fMountMode">
+            <option value="">跟随全局选项（默认挂载为网络磁盘）</option>
+            <option value="network">网络磁盘（显示在「网络位置」，避免 Windows 后台频繁扫描）</option>
+            <option value="local">本地磁盘（显示在「设备和驱动器」，兼容仅支持本地盘的软件）</option>
+          </select>
+        </div>
         <div class="form-full" style="display:flex;gap:20px;padding-top:4px;">
           <label class="check-line"><input type="checkbox" id="fAutoMount" checked /> 启动客户端时自动连接挂载</label>
           <label class="check-line proto-sec sec-smb sec-sftp sec-webdav hidden" id="fReadOnlyWrap"><input type="checkbox" id="fReadOnly" /> 只读模式挂载</label>
@@ -1083,6 +1096,9 @@ function renderDrives() {
       const names = d.smb_shares.map(s => s.alias || s.share_name).join(' / ');
       smbPill = `<span class="smb-pill" title="${esc(names)}">已合并 ${d.smb_shares.length} 个共享: ${esc(names.length > 26 ? names.slice(0, 26) + '…' : names)}</span>`;
     }
+    const modePill = d.effective_mount_mode === 'local'
+      ? '<span class="tag tag-amber" title="挂载为 Windows 本地磁盘（设备和驱动器）">本地磁盘</span>'
+      : '<span class="tag tag-blue" title="挂载为 Windows 网络磁盘（网络位置）">网络磁盘</span>';
 
     let toggleBtn = `<button class="btn btn-connect btn-toggle" onclick="connectDrive('${d.id}')">连接</button>`;
     if (d.connecting) {
@@ -1116,6 +1132,7 @@ function renderDrives() {
         <div class="drive-head">
           <span class="drive-proto-tag">${pm.label}</span>
           <span class="drive-name">${esc(d.name)}</span>
+          ${modePill}
           ${sub ? `<span class="drive-sub">- ${esc(sub)}</span>` : ''}
           ${smbPill}
         </div>
@@ -1257,6 +1274,7 @@ async function openDriveModal(editId) {
   document.getElementById('fUser').value = existing ? (existing.username || '') : '';
   document.getElementById('fPass').value = '';
   document.getElementById('fPassHint').textContent = existing && existing.has_password ? '（留空保持原密码不变）' : '';
+  document.getElementById('fMountMode').value = existing ? (existing.mount_mode || '') : '';
   document.getElementById('fAutoMount').checked = existing ? !!existing.auto_mount : true;
   document.getElementById('fReadOnly').checked = existing ? !!existing.read_only : false;
 
@@ -1354,6 +1372,7 @@ async function saveDrive(connectNow) {
     protocol: p,
     drive_letter: document.getElementById('fLetter').value,
     username: document.getElementById('fUser').value.trim(),
+    mount_mode: document.getElementById('fMountMode').value,
     auto_mount: document.getElementById('fAutoMount').checked,
     read_only: document.getElementById('fReadOnly').checked,
   };
@@ -1655,7 +1674,7 @@ function renderOptions() {
   const o = state.options || {};
   document.getElementById('optAutoStart').checked = !!o.auto_start;
   document.getElementById('optMinTray').checked = o.minimize_to_tray !== false;
-  document.getElementById('optMountNet').checked = o.mount_as_network_drive !== false;
+  document.getElementById('optMountMode').value = (o.mount_as_network_drive === false) ? 'local' : 'network';
   document.getElementById('optAsyncUpload').checked = o.async_upload_enabled !== false;
   document.getElementById('optTimeout').value = o.file_info_timeout_ms ?? 1500;
   document.getElementById('optReadAhead').value = o.read_ahead_kb ?? 256;
@@ -1680,14 +1699,15 @@ async function saveOptions() {
     read_ahead_kb: Number(document.getElementById('optReadAhead').value || 0),
     cache_size_mb: Number(document.getElementById('optCacheMB').value || 0),
     disk_cache_mb: Number(document.getElementById('optDiskCacheMB').value || 0),
-    mount_as_network_drive: document.getElementById('optMountNet').checked,
+    mount_as_network_drive: document.getElementById('optMountMode').value !== 'local',
     async_upload_enabled: document.getElementById('optAsyncUpload').checked,
   };
   const r = await api('/api/options', { method: 'POST', body: JSON.stringify(body) });
   state.options = body;
   if (r.disk_cache_stats) state.diskCacheStats = r.disk_cache_stats;
   renderCacheStats();
-  toast('选项已保存（本地 SSD 缓存即时生效，网络盘模式与异步上传需重新连接磁盘生效）');
+  const modeLabel = body.mount_as_network_drive ? '网络磁盘' : '本地磁盘';
+  toast(`选项已保存（默认挂载模式：${modeLabel}，重新连接磁盘后生效）`);
 }
 
 async function clearClientCache() {

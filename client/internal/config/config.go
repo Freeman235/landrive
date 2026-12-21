@@ -54,6 +54,7 @@ type DriveConfig struct {
 	DriveLetter         string          `yaml:"drive_letter" json:"drive_letter"`
 	AutoMount           bool            `yaml:"auto_mount" json:"auto_mount"`
 	ReadOnly            bool            `yaml:"read_only,omitempty" json:"read_only,omitempty"`
+	MountMode           string          `yaml:"mount_mode,omitempty" json:"mount_mode,omitempty"` // "" (follow global) | "network" | "local"
 	Order               int             `yaml:"order" json:"order"`
 
 	// Common connection fields
@@ -229,6 +230,7 @@ func Load(path string) (*ClientConfig, error) {
 			d.Protocol = ProtoLanDrive
 		}
 		d.DriveLetter = NormalizeDriveLetter(d.DriveLetter)
+		d.MountMode = NormalizeMountMode(d.MountMode)
 		d.HasPassword = d.EncryptedPassword != ""
 		d.HasPassphrase = d.EncryptedPassphrase != ""
 		if d.Order == 0 && i > 0 {
@@ -308,6 +310,7 @@ func (c *ClientConfig) UpsertDrive(in DriveConfig, newPassword string, clearPass
 		in.Protocol = ProtoLanDrive
 	}
 	in.DriveLetter = NormalizeDriveLetter(in.DriveLetter)
+	in.MountMode = NormalizeMountMode(in.MountMode)
 	in.Name = strings.TrimSpace(in.Name)
 	if in.Name == "" {
 		in.Name = strings.ToUpper(in.Protocol) + " 磁盘"
@@ -551,6 +554,17 @@ func NormalizeDriveLetter(d string) string {
 		return d[:2]
 	}
 	return "Z:"
+}
+
+func NormalizeMountMode(m string) string {
+	switch strings.ToLower(strings.TrimSpace(m)) {
+	case "network", "net":
+		return "network"
+	case "local", "disk":
+		return "local"
+	default:
+		return ""
+	}
 }
 
 func NormalizeFingerprintHex(fp string) string {
