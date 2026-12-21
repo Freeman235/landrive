@@ -792,11 +792,11 @@ func (fs *SFTPFS) commitStageHandle(h *sftpHandle) int {
 			StagePath:   sp,
 			TotalBytes:  size,
 			ModTime:     modTime,
-			UploadFn: func(ctx context.Context, stagePath string, onProgress func(int64)) error {
-				return fs.uploadStageToSFTP(ctx, fullPath, stagePath, desiredMtime, onProgress)
+			UploadFn: func(ctx context.Context, targetRel, stagePath string, onProgress func(int64)) error {
+				return fs.uploadStageToSFTP(ctx, targetRel, stagePath, desiredMtime, onProgress)
 			},
-			OnDone: func(success bool) {
-				fs.invalidatePathCache(fullPath)
+			OnDone: func(targetRel string, success bool) {
+				fs.invalidatePathCache(targetRel)
 			},
 		})
 		if err == nil {
@@ -877,6 +877,10 @@ func (fs *SFTPFS) Rename(oldp, newp string) int {
 	if fs.readOnly {
 		return -fuse.EROFS
 	}
+	renamedPend, wasRunning := fs.uploader.RenamePending(fs.driveID, oldp, newp, fs.driveLetter)
+	if wasRunning {
+		time.Sleep(80 * time.Millisecond)
+	}
 	defer func() {
 		fs.chunks.InvalidatePrefix(oldp)
 		fs.chunks.InvalidatePrefix(newp)
@@ -890,7 +894,16 @@ func (fs *SFTPFS) Rename(oldp, newp string) int {
 		if !strings.EqualFold(o, n) {
 			_ = fs.client.Remove(n)
 		}
-		return mapOSFileErr(fs.client.Rename(o, n))
+		err2 := fs.client.Rename(o, n)
+		if err2 != nil {
+			if renamedPend && mapOSFileErr(err2) == -fuse.ENOENT {
+				return 0
+			}
+			if renamedPend {
+				fs.uploader.RenamePending(fs.driveID, newp, oldp, fs.driveLetter)
+			}
+		}
+		return mapOSFileErr(err2)
 	}
 	return 0
 }

@@ -1014,11 +1014,11 @@ func (fs *LanDriveFS) commitStageHandle(lh *localHandle) int {
 			StagePath:   sp,
 			TotalBytes:  size,
 			ModTime:     modTime,
-			UploadFn: func(ctx context.Context, stagePath string, onProgress func(int64)) error {
-				return fs.uploadStageToServer(ctx, rel, stagePath, desiredMtime, onProgress)
+			UploadFn: func(ctx context.Context, targetRel, stagePath string, onProgress func(int64)) error {
+				return fs.uploadStageToServer(ctx, targetRel, stagePath, desiredMtime, onProgress)
 			},
-			OnDone: func(success bool) {
-				fs.invalidatePathCache(rel)
+			OnDone: func(targetRel string, success bool) {
+				fs.invalidatePathCache(targetRel)
 			},
 		})
 		if err == nil {
@@ -1127,6 +1127,11 @@ func (fs *LanDriveFS) Rename(oldpath string, newpath string) int {
 		applog.Warn("LANDRIVE", fs.driveID, "重命名 %s -> %s 失败: 会话已断开", oldpath, newpath)
 		return -fuse.EIO
 	}
+	renamedPend, wasRunning := fs.uploader.RenamePending(fs.driveID, oldpath, newpath, fs.driveLetter)
+	if wasRunning {
+		// Give the cancelled upload worker a brief moment to release its remote handle on oldpath.
+		time.Sleep(80 * time.Millisecond)
+	}
 	var resp protocol.RenameResp
 	err := sess.CallJSON(protocol.OpRename, protocol.RenameReq{
 		OldPath:         oldpath,
@@ -1134,6 +1139,9 @@ func (fs *LanDriveFS) Rename(oldpath string, newpath string) int {
 		ReplaceExisting: true,
 	}, &resp)
 	if err != nil {
+		if renamedPend {
+			fs.uploader.RenamePending(fs.driveID, newpath, oldpath, fs.driveLetter)
+		}
 		applog.Warn("LANDRIVE", fs.driveID, "重命名 %s -> %s 通信失败: %v", oldpath, newpath, err)
 		return -fuse.EIO
 	}
@@ -1144,12 +1152,18 @@ func (fs *LanDriveFS) Rename(oldpath string, newpath string) int {
 		if !strings.EqualFold(oldpath, newpath) {
 			closed += fs.closeLocalHandlesForPrefix(sess, newpath)
 		}
-		if closed > 0 {
+		if closed > 0 || wasRunning {
+			if wasRunning {
+				time.Sleep(120 * time.Millisecond)
+			}
 			if err2 := sess.CallJSON(protocol.OpRename, protocol.RenameReq{
 				OldPath:         oldpath,
 				NewPath:         newpath,
 				ReplaceExisting: true,
 			}, &resp); err2 != nil {
+				if renamedPend {
+					fs.uploader.RenamePending(fs.driveID, newpath, oldpath, fs.driveLetter)
+				}
 				applog.Warn("LANDRIVE", fs.driveID, "重命名重试 %s -> %s 通信失败: %v", oldpath, newpath, err2)
 				return -fuse.EIO
 			}
@@ -1158,6 +1172,14 @@ func (fs *LanDriveFS) Rename(oldpath string, newpath string) int {
 	fs.invalidatePrefixCache(oldpath)
 	fs.invalidatePrefixCache(newpath)
 	if resp.Code != protocol.ErrOK {
+		if renamedPend && resp.Code != protocol.ErrNotFound {
+			fs.uploader.RenamePending(fs.driveID, newpath, oldpath, fs.driveLetter)
+		}
+		if renamedPend && resp.Code == protocol.ErrNotFound {
+			// Stub was already removed by cancelled worker; pending upload will create newpath cleanly.
+			fs.updateMovedHandlePaths(oldpath, newpath)
+			return 0
+		}
 		applog.Warn("LANDRIVE", fs.driveID, "重命名 %s -> %s 失败 (code=%d %s)", oldpath, newpath, resp.Code, resp.Message)
 	} else {
 		fs.updateMovedHandlePaths(oldpath, newpath)

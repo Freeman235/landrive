@@ -51,12 +51,14 @@ type Task struct {
 	FinishedAt    string `json:"finished_at,omitempty"`
 	CanRetry      bool   `json:"can_retry,omitempty"`
 
-	ctx       context.Context
-	cancel    context.CancelFunc
-	stagePath string
-	uploadFn  StagedUploadFunc
-	onDone    func(success bool)
-	normRel   string
+	ctx                context.Context
+	cancel             context.CancelFunc
+	stagePath          string
+	uploadFn           StagedUploadFunc
+	onDone             func(relPath string, success bool)
+	normRel            string
+	requeueAfterCancel bool
+	deferStartUntil    time.Time
 }
 
 // PendingFile represents a locally staged file currently queued or actively uploading to remote storage.
@@ -71,8 +73,9 @@ type PendingFile struct {
 	ModTime   time.Time
 }
 
-// StagedUploadFunc streams the local stagePath to remote storage, invoking onProgress with cumulative uploaded bytes.
-type StagedUploadFunc func(ctx context.Context, stagePath string, onProgress func(written int64)) error
+// StagedUploadFunc streams the local stagePath to remote relPath, invoking onProgress with cumulative uploaded bytes.
+// relPath is passed dynamically so atomic temp-file renames (e.g. Files App .rfpart -> final name) upload directly to the final path.
+type StagedUploadFunc func(ctx context.Context, relPath, stagePath string, onProgress func(written int64)) error
 
 // StagedUploadReq encapsulates a background write-back upload submitted by any virtual filesystem.
 type StagedUploadReq struct {
@@ -83,7 +86,7 @@ type StagedUploadReq struct {
 	TotalBytes  int64
 	ModTime     time.Time
 	UploadFn    StagedUploadFunc
-	OnDone      func(success bool)
+	OnDone      func(relPath string, success bool)
 }
 
 type Manager struct {
@@ -259,6 +262,83 @@ func (m *Manager) ListPendingInDir(driveID, dirPath string) []PendingFile {
 	return out
 }
 
+// RenamePending updates a queued or actively running background upload when a file manager
+// (such as Files App writing .<name>.rfpart then renaming to <name>) renames the staged file.
+// Returns (found, wasRunning).
+func (m *Manager) RenamePending(driveID, oldRel, newRel, driveLetter string) (bool, bool) {
+	if m == nil {
+		return false, false
+	}
+	oldNorm := normalizeRel(oldRel)
+	newNorm := normalizeRel(newRel)
+	if oldNorm == newNorm {
+		return false, false
+	}
+	oldKey := driveID + "|" + oldNorm
+	newKey := driveID + "|" + newNorm
+
+	cleanRelWin := strings.TrimLeft(strings.ReplaceAll(newRel, "/", `\`), `\`)
+	drive := strings.ToUpper(strings.TrimSpace(driveLetter))
+	targetFull := filepath.Join(drive+`\`, cleanRelWin)
+	fileName := filepath.Base(cleanRelWin)
+	subDir := filepath.Dir(cleanRelWin)
+	if subDir == "." {
+		subDir = ""
+	}
+
+	m.mu.Lock()
+	p, ok := m.pending[oldKey]
+	if !ok || p == nil {
+		m.mu.Unlock()
+		return false, false
+	}
+	t := m.byID[p.TaskID]
+
+	// If another pending upload already occupied newKey, cancel it cleanly.
+	if existing, dup := m.pending[newKey]; dup && existing != nil && existing.TaskID != p.TaskID {
+		delete(m.pending, newKey)
+		if oldT := m.byID[existing.TaskID]; oldT != nil && oldT.cancel != nil && (oldT.Status == StatusRunning || oldT.Status == StatusQueued) {
+			oldT.cancel()
+		}
+	}
+
+	delete(m.pending, oldKey)
+	p.NormRel = newNorm
+	p.Name = fileName
+	m.pending[newKey] = p
+
+	wasRunning := false
+	if t != nil {
+		t.RelPath = newRel
+		t.normRel = newNorm
+		t.FileName = fileName
+		t.TargetSubDir = subDir
+		t.TargetFull = targetFull
+		t.deferStartUntil = time.Time{}
+		if t.Status == StatusRunning {
+			wasRunning = true
+			t.requeueAfterCancel = true
+			if t.cancel != nil {
+				t.cancel()
+			}
+		}
+	}
+	m.mu.Unlock()
+
+	applog.Info("UPLOAD", driveID, "后台上传目标已联动改名「%s」-> %s", fileName, targetFull)
+	m.notify()
+	return true, wasRunning
+}
+
+func isAtomicTempUploadName(relPath string) bool {
+	base := strings.ToLower(path.Base(strings.ReplaceAll(relPath, `\`, "/")))
+	if strings.HasPrefix(base, ".") {
+		return true
+	}
+	ext := strings.ToLower(filepath.Ext(base))
+	return ext == ".rfpart" || ext == ".filepart" || ext == ".download" || ext == ".tmp"
+}
+
 // CancelByPath cancels any pending/running background upload for (driveID, relPath) and removes its overlay & stage file.
 func (m *Manager) CancelByPath(driveID, relPath string) bool {
 	if m == nil {
@@ -354,24 +434,31 @@ func (m *Manager) EnqueueStagedUpload(req StagedUploadReq) (*Task, error) {
 
 	taskCtx, cancel := context.WithCancel(context.Background())
 	id := fmt.Sprintf("bg-%d", m.seq.Add(1))
+	var deferUntil time.Time
+	if isAtomicTempUploadName(req.RelPath) {
+		// Brief grace window so atomic-copy tools (e.g. Files App .rfpart -> Rename within ~1-5 ms)
+		// rename the queued task cleanly to the final filename before a single remote byte is sent.
+		deferUntil = time.Now().Add(250 * time.Millisecond)
+	}
 	t := &Task{
-		ID:           id,
-		Source:       SourceExplorer,
-		DriveID:      req.DriveID,
-		RelPath:      req.RelPath,
-		FileName:     fileName,
-		TargetDrive:  drive,
-		TargetSubDir: subDir,
-		TargetFull:   targetFull,
-		TotalBytes:   req.TotalBytes,
-		Status:       StatusQueued,
-		StartedAt:    time.Now().Format("15:04:05"),
-		ctx:          taskCtx,
-		cancel:       cancel,
-		stagePath:    req.StagePath,
-		uploadFn:     req.UploadFn,
-		onDone:       req.OnDone,
-		normRel:      normRel,
+		ID:              id,
+		Source:          SourceExplorer,
+		DriveID:         req.DriveID,
+		RelPath:         req.RelPath,
+		FileName:        fileName,
+		TargetDrive:     drive,
+		TargetSubDir:    subDir,
+		TargetFull:      targetFull,
+		TotalBytes:      req.TotalBytes,
+		Status:          StatusQueued,
+		StartedAt:       time.Now().Format("15:04:05"),
+		ctx:             taskCtx,
+		cancel:          cancel,
+		stagePath:       req.StagePath,
+		uploadFn:        req.UploadFn,
+		onDone:          req.OnDone,
+		normRel:         normRel,
+		deferStartUntil: deferUntil,
 	}
 
 	m.mu.Lock()
@@ -462,15 +549,36 @@ func (m *Manager) uploadWorker() {
 
 func (m *Manager) runStagedTask(t *Task) {
 	m.mu.Lock()
+	deferUntil := t.deferStartUntil
+	waitCtx := t.ctx
+	m.mu.Unlock()
+	if !deferUntil.IsZero() {
+		if wait := time.Until(deferUntil); wait > 0 {
+			timer := time.NewTimer(wait)
+			if waitCtx != nil {
+				select {
+				case <-timer.C:
+				case <-waitCtx.Done():
+					timer.Stop()
+				}
+			} else {
+				<-timer.C
+			}
+		}
+	}
+
+	m.mu.Lock()
 	if t.Status != StatusQueued {
 		m.mu.Unlock()
 		return
 	}
 	t.Status = StatusRunning
+	t.requeueAfterCancel = false
 	taskCtx := t.ctx
 	if taskCtx == nil {
 		taskCtx = context.Background()
 	}
+	relPath := t.RelPath
 	stagePath := t.stagePath
 	uploadFn := t.uploadFn
 	onDone := t.onDone
@@ -507,12 +615,39 @@ func (m *Manager) runStagedTask(t *Task) {
 		progMu.Unlock()
 	}
 
-	err := uploadFn(taskCtx, stagePath, onProgress)
+	err := uploadFn(taskCtx, relPath, stagePath, onProgress)
 
 	m.mu.Lock()
-	if cur, exists := m.pending[key]; exists && cur.TaskID == t.ID {
-		delete(m.pending, key)
+	// If the file was renamed mid-upload, re-queue cleanly to upload to the updated target RelPath.
+	if t.requeueAfterCancel {
+		t.requeueAfterCancel = false
+		newCtx, newCancel := context.WithCancel(context.Background())
+		t.ctx = newCtx
+		t.cancel = newCancel
+		t.Status = StatusQueued
+		t.UploadedBytes = 0
+		t.SpeedBps = 0
+		t.Error = ""
+		m.mu.Unlock()
+		m.notify()
+		select {
+		case m.queueCh <- t:
+		default:
+			go func() { m.queueCh <- t }()
+		}
+		return
 	}
+
+	curKey := t.DriveID + "|" + t.normRel
+	if cur, exists := m.pending[curKey]; exists && cur.TaskID == t.ID {
+		delete(m.pending, curKey)
+	}
+	if curKey != key {
+		if cur, exists := m.pending[key]; exists && cur.TaskID == t.ID {
+			delete(m.pending, key)
+		}
+	}
+	finalRel := t.RelPath
 	if err == nil {
 		t.UploadedBytes = t.TotalBytes
 		t.SpeedBps = 0
@@ -523,7 +658,7 @@ func (m *Manager) runStagedTask(t *Task) {
 		m.mu.Unlock()
 		removeStageEventually(stagePath)
 		if onDone != nil {
-			onDone(true)
+			onDone(finalRel, true)
 		}
 		applog.Info("UPLOAD", t.DriveID, "后台上传完成「%s」(%d 字节) -> %s", t.FileName, t.TotalBytes, t.TargetFull)
 		m.notify()
@@ -540,7 +675,7 @@ func (m *Manager) runStagedTask(t *Task) {
 		m.mu.Unlock()
 		removeStageEventually(stagePath)
 		if onDone != nil {
-			onDone(false)
+			onDone(finalRel, false)
 		}
 		applog.Warn("UPLOAD", t.DriveID, "后台上传已取消「%s」", t.FileName)
 		m.notify()
@@ -555,7 +690,7 @@ func (m *Manager) runStagedTask(t *Task) {
 	t.CanRetry = stagePath != ""
 	m.mu.Unlock()
 	if onDone != nil {
-		onDone(false)
+		onDone(finalRel, false)
 	}
 	applog.Error("UPLOAD", t.DriveID, "后台上传失败「%s」: %v（本地缓存已保留，可在上传页点击重试）", t.FileName, err)
 	m.notify()

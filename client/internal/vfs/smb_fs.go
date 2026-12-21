@@ -1357,11 +1357,11 @@ func (fs *SMBUnionFS) commitStageHandle(h *smbHandle) int {
 			StagePath:   sp,
 			TotalBytes:  size,
 			ModTime:     modTime,
-			UploadFn: func(ctx context.Context, stagePath string, onProgress func(int64)) error {
-				return fs.uploadStageToSMB(ctx, ms, sub, fullPath, stagePath, desiredMtime, onProgress)
+			UploadFn: func(ctx context.Context, targetRel, stagePath string, onProgress func(int64)) error {
+				return fs.uploadStageToSMB(ctx, ms, sub, targetRel, stagePath, desiredMtime, onProgress)
 			},
-			OnDone: func(success bool) {
-				fs.invalidatePathCache(fullPath)
+			OnDone: func(targetRel string, success bool) {
+				fs.invalidatePathCache(targetRel)
 			},
 		})
 		if err == nil {
@@ -1454,6 +1454,10 @@ func (fs *SMBUnionFS) Rename(oldp, newp string) int {
 		return -fuse.EACCES
 	}
 	// Close any local open SMB2 handles on source/target before Rename to prevent go-smb2 sharing violation.
+	renamedPend, wasRunning := fs.uploader.RenamePending(fs.driveID, oldp, newp, fs.driveLetter)
+	if wasRunning {
+		time.Sleep(80 * time.Millisecond)
+	}
 	movedHandles := fs.closeHandlesForPath(oldp, false)
 	fs.closeHandlesUnderPrefix(oldp, false)
 	if !strings.EqualFold(oldp, newp) {
@@ -1495,11 +1499,25 @@ func (fs *SMBUnionFS) Rename(oldp, newp string) int {
 			if !strings.EqualFold(oldSub, newSub) {
 				_ = oldMS.share.Remove(newSub)
 				if err2 := oldMS.share.Rename(oldSub, newSub); err2 != nil {
+					if renamedPend && mapOSFileErr(err2) == -fuse.ENOENT {
+						updateMovedHandles()
+						return 0
+					}
+					if renamedPend {
+						fs.uploader.RenamePending(fs.driveID, newp, oldp, fs.driveLetter)
+					}
 					applog.Warn("SMB", fs.driveID, "重命名 %s -> %s 失败: %v", oldp, newp, err2)
 					return mapOSFileErr(err2)
 				}
 				updateMovedHandles()
 				return 0
+			}
+			if renamedPend && mapOSFileErr(err) == -fuse.ENOENT {
+				updateMovedHandles()
+				return 0
+			}
+			if renamedPend {
+				fs.uploader.RenamePending(fs.driveID, newp, oldp, fs.driveLetter)
 			}
 			applog.Warn("SMB", fs.driveID, "重命名 %s -> %s 失败: %v", oldp, newp, err)
 			return mapOSFileErr(err)

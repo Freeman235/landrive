@@ -241,13 +241,13 @@ func TestAsyncUploadStageAndPendingOverlay(t *testing.T) {
 		StagePath:   sp,
 		TotalBytes:  int64(len(payload)),
 		ModTime:     time.Now(),
-		UploadFn: func(ctx context.Context, stagePath string, onProgress func(int64)) error {
+		UploadFn: func(ctx context.Context, relPath, stagePath string, onProgress func(int64)) error {
 			onProgress(256 * 1024)
 			<-gate
 			onProgress(int64(len(payload)))
 			return nil
 		},
-		OnDone: func(ok bool) {
+		OnDone: func(relPath string, ok bool) {
 			done <- ok
 		},
 	})
@@ -322,7 +322,7 @@ func TestPendingModTimePreservationDuringBackgroundUpload(t *testing.T) {
 		StagePath:   sp,
 		TotalBytes:  int64(len(payload)),
 		ModTime:     origMtime,
-		UploadFn: func(ctx context.Context, stagePath string, onProgress func(int64)) error {
+		UploadFn: func(ctx context.Context, relPath, stagePath string, onProgress func(int64)) error {
 			<-gate
 			if pend, ok := mgr.LookupPending("drv-nas", "/Clash/hy2-home.yaml"); ok {
 				done <- pend.ModTime
@@ -364,5 +364,76 @@ func TestSMBConnErrDetection(t *testing.T) {
 	}
 	if isSMBConnErr(os.ErrNotExist) || isSMBConnErr(os.ErrPermission) {
 		t.Fatalf("expected normal filesystem errors not to trigger SMB reconnect")
+	}
+}
+
+func TestRenamePendingAtomicRfpartUpload(t *testing.T) {
+	mgr := upload.NewManager()
+
+	sf, sp, err := CreateStageFile("rfpart-test")
+	if err != nil {
+		t.Fatalf("CreateStageFile failed: %v", err)
+	}
+	payload := make([]byte, 320*1024)
+	if _, err := sf.Write(payload); err != nil {
+		t.Fatalf("write stage failed: %v", err)
+	}
+	_ = sf.Close()
+
+	uploadedTarget := make(chan string, 2)
+	doneTarget := make(chan string, 2)
+
+	rfpartRel := "/18-软件安装包/LanDrive/.LanDrive-Client-Setup.exe.33684-1797823329416-3.rfpart"
+	finalRel := "/18-软件安装包/LanDrive/LanDrive-Client-Setup.exe"
+
+	_, err = mgr.EnqueueStagedUpload(upload.StagedUploadReq{
+		DriveID:     "drv-ld",
+		DriveLetter: "Z:",
+		RelPath:     rfpartRel,
+		StagePath:   sp,
+		TotalBytes:  int64(len(payload)),
+		ModTime:     time.Now(),
+		UploadFn: func(ctx context.Context, relPath, stagePath string, onProgress func(int64)) error {
+			uploadedTarget <- relPath
+			onProgress(int64(len(payload)))
+			return nil
+		},
+		OnDone: func(relPath string, ok bool) {
+			if ok {
+				doneTarget <- relPath
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("EnqueueStagedUpload failed: %v", err)
+	}
+
+	// Simulate Files App immediately renaming .rfpart -> LanDrive-Client-Setup.exe within the 250ms grace window
+	found, wasRunning := mgr.RenamePending("drv-ld", rfpartRel, finalRel, "Z:")
+	if !found || wasRunning {
+		t.Fatalf("expected queued pending rename (found=%v wasRunning=%v)", found, wasRunning)
+	}
+	if _, oldStill := mgr.LookupPending("drv-ld", rfpartRel); oldStill {
+		t.Fatalf("expected old .rfpart overlay removed immediately on rename")
+	}
+	if pend, ok := mgr.LookupPending("drv-ld", finalRel); !ok || pend.Size != int64(len(payload)) || pend.Name != "LanDrive-Client-Setup.exe" {
+		t.Fatalf("expected final overlay to reflect renamed file, got ok=%v pend=%+v", ok, pend)
+	}
+
+	select {
+	case got := <-uploadedTarget:
+		if got != finalRel {
+			t.Fatalf("expected upload directly to %q, got %q", finalRel, got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for renamed upload")
+	}
+	select {
+	case gotDone := <-doneTarget:
+		if gotDone != finalRel {
+			t.Fatalf("expected OnDone for %q, got %q", finalRel, gotDone)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for OnDone")
 	}
 }

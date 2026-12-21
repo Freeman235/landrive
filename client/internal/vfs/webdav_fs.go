@@ -863,11 +863,11 @@ func (fs *WebDAVFS) commitStageHandle(h *davHandle) int {
 				StagePath:   name,
 				TotalBytes:  size,
 				ModTime:     modTime,
-				UploadFn: func(ctx context.Context, stagePath string, onProgress func(int64)) error {
-					return fs.uploadStageToWebDAV(ctx, rel, stagePath, onProgress)
+				UploadFn: func(ctx context.Context, targetRel, stagePath string, onProgress func(int64)) error {
+					return fs.uploadStageToWebDAV(ctx, targetRel, stagePath, onProgress)
 				},
-				OnDone: func(success bool) {
-					fs.invalidateCache(rel)
+				OnDone: func(targetRel string, success bool) {
+					fs.invalidateCache(targetRel)
 				},
 			}); eErr == nil {
 				fs.invalidateCache(rel)
@@ -975,11 +975,18 @@ func (fs *WebDAVFS) Rename(oldp, newp string) int {
 	if fs.readOnly {
 		return -fuse.EROFS
 	}
+	renamedPend, wasRunning := fs.uploader.RenamePending(fs.driveID, oldp, newp, fs.driveLetter)
+	if wasRunning {
+		time.Sleep(80 * time.Millisecond)
+	}
 	resp, err := fs.doReq("MOVE", oldp, nil, map[string]string{
 		"Destination": fs.targetURL(newp),
 		"Overwrite":   "T",
 	})
 	if err != nil {
+		if renamedPend {
+			fs.uploader.RenamePending(fs.driveID, newp, oldp, fs.driveLetter)
+		}
 		return -fuse.EIO
 	}
 	resp.Body.Close()
@@ -987,6 +994,14 @@ func (fs *WebDAVFS) Rename(oldp, newp string) int {
 		fs.invalidateCache(oldp)
 		fs.invalidateCache(newp)
 		return 0
+	}
+	if renamedPend && resp.StatusCode == http.StatusNotFound {
+		fs.invalidateCache(oldp)
+		fs.invalidateCache(newp)
+		return 0
+	}
+	if renamedPend {
+		fs.uploader.RenamePending(fs.driveID, newp, oldp, fs.driveLetter)
 	}
 	return -fuse.EIO
 }
