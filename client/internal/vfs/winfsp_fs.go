@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/billziss-gh/cgofuse/fuse"
+	"landrive/client/internal/applog"
 	"landrive/client/internal/transport"
 	"landrive/client/internal/upload"
 	"landrive/shared/protocol"
@@ -188,6 +189,63 @@ func (fs *LanDriveFS) invalidatePathCache(path string) {
 		}
 	}
 	fs.hMu.RUnlock()
+}
+
+func (fs *LanDriveFS) closeLocalHandlesForPrefix(sess *transport.Session, targetPath string) int {
+	norm := normalizeCachePath(targetPath)
+	prefix := norm
+	if !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+
+	var remoteIDs []uint64
+	fs.hMu.Lock()
+	for _, lh := range fs.byFH {
+		hp := normalizeCachePath(lh.relPath)
+		if hp == norm || strings.HasPrefix(hp, prefix) {
+			if lh.remoteID != 0 {
+				remoteIDs = append(remoteIDs, lh.remoteID)
+				delete(fs.byRemote, lh.remoteID)
+				lh.remoteID = 0
+				lh.revoked.Store(true)
+			}
+			lh.invalidateVer()
+		}
+	}
+	fs.hMu.Unlock()
+
+	if sess != nil && !sess.IsClosed() {
+		for _, rid := range remoteIDs {
+			var cr protocol.CloseResp
+			_ = sess.CallJSON(protocol.OpClose, protocol.CloseReq{HandleID: rid}, &cr)
+		}
+	}
+	return len(remoteIDs)
+}
+
+func (fs *LanDriveFS) updateMovedHandlePaths(oldpath, newpath string) {
+	oldNorm := normalizeCachePath(oldpath)
+	oldPrefix := oldNorm
+	if !strings.HasSuffix(oldPrefix, "/") {
+		oldPrefix += "/"
+	}
+	fs.hMu.Lock()
+	for _, lh := range fs.byFH {
+		hp := normalizeCachePath(lh.relPath)
+		if hp == oldNorm {
+			lh.relPath = newpath
+			lh.invalidateVer()
+		} else if strings.HasPrefix(hp, oldPrefix) {
+			normNew := strings.TrimRight(strings.ReplaceAll(newpath, `\`, "/"), "/")
+			normOld := strings.TrimRight(strings.ReplaceAll(oldpath, `\`, "/"), "/")
+			normCur := strings.ReplaceAll(lh.relPath, `\`, "/")
+			if len(normCur) >= len(normOld) {
+				lh.relPath = normNew + normCur[len(normOld):]
+			}
+			lh.invalidateVer()
+		}
+	}
+	fs.hMu.Unlock()
 }
 
 func (fs *LanDriveFS) invalidatePrefixCache(path string) {
@@ -469,9 +527,11 @@ func (fs *LanDriveFS) Readdir(path string, fill func(name string, stat *fuse.Sta
 			Limit:   500,
 		}, &resp)
 		if err != nil {
+			applog.Warn("LANDRIVE", fs.driveID, "列出目录 %s 通信失败: %v", path, err)
 			return -fuse.EIO
 		}
 		if resp.Code != protocol.ErrOK {
+			applog.Warn("LANDRIVE", fs.driveID, "列出目录 %s 服务端返回错误 code=%d %s", path, resp.Code, resp.Message)
 			return mapProtoErr(resp.Code)
 		}
 		for i := range resp.Entries {
@@ -536,10 +596,18 @@ func (fs *LanDriveFS) Rmdir(path string) int {
 	}
 	var resp protocol.MkdirRmdirResp
 	if err := sess.CallJSON(protocol.OpMkdirRmdir, protocol.MkdirRmdirReq{RelPath: path, IsRmdir: true}, &resp); err != nil {
+		applog.Warn("LANDRIVE", fs.driveID, "删除目录 %s 通信失败: %v", path, err)
 		return -fuse.EIO
+	}
+	if resp.Code == protocol.ErrSharingViolation || resp.Code == protocol.ErrPermissionDenied {
+		if fs.closeLocalHandlesForPrefix(sess, path) > 0 {
+			_ = sess.CallJSON(protocol.OpMkdirRmdir, protocol.MkdirRmdirReq{RelPath: path, IsRmdir: true}, &resp)
+		}
 	}
 	if resp.Code == protocol.ErrOK {
 		fs.invalidatePrefixCache(path)
+	} else {
+		applog.Warn("LANDRIVE", fs.driveID, "删除目录 %s 失败 (code=%d %s)", path, resp.Code, resp.Message)
 	}
 	return mapProtoErr(resp.Code)
 }
@@ -963,6 +1031,7 @@ func (fs *LanDriveFS) commitStageHandle(lh *localHandle) int {
 	_ = os.Remove(sp)
 	fs.invalidatePathCache(rel)
 	if err != nil {
+		applog.Error("LANDRIVE", fs.driveID, "同步上传文件 %s 失败: %v", rel, err)
 		return -fuse.EIO
 	}
 	return 0
@@ -1055,6 +1124,7 @@ func (fs *LanDriveFS) Truncate(path string, size int64, fh uint64) int {
 func (fs *LanDriveFS) Rename(oldpath string, newpath string) int {
 	sess := fs.getSession()
 	if sess == nil || sess.IsClosed() {
+		applog.Warn("LANDRIVE", fs.driveID, "重命名 %s -> %s 失败: 会话已断开", oldpath, newpath)
 		return -fuse.EIO
 	}
 	var resp protocol.RenameResp
@@ -1064,24 +1134,58 @@ func (fs *LanDriveFS) Rename(oldpath string, newpath string) int {
 		ReplaceExisting: true,
 	}, &resp)
 	if err != nil {
+		applog.Warn("LANDRIVE", fs.driveID, "重命名 %s -> %s 通信失败: %v", oldpath, newpath, err)
 		return -fuse.EIO
+	}
+	if resp.Code == protocol.ErrSharingViolation || resp.Code == protocol.ErrPermissionDenied {
+		// Windows Cache Manager may still hold a lingering open handle from this same client (delayed Release);
+		// closing our own cached handles under oldpath/newpath allows NTFS MoveFileExW on files & folders to succeed.
+		closed := fs.closeLocalHandlesForPrefix(sess, oldpath)
+		if !strings.EqualFold(oldpath, newpath) {
+			closed += fs.closeLocalHandlesForPrefix(sess, newpath)
+		}
+		if closed > 0 {
+			if err2 := sess.CallJSON(protocol.OpRename, protocol.RenameReq{
+				OldPath:         oldpath,
+				NewPath:         newpath,
+				ReplaceExisting: true,
+			}, &resp); err2 != nil {
+				applog.Warn("LANDRIVE", fs.driveID, "重命名重试 %s -> %s 通信失败: %v", oldpath, newpath, err2)
+				return -fuse.EIO
+			}
+		}
 	}
 	fs.invalidatePrefixCache(oldpath)
 	fs.invalidatePrefixCache(newpath)
+	if resp.Code != protocol.ErrOK {
+		applog.Warn("LANDRIVE", fs.driveID, "重命名 %s -> %s 失败 (code=%d %s)", oldpath, newpath, resp.Code, resp.Message)
+	} else {
+		fs.updateMovedHandlePaths(oldpath, newpath)
+	}
 	return mapProtoErr(resp.Code)
 }
 
 func (fs *LanDriveFS) Unlink(path string) int {
 	sess := fs.getSession()
 	if sess == nil || sess.IsClosed() {
+		applog.Warn("LANDRIVE", fs.driveID, "删除文件 %s 失败: 会话已断开", path)
 		return -fuse.EIO
 	}
 	fs.uploader.CancelByPath(fs.driveID, path)
 	var resp protocol.UnlinkResp
 	if err := sess.CallJSON(protocol.OpUnlink, protocol.UnlinkReq{RelPath: path}, &resp); err != nil {
+		applog.Warn("LANDRIVE", fs.driveID, "删除文件 %s 通信失败: %v", path, err)
 		return -fuse.EIO
 	}
+	if resp.Code == protocol.ErrSharingViolation || resp.Code == protocol.ErrPermissionDenied {
+		if fs.closeLocalHandlesForPrefix(sess, path) > 0 {
+			_ = sess.CallJSON(protocol.OpUnlink, protocol.UnlinkReq{RelPath: path}, &resp)
+		}
+	}
 	fs.invalidatePathCache(path)
+	if resp.Code != protocol.ErrOK {
+		applog.Warn("LANDRIVE", fs.driveID, "删除文件 %s 失败 (code=%d %s)", path, resp.Code, resp.Message)
+	}
 	return mapProtoErr(resp.Code)
 }
 

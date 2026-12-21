@@ -51,14 +51,15 @@ type DialOptions struct {
 
 // Session manages a single TLS 1.3 connection multiplexed with yamux and a high-throughput stream pool.
 type Session struct {
-	opts              DialOptions
-	rawConn           net.Conn
-	ymSess            *yamux.Session
-	reqSeq            atomic.Uint32
-	streamPool        chan net.Conn
-	closed            atomic.Bool
-	closeOnce         sync.Once
-	stopCh            chan struct{}
+	opts           DialOptions
+	rawConn        net.Conn
+	ymSess         *yamux.Session
+	reqSeq         atomic.Uint32
+	streamPool     chan net.Conn
+	closed         atomic.Bool
+	closeOnce      sync.Once
+	disconnectOnce sync.Once
+	stopCh         chan struct{}
 
 	SessionID         string
 	Role              string
@@ -186,15 +187,26 @@ func (s *Session) IsClosed() bool {
 	return s.closed.Load()
 }
 
-func (s *Session) acquireStream() (net.Conn, error) {
+func (s *Session) triggerDisconnect(err error) {
+	wasClosed := s.closed.Load()
+	s.Close()
+	if !wasClosed && s.opts.OnDisconnected != nil {
+		s.disconnectOnce.Do(func() {
+			go s.opts.OnDisconnected(err)
+		})
+	}
+}
+
+func (s *Session) acquireStream() (net.Conn, bool, error) {
 	if s.closed.Load() {
-		return nil, ErrSessionClosed
+		return nil, false, ErrSessionClosed
 	}
 	select {
 	case st := <-s.streamPool:
-		return st, nil
+		return st, true, nil
 	default:
-		return s.ymSess.OpenStream()
+		st, err := s.ymSess.OpenStream()
+		return st, false, err
 	}
 }
 
@@ -211,26 +223,44 @@ func (s *Session) releaseStream(st net.Conn, broken bool) {
 }
 
 // CallRaw sends one binary frame and receives one matching response frame over a pooled yamux stream.
+// If a pooled stream was closed by the server while idle, CallRaw transparently retries once on a fresh stream.
 func (s *Session) CallRaw(op protocol.OpCode, payload []byte) (*protocol.Frame, error) {
-	st, err := s.acquireStream()
+	doRoundTrip := func(st net.Conn) (*protocol.Frame, error) {
+		reqID := s.reqSeq.Add(1)
+		_ = st.SetDeadline(time.Now().Add(30 * time.Second))
+		if err := protocol.WriteFrame(st, op, reqID, payload); err != nil {
+			s.releaseStream(st, true)
+			return nil, err
+		}
+		resp, err := protocol.ReadFrame(st)
+		_ = st.SetDeadline(time.Time{})
+		if err != nil {
+			s.releaseStream(st, true)
+			return nil, err
+		}
+		s.releaseStream(st, false)
+		return resp, nil
+	}
+
+	st, reused, err := s.acquireStream()
 	if err != nil {
+		if s.ymSess != nil && s.ymSess.IsClosed() {
+			s.triggerDisconnect(err)
+		}
 		return nil, err
 	}
 
-	reqID := s.reqSeq.Add(1)
-	_ = st.SetDeadline(time.Now().Add(30 * time.Second))
-	if err := protocol.WriteFrame(st, op, reqID, payload); err != nil {
-		s.releaseStream(st, true)
-		return nil, err
+	resp, err := doRoundTrip(st)
+	if err != nil && reused && !s.closed.Load() && s.ymSess != nil && !s.ymSess.IsClosed() {
+		// Retry once on a brand-new stream in case the pooled stream went stale while idle.
+		if freshSt, oErr := s.ymSess.OpenStream(); oErr == nil {
+			resp, err = doRoundTrip(freshSt)
+		}
 	}
-	resp, err := protocol.ReadFrame(st)
-	_ = st.SetDeadline(time.Time{})
-	if err != nil {
-		s.releaseStream(st, true)
-		return nil, err
+	if err != nil && s.ymSess != nil && s.ymSess.IsClosed() {
+		s.triggerDisconnect(err)
 	}
-	s.releaseStream(st, false)
-	return resp, nil
+	return resp, err
 }
 
 // CallJSON marshals req, executes CallRaw, and unmarshals the JSON response into respOut.
@@ -318,11 +348,7 @@ func (s *Session) heartbeatLoop() {
 				ClientTimeUnixMs: time.Now().UnixMilli(),
 			}, &resp)
 			if err != nil {
-				wasClosed := s.closed.Load()
-				s.Close()
-				if !wasClosed && s.opts.OnDisconnected != nil {
-					s.opts.OnDisconnected(err)
-				}
+				s.triggerDisconnect(err)
 				return
 			}
 		}
@@ -352,11 +378,7 @@ func (s *Session) acceptPushLoop() {
 	for {
 		stream, err := s.ymSess.AcceptStream()
 		if err != nil {
-			wasClosed := s.closed.Load()
-			s.Close()
-			if !wasClosed && s.opts.OnDisconnected != nil {
-				s.opts.OnDisconnected(err)
-			}
+			s.triggerDisconnect(err)
 			return
 		}
 		go func(st net.Conn) {

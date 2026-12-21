@@ -120,6 +120,23 @@ func NewManager() *Manager {
 	return m
 }
 
+func removeStageEventually(stagePath string) {
+	if stagePath == "" {
+		return
+	}
+	if err := os.Remove(stagePath); err == nil || os.IsNotExist(err) {
+		return
+	}
+	// On Windows, a concurrent read-only handle opened by Explorer/Files App/Defender may briefly lock the stage file.
+	go func(p string) {
+		for _, delay := range []time.Duration{2 * time.Second, 5 * time.Second, 15 * time.Second, 30 * time.Second} {
+			time.Sleep(delay)
+			if err := os.Remove(p); err == nil || os.IsNotExist(err) {
+				return
+			}
+		}
+	}(stagePath)
+}
 func cleanupOrphanStages() {
 	dir := StageDir()
 	entries, err := os.ReadDir(dir)
@@ -504,7 +521,7 @@ func (m *Manager) runStagedTask(t *Task) {
 		t.CanRetry = false
 		t.stagePath = ""
 		m.mu.Unlock()
-		_ = os.Remove(stagePath)
+		removeStageEventually(stagePath)
 		if onDone != nil {
 			onDone(true)
 		}
@@ -521,7 +538,7 @@ func (m *Manager) runStagedTask(t *Task) {
 		t.CanRetry = false
 		t.stagePath = ""
 		m.mu.Unlock()
-		_ = os.Remove(stagePath)
+		removeStageEventually(stagePath)
 		if onDone != nil {
 			onDone(false)
 		}

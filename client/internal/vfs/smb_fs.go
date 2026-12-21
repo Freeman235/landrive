@@ -4,6 +4,7 @@ package vfs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -56,15 +57,21 @@ func (h *smbHandle) closeFileLocked() {
 	}
 }
 
-func (h *smbHandle) ensureOpenLocked() (*smb2.File, error) {
+func (h *smbHandle) ensureOpenLocked(fs *SMBUnionFS) (*smb2.File, error) {
 	if h.file != nil {
 		return h.file, nil
 	}
-	if h.unlinked || h.ms == nil {
+	if h.unlinked {
 		return nil, os.ErrNotExist
 	}
+	ms, sub, isVRoot, ok := fs.resolve(h.fullPath)
+	if !ok || isVRoot || sub == "." {
+		return nil, os.ErrNotExist
+	}
+	h.ms = ms
+	h.relPath = sub
 	reopenFlags := h.osFlags &^ (os.O_CREATE | os.O_EXCL | os.O_TRUNC)
-	f, err := h.ms.share.OpenFile(h.relPath, reopenFlags, 0666)
+	f, err := ms.share.OpenFile(sub, reopenFlags, 0666)
 	if err != nil {
 		return nil, err
 	}
@@ -99,11 +106,25 @@ type SMBUnionFS struct {
 	singleShareRoot bool
 	chunks          *ChunkCache
 	meta            *MetaCache
-	conn            net.Conn
-	session         *smb2.Session
 
+	// Connection config retained in-memory for transparent auto-reconnect & keepalive.
+	host      string
+	port      int
+	domain    string
+	username  string
+	password  string
+	shareDefs []config.SMBShareMount
+
+	connMu     sync.RWMutex
+	reconnMu   sync.Mutex
+	connGen    uint64
+	conn       net.Conn
+	session    *smb2.Session
 	shares     []*smbMountedShare
 	byAliasLow map[string]*smbMountedShare
+
+	stopCh    chan struct{}
+	closeOnce sync.Once
 
 	hMu    sync.RWMutex
 	nextFH atomic.Uint64
@@ -151,38 +172,28 @@ func ProbeSMBShares(host string, port int, domain, username, password string) ([
 	return out, nil
 }
 
-func NewSMBUnionFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cacheSizeMB int, disk *DiskCache, uploader *upload.Manager, asyncUpload bool) (*SMBUnionFS, error) {
-	port := cfg.Port
+func dialSMBShares(host string, port int, domain, username, password string, shareDefs []config.SMBShareMount) (net.Conn, *smb2.Session, []*smbMountedShare, map[string]*smbMountedShare, error) {
 	if port <= 0 {
 		port = 445
 	}
-	addr := net.JoinHostPort(strings.TrimSpace(cfg.Host), fmt.Sprintf("%d", port))
-	conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
+	addr := net.JoinHostPort(strings.TrimSpace(host), fmt.Sprintf("%d", port))
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 15 * time.Second}
+	conn, err := dialer.Dial("tcp", addr)
 	if err != nil {
-		return nil, fmt.Errorf("连接 SMB 服务器 %s 失败: %w", addr, err)
+		return nil, nil, nil, nil, fmt.Errorf("连接 SMB 服务器 %s 失败: %w", addr, err)
 	}
 
 	d := &smb2.Dialer{
 		Initiator: &smb2.NTLMInitiator{
-			User:     cfg.Username,
-			Password: cfg.GetPassword(),
-			Domain:   cfg.Domain,
+			User:     username,
+			Password: password,
+			Domain:   domain,
 		},
 	}
 	sess, err := d.Dial(conn)
 	if err != nil {
 		_ = conn.Close()
-		return nil, fmt.Errorf("SMB 认证失败: %w", err)
-	}
-
-	shareDefs := cfg.SMBShares
-	if len(shareDefs) == 0 && strings.TrimSpace(cfg.ShareName) != "" {
-		shareDefs = []config.SMBShareMount{{ShareName: strings.TrimSpace(cfg.ShareName)}}
-	}
-	if len(shareDefs) == 0 {
-		_ = sess.Logoff()
-		_ = conn.Close()
-		return nil, fmt.Errorf("请至少选择或添加一个 NAS SMB 共享目录")
+		return nil, nil, nil, nil, fmt.Errorf("SMB 认证失败: %w", err)
 	}
 
 	mounted := make([]*smbMountedShare, 0, len(shareDefs))
@@ -204,7 +215,7 @@ func NewSMBUnionFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cach
 			}
 			_ = sess.Logoff()
 			_ = conn.Close()
-			return nil, fmt.Errorf("挂载 SMB 共享「%s」失败: %w", sName, err)
+			return nil, nil, nil, nil, fmt.Errorf("挂载 SMB 共享「%s」失败: %w", sName, err)
 		}
 		ms := &smbMountedShare{alias: alias, shareName: sName, share: sh}
 		mounted = append(mounted, ms)
@@ -213,10 +224,54 @@ func NewSMBUnionFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cach
 	if len(mounted) == 0 {
 		_ = sess.Logoff()
 		_ = conn.Close()
-		return nil, fmt.Errorf("未找到有效的 SMB 共享配置")
+		return nil, nil, nil, nil, fmt.Errorf("未找到有效的 SMB 共享配置")
+	}
+	return conn, sess, mounted, byAlias, nil
+}
+
+func isSMBConnErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, kw := range []string{
+		"connection error", "broken pipe", "reset by peer", "forcibly closed",
+		"closed network connection", "session", "transport", "i/o timeout",
+		"eof", "aborted", "connection refused", "network name is no longer available",
+	} {
+		if strings.Contains(msg, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func NewSMBUnionFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cacheSizeMB int, disk *DiskCache, uploader *upload.Manager, asyncUpload bool) (*SMBUnionFS, error) {
+	port := cfg.Port
+	if port <= 0 {
+		port = 445
+	}
+	shareDefs := append([]config.SMBShareMount(nil), cfg.SMBShares...)
+	if len(shareDefs) == 0 && strings.TrimSpace(cfg.ShareName) != "" {
+		shareDefs = []config.SMBShareMount{{ShareName: strings.TrimSpace(cfg.ShareName)}}
+	}
+	if len(shareDefs) == 0 {
+		return nil, fmt.Errorf("请至少选择或添加一个 NAS SMB 共享目录")
+	}
+	pwd := cfg.GetPassword()
+	conn, sess, mounted, byAlias, err := dialSMBShares(cfg.Host, port, cfg.Domain, cfg.Username, pwd, shareDefs)
+	if err != nil {
+		return nil, err
 	}
 
-	return &SMBUnionFS{
+	fs := &SMBUnionFS{
 		readySignal:     newReadySignal(),
 		driveID:         cfg.ID,
 		driveLetter:     config.NormalizeDriveLetter(cfg.DriveLetter),
@@ -226,12 +281,124 @@ func NewSMBUnionFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cach
 		singleShareRoot: cfg.SingleShareRoot && len(mounted) == 1,
 		chunks:          NewChunkCacheWithDisk(cfg.ID, cacheSizeMB, readAheadKB, disk),
 		meta:            NewMetaCache(fileInfoTimeoutMs),
+		host:            strings.TrimSpace(cfg.Host),
+		port:            port,
+		domain:          cfg.Domain,
+		username:        cfg.Username,
+		password:        pwd,
+		shareDefs:       shareDefs,
+		connGen:         1,
 		conn:            conn,
 		session:         sess,
 		shares:          mounted,
 		byAliasLow:      byAlias,
+		stopCh:          make(chan struct{}),
 		byFH:            make(map[uint64]*smbHandle),
-	}, nil
+	}
+	go fs.keepaliveLoop()
+	return fs, nil
+}
+
+func (fs *SMBUnionFS) currentConnGen() uint64 {
+	fs.connMu.RLock()
+	g := fs.connGen
+	fs.connMu.RUnlock()
+	return g
+}
+
+func (fs *SMBUnionFS) keepaliveLoop() {
+	ticker := time.NewTicker(25 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-fs.stopCh:
+			return
+		case <-ticker.C:
+			fs.connMu.RLock()
+			gen := fs.connGen
+			var probe *smbMountedShare
+			if len(fs.shares) > 0 {
+				probe = fs.shares[0]
+			}
+			fs.connMu.RUnlock()
+			if probe == nil {
+				continue
+			}
+			if _, err := probe.share.Stat("."); err != nil && isSMBConnErr(err) {
+				_ = fs.reconnect(gen, err)
+			}
+		}
+	}
+}
+
+// reconnect transparently rebuilds the SMB2 TCP/Session/Share mounts when NAS drops idle connections or WiFi blips.
+func (fs *SMBUnionFS) reconnect(failedGen uint64, cause error) error {
+	select {
+	case <-fs.stopCh:
+		return os.ErrClosed
+	default:
+	}
+
+	fs.reconnMu.Lock()
+	defer fs.reconnMu.Unlock()
+
+	select {
+	case <-fs.stopCh:
+		return os.ErrClosed
+	default:
+	}
+	if fs.currentConnGen() != failedGen {
+		return nil // Already reconnected by another goroutine
+	}
+
+	applog.Warn("SMB", fs.driveID, "SMB 连接 (%s) 异常 (%v)，正在自动重连...", fs.host, cause)
+	newConn, newSess, newShares, newByAlias, err := dialSMBShares(fs.host, fs.port, fs.domain, fs.username, fs.password, fs.shareDefs)
+	if err != nil {
+		applog.Warn("SMB", fs.driveID, "SMB 自动重连 (%s) 失败: %v", fs.host, err)
+		return err
+	}
+
+	fs.connMu.Lock()
+	oldShares := fs.shares
+	oldSess := fs.session
+	oldConn := fs.conn
+	fs.conn = newConn
+	fs.session = newSess
+	fs.shares = newShares
+	fs.byAliasLow = newByAlias
+	fs.connGen++
+	fs.connMu.Unlock()
+
+	// Close stale per-handle SMB2 file objects so subsequent I/O reopens cleanly on the new session.
+	fs.hMu.RLock()
+	handles := make([]*smbHandle, 0, len(fs.byFH))
+	for _, h := range fs.byFH {
+		handles = append(handles, h)
+	}
+	fs.hMu.RUnlock()
+	for _, h := range handles {
+		h.mu.Lock()
+		h.file = nil
+		if ms, _, _, ok := fs.resolve(h.fullPath); ok && ms != nil {
+			h.ms = ms
+		}
+		h.mu.Unlock()
+	}
+
+	go func() {
+		for _, m := range oldShares {
+			_ = m.share.Umount()
+		}
+		if oldSess != nil {
+			_ = oldSess.Logoff()
+		}
+		if oldConn != nil {
+			_ = oldConn.Close()
+		}
+	}()
+
+	applog.Info("SMB", fs.driveID, "SMB 连接 (%s) 已自动恢复", fs.host)
+	return nil
 }
 
 func (fs *SMBUnionFS) Init() {
@@ -268,6 +435,9 @@ func (fs *SMBUnionFS) invalidatePathCache(p string) {
 }
 
 func (fs *SMBUnionFS) CloseBackend() {
+	fs.closeOnce.Do(func() {
+		close(fs.stopCh)
+	})
 	fs.ClearCache()
 	fs.hMu.Lock()
 	for id, h := range fs.byFH {
@@ -278,14 +448,23 @@ func (fs *SMBUnionFS) CloseBackend() {
 	}
 	fs.hMu.Unlock()
 
-	for _, m := range fs.shares {
+	fs.connMu.Lock()
+	shares := fs.shares
+	sess := fs.session
+	conn := fs.conn
+	fs.shares = nil
+	fs.session = nil
+	fs.conn = nil
+	fs.connMu.Unlock()
+
+	for _, m := range shares {
 		_ = m.share.Umount()
 	}
-	if fs.session != nil {
-		_ = fs.session.Logoff()
+	if sess != nil {
+		_ = sess.Logoff()
 	}
-	if fs.conn != nil {
-		_ = fs.conn.Close()
+	if conn != nil {
+		_ = conn.Close()
 	}
 }
 
@@ -353,6 +532,11 @@ func (fs *SMBUnionFS) closeHandlesUnderPrefix(p string, markUnlinked bool) {
 
 func (fs *SMBUnionFS) resolve(p string) (ms *smbMountedShare, subPath string, isVirtualRoot bool, ok bool) {
 	cleaned := strings.TrimPrefix(path.Clean("/"+strings.ReplaceAll(p, `\`, "/")), "/")
+	fs.connMu.RLock()
+	defer fs.connMu.RUnlock()
+	if len(fs.shares) == 0 {
+		return nil, "", false, false
+	}
 	if fs.singleShareRoot {
 		if cleaned == "" || cleaned == "." {
 			return fs.shares[0], ".", false, true
@@ -373,10 +557,17 @@ func (fs *SMBUnionFS) resolve(p string) (ms *smbMountedShare, subPath string, is
 	return m, parts[1], false, true
 }
 
+func (fs *SMBUnionFS) snapshotShares() []*smbMountedShare {
+	fs.connMu.RLock()
+	out := append([]*smbMountedShare(nil), fs.shares...)
+	fs.connMu.RUnlock()
+	return out
+}
+
 func (fs *SMBUnionFS) GetSpaceInfo() SpaceInfo {
 	var totalBytes, freeBytes uint64
 	seenVol := make(map[string]struct{})
-	for _, m := range fs.shares {
+	for _, m := range fs.snapshotShares() {
 		info, err := m.share.Statfs(".")
 		if err != nil || info == nil {
 			continue
@@ -551,11 +742,22 @@ func (fs *SMBUnionFS) Getattr(p string, stat *fuse.Stat_t, fh uint64) int {
 			return 0
 		}
 	}
+	gen := fs.currentConnGen()
 	fi, err := ms.share.Stat(sub)
+	if err != nil && isSMBConnErr(err) {
+		if fs.reconnect(gen, err) == nil {
+			if ms2, sub2, _, ok2 := fs.resolve(p); ok2 && ms2 != nil {
+				ms, sub = ms2, sub2
+				fi, err = ms.share.Stat(sub)
+			}
+		}
+	}
 	if err != nil {
 		rc := mapOSFileErr(err)
 		if rc == -fuse.ENOENT {
 			fs.meta.PutNotFound(p)
+		} else if rc == -fuse.EIO {
+			applog.Warn("SMB", fs.driveID, "查询属性 %s 失败: %v", p, err)
 		}
 		return rc
 	}
@@ -595,7 +797,7 @@ func (fs *SMBUnionFS) Readdir(p string, fill func(name string, stat *fuse.Stat_t
 	}
 	if isVRoot {
 		now := time.Now()
-		for _, m := range fs.shares {
+		for _, m := range fs.snapshotShares() {
 			var st fuse.Stat_t
 			fillPosixStat(&st, true, 0, now, fs.readOnly)
 			if !fill(m.alias, &st, 0) {
@@ -642,8 +844,18 @@ func (fs *SMBUnionFS) Readdir(p string, fill func(name string, stat *fuse.Stat_t
 		return 0
 	}
 
+	gen := fs.currentConnGen()
 	entries, err := ms.share.ReadDir(sub)
+	if err != nil && isSMBConnErr(err) {
+		if fs.reconnect(gen, err) == nil {
+			if ms2, sub2, _, ok2 := fs.resolve(p); ok2 && ms2 != nil {
+				ms, sub = ms2, sub2
+				entries, err = ms.share.ReadDir(sub)
+			}
+		}
+	}
 	if err != nil {
+		applog.Warn("SMB", fs.driveID, "列出目录 %s 失败: %v", p, err)
 		return mapOSFileErr(err)
 	}
 	cached := make([]CachedAttr, 0, len(entries))
@@ -698,9 +910,20 @@ func (fs *SMBUnionFS) Mkdir(p string, mode uint32) int {
 	if !ok || isVRoot || sub == "." {
 		return -fuse.EACCES
 	}
-	rc := mapOSFileErr(ms.share.Mkdir(sub, 0755))
+	gen := fs.currentConnGen()
+	err := ms.share.Mkdir(sub, 0755)
+	if err != nil && isSMBConnErr(err) {
+		if fs.reconnect(gen, err) == nil {
+			if ms2, sub2, _, ok2 := fs.resolve(p); ok2 && ms2 != nil {
+				err = ms2.share.Mkdir(sub2, 0755)
+			}
+		}
+	}
+	rc := mapOSFileErr(err)
 	if rc == 0 {
 		fs.meta.Invalidate(p)
+	} else {
+		applog.Warn("SMB", fs.driveID, "创建目录 %s 失败: %v", p, err)
 	}
 	return rc
 }
@@ -714,7 +937,15 @@ func (fs *SMBUnionFS) Rmdir(p string) int {
 		return -fuse.EACCES
 	}
 	fs.closeHandlesUnderPrefix(p, true)
+	gen := fs.currentConnGen()
 	err := ms.share.Remove(sub)
+	if err != nil && isSMBConnErr(err) {
+		if fs.reconnect(gen, err) == nil {
+			if ms2, sub2, _, ok2 := fs.resolve(p); ok2 && ms2 != nil {
+				err = ms2.share.Remove(sub2)
+			}
+		}
+	}
 	rc := mapOSFileErr(err)
 	if rc == 0 {
 		fs.chunks.InvalidatePrefix(p)
@@ -768,9 +999,22 @@ func (fs *SMBUnionFS) openCommon(p string, flags int) (int, uint64) {
 		}
 	}
 
+	gen := fs.currentConnGen()
 	f, err := ms.share.OpenFile(sub, osFlags, 0666)
+	if err != nil && isSMBConnErr(err) {
+		if fs.reconnect(gen, err) == nil {
+			if ms2, sub2, _, ok2 := fs.resolve(p); ok2 && ms2 != nil {
+				ms, sub = ms2, sub2
+				f, err = ms.share.OpenFile(sub, osFlags, 0666)
+			}
+		}
+	}
 	if err != nil {
-		return mapOSFileErr(err), ^uint64(0)
+		rc := mapOSFileErr(err)
+		if rc == -fuse.EIO {
+			applog.Warn("SMB", fs.driveID, "打开文件 %s 失败: %v", p, err)
+		}
+		return rc, ^uint64(0)
 	}
 
 	// Stage newly created / truncated non-temp files locally so Explorer finishes immediately
@@ -876,14 +1120,38 @@ func (fs *SMBUnionFS) Read(p string, buff []byte, ofst int64, fh uint64) int {
 		})
 	}
 	return fs.chunks.Read(fullPath, h.getVer(), buff, ofst, &h.cursor, func(dst []byte, off int64) (int, int) {
+		gen := fs.currentConnGen()
 		h.mu.Lock()
-		f, oErr := h.ensureOpenLocked()
+		f, oErr := h.ensureOpenLocked(fs)
 		if oErr != nil {
 			h.mu.Unlock()
-			return 0, mapOSFileErr(oErr)
+			if isSMBConnErr(oErr) && fs.reconnect(gen, oErr) == nil {
+				h.mu.Lock()
+				f, oErr = h.ensureOpenLocked(fs)
+				if oErr != nil {
+					h.mu.Unlock()
+					return 0, mapOSFileErr(oErr)
+				}
+			} else {
+				return 0, mapOSFileErr(oErr)
+			}
 		}
 		n, err := f.ReadAt(dst, off)
-		h.mu.Unlock()
+		if err != nil && err != io.EOF && isSMBConnErr(err) {
+			h.closeFileLocked()
+			h.mu.Unlock()
+			if fs.reconnect(gen, err) == nil {
+				h.mu.Lock()
+				if f2, oErr2 := h.ensureOpenLocked(fs); oErr2 == nil {
+					n, err = f2.ReadAt(dst, off)
+				} else {
+					err = oErr2
+				}
+				h.mu.Unlock()
+			}
+		} else {
+			h.mu.Unlock()
+		}
 		if err != nil && err != io.EOF {
 			return 0, mapOSFileErr(err)
 		}
@@ -913,12 +1181,45 @@ func (fs *SMBUnionFS) Write(p string, buff []byte, ofst int64, fh uint64) int {
 		}
 		return n
 	}
-	f, oErr := h.ensureOpenLocked()
+	gen := fs.currentConnGen()
+	f, oErr := h.ensureOpenLocked(fs)
 	if oErr != nil {
 		h.mu.Unlock()
-		return mapOSFileErr(oErr)
+		if isSMBConnErr(oErr) && fs.reconnect(gen, oErr) == nil {
+			h.mu.Lock()
+			f, oErr = h.ensureOpenLocked(fs)
+			if oErr != nil {
+				h.mu.Unlock()
+				return mapOSFileErr(oErr)
+			}
+		} else {
+			return mapOSFileErr(oErr)
+		}
 	}
 	n, err := f.WriteAt(buff, ofst)
+	if err != nil && isSMBConnErr(err) {
+		h.closeFileLocked()
+		h.mu.Unlock()
+		if fs.reconnect(gen, err) == nil {
+			h.mu.Lock()
+			if f2, oErr2 := h.ensureOpenLocked(fs); oErr2 == nil {
+				n, err = f2.WriteAt(buff, ofst)
+			} else {
+				err = oErr2
+			}
+			if err == nil {
+				h.dirty = true
+			}
+			fullPath := h.fullPath
+			h.mu.Unlock()
+			fs.invalidatePathCache(fullPath)
+			if err != nil {
+				return mapOSFileErr(err)
+			}
+			return n
+		}
+		return mapOSFileErr(err)
+	}
 	if err == nil {
 		h.dirty = true
 	}
@@ -959,33 +1260,49 @@ func (fs *SMBUnionFS) Fsync(p string, datasync bool, fh uint64) int {
 }
 
 func (fs *SMBUnionFS) uploadStageToSMB(ctx context.Context, ms *smbMountedShare, sub, fullPath, stagePath string, desiredMtime time.Time, onProgress func(int64)) error {
-	src, err := os.Open(stagePath)
-	if err != nil {
-		return err
-	}
-	defer src.Close()
-
-	dst, err := ms.share.OpenFile(sub, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0666)
-	if err != nil {
-		return err
-	}
-	if err := copyWithProgress(ctx, dst, src, onProgress); err != nil {
-		_ = dst.Close()
-		if ctx != nil && ctx.Err() != nil {
-			_ = ms.share.Remove(sub)
+	doUpload := func(curMS *smbMountedShare, curSub string) error {
+		src, err := os.Open(stagePath)
+		if err != nil {
+			return err
 		}
-		return err
+		defer src.Close()
+
+		dst, err := curMS.share.OpenFile(curSub, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0666)
+		if err != nil {
+			return err
+		}
+		if err := copyWithProgress(ctx, dst, src, onProgress); err != nil {
+			_ = dst.Close()
+			if ctx != nil && ctx.Err() != nil {
+				_ = curMS.share.Remove(curSub)
+			}
+			return err
+		}
+		if err := dst.Close(); err != nil {
+			return err
+		}
+		if pend, ok := fs.uploader.LookupPending(fs.driveID, fullPath); ok && !pend.ModTime.IsZero() {
+			desiredMtime = pend.ModTime
+		}
+		if !desiredMtime.IsZero() {
+			_ = curMS.share.Chtimes(curSub, desiredMtime, desiredMtime)
+		}
+		return nil
 	}
-	if err := dst.Close(); err != nil {
-		return err
+
+	gen := fs.currentConnGen()
+	if curMS, curSub, _, ok := fs.resolve(fullPath); ok && curMS != nil {
+		ms, sub = curMS, curSub
 	}
-	if pend, ok := fs.uploader.LookupPending(fs.driveID, fullPath); ok && !pend.ModTime.IsZero() {
-		desiredMtime = pend.ModTime
+	err := doUpload(ms, sub)
+	if err != nil && isSMBConnErr(err) && (ctx == nil || ctx.Err() == nil) {
+		if fs.reconnect(gen, err) == nil {
+			if curMS, curSub, _, ok := fs.resolve(fullPath); ok && curMS != nil {
+				err = doUpload(curMS, curSub)
+			}
+		}
 	}
-	if !desiredMtime.IsZero() {
-		_ = ms.share.Chtimes(sub, desiredMtime, desiredMtime)
-	}
-	return nil
+	return err
 }
 
 // commitStageHandle flushes a staged write synchronously (for files <= 256 KB) or registers it in the
@@ -1106,7 +1423,7 @@ func (fs *SMBUnionFS) Truncate(p string, size int64, fh uint64) int {
 				}
 				return 0
 			}
-			f, oErr := h.ensureOpenLocked()
+			f, oErr := h.ensureOpenLocked(fs)
 			if oErr != nil {
 				h.mu.Unlock()
 				return mapOSFileErr(oErr)
@@ -1161,7 +1478,19 @@ func (fs *SMBUnionFS) Rename(oldp, newp string) int {
 		fs.meta.InvalidateTree(newp)
 	}()
 	if oldMS == newMS {
-		if err := oldMS.share.Rename(oldSub, newSub); err != nil {
+		gen := fs.currentConnGen()
+		err := oldMS.share.Rename(oldSub, newSub)
+		if err != nil && isSMBConnErr(err) {
+			if fs.reconnect(gen, err) == nil {
+				if ms1, s1, _, k1 := fs.resolve(oldp); k1 && ms1 != nil {
+					if ms2, s2, _, k2 := fs.resolve(newp); k2 && ms2 != nil {
+						oldMS, oldSub, newMS, newSub = ms1, s1, ms2, s2
+						err = oldMS.share.Rename(oldSub, newSub)
+					}
+				}
+			}
+		}
+		if err != nil {
 			// Fallback overwrite for atomic Office saves when target exists (never delete source on case-only rename!)
 			if !strings.EqualFold(oldSub, newSub) {
 				_ = oldMS.share.Remove(newSub)
@@ -1220,7 +1549,15 @@ func (fs *SMBUnionFS) Unlink(p string) int {
 	// Close any local open SMB2 handles on this path first because WinFsp invokes Unlink()
 	// during Cleanup BEFORE Release(), and go-smb2 OpenFile omits FILE_SHARE_DELETE.
 	closedHandles := fs.closeHandlesForPath(p, true)
+	gen := fs.currentConnGen()
 	err := ms.share.Remove(sub)
+	if err != nil && isSMBConnErr(err) {
+		if fs.reconnect(gen, err) == nil {
+			if ms2, sub2, _, ok2 := fs.resolve(p); ok2 && ms2 != nil {
+				err = ms2.share.Remove(sub2)
+			}
+		}
+	}
 	rc := mapOSFileErr(err)
 	if rc == 0 {
 		fs.invalidatePathCache(p)

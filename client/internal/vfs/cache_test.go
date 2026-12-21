@@ -3,6 +3,8 @@ package vfs
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"os"
 	"sync/atomic"
 	"testing"
@@ -350,5 +352,17 @@ func TestPendingModTimePreservationDuringBackgroundUpload(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatalf("timed out waiting for upload worker")
+	}
+}
+
+func TestSMBConnErrDetection(t *testing.T) {
+	if !isSMBConnErr(io.EOF) {
+		t.Fatalf("expected io.EOF to be treated as SMB connection error")
+	}
+	if !isSMBConnErr(errors.New("connection error: wsarecv: An existing connection was forcibly closed by the remote host")) {
+		t.Fatalf("expected forcibly closed error to trigger SMB reconnect")
+	}
+	if isSMBConnErr(os.ErrNotExist) || isSMBConnErr(os.ErrPermission) {
+		t.Fatalf("expected normal filesystem errors not to trigger SMB reconnect")
 	}
 }

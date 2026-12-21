@@ -558,13 +558,15 @@ func (m *DriveManager) reconnectLanDriveLoop(driveID string) {
 	m.mu.Unlock()
 	m.emitChanged()
 
-	backoff := time.Second
+	backoff := 300 * time.Millisecond
+	attempt := 0
 	for {
 		select {
 		case <-stopCh:
 			return
 		case <-time.After(backoff):
 		}
+		attempt++
 
 		drv, exists := m.cfg.GetDrive(driveID)
 		if !exists {
@@ -593,6 +595,7 @@ func (m *DriveManager) reconnectLanDriveLoop(driveID string) {
 				if ldFS != nil {
 					ldFS.MarkHandleRevoked(handleID, relPath, reason)
 				}
+				applog.Warn("LANDRIVE", driveID, "管理员强制解除了句柄 #%d (%s)", handleID, relPath)
 			},
 			OnLockConflict: func(ev protocol.LockConflictNotifyPush) {
 				if m.OnLockConflict != nil {
@@ -600,6 +603,7 @@ func (m *DriveManager) reconnectLanDriveLoop(driveID string) {
 				}
 			},
 			OnDisconnected: func(dErr error) {
+				applog.Warn("LANDRIVE", driveID, "连接中断 (%v)，正在自动重连...", dErr)
 				go m.reconnectLanDriveLoop(driveID)
 			},
 		})
@@ -622,8 +626,14 @@ func (m *DriveManager) reconnectLanDriveLoop(driveID string) {
 			m.emitChanged()
 			return
 		}
+		if attempt == 1 || attempt%4 == 0 {
+			applog.Warn("LANDRIVE", driveID, "磁盘「%s」自动重连第 %d 次失败: %v", drv.Name, attempt, err)
+		}
 		if backoff < 16*time.Second {
 			backoff *= 2
+			if backoff > 16*time.Second {
+				backoff = 16 * time.Second
+			}
 		}
 	}
 }

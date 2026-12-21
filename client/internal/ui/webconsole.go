@@ -213,7 +213,7 @@ func (wc *WebConsole) auth(next http.HandlerFunc) http.HandlerFunc {
 func (wc *WebConsole) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	autoStart, minTray, fiTimeout, raKB, cacheMB, diskMB, mountNet, asyncUp := wc.cfg.GetOptions()
 	writeJSONResp(w, http.StatusOK, map[string]interface{}{
-		"version":           "2.0.8",
+		"version":           "2.0.9",
 		"drives":            wc.mgr.ListViews(),
 		"available_letters": vfs.ListAvailableDrives(""),
 		"winfsp":            vfs.EnsureWinFspEnv(),
