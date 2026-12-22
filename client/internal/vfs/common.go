@@ -161,6 +161,8 @@ func mountFuseHost(fsImpl MountableFS, driveLetter, volName, volumePrefix string
 		"-o", "fsname=LanDrive",
 	}
 	if strings.TrimSpace(volumePrefix) != "" {
+		// Pre-register clean _LabelFromReg so Explorer/Files App hide "(\\landrive)" from the very first refresh.
+		SetNetworkDriveFriendlyLabel(volumePrefix, safeVol)
 		// Pass as standalone --VolumePrefix=\Server\Share so spaces/commas/Chinese names are preserved verbatim in WinFsp FUSE.
 		mountOpts = append(mountOpts, "--VolumePrefix="+volumePrefix)
 	}
@@ -202,11 +204,17 @@ func mountFuseHost(fsImpl MountableFS, driveLetter, volName, volumePrefix string
 			}
 			time.Sleep(80 * time.Millisecond)
 		}
+		if strings.TrimSpace(volumePrefix) != "" {
+			SetNetworkDriveFriendlyLabel(volumePrefix, safeVol)
+		}
 		NotifyExplorerDriveAdded(driveLetter)
-		go func(dl string) {
+		go func(dl, vp, lbl string) {
 			time.Sleep(500 * time.Millisecond)
+			if strings.TrimSpace(vp) != "" {
+				SetNetworkDriveFriendlyLabel(vp, lbl)
+			}
 			NotifyExplorerDriveAdded(dl)
-		}(driveLetter)
+		}(driveLetter, volumePrefix, safeVol)
 		return host, nil
 	case <-time.After(12 * time.Second):
 		_ = host.Unmount()

@@ -214,3 +214,15 @@ func TestWatchdogFailureThresholdPreventsMUPFalseRemount(t *testing.T) {
 		t.Fatalf("expected threshold=3 for reconnecting session, got %d", got)
 	}
 }
+
+func TestMountPoints2SubKeyFormatting(t *testing.T) {
+	if got := mountPoints2SubKey(`\landrive\绿联NAS`); got != "##landrive#绿联NAS" {
+		t.Fatalf("unexpected MountPoints2 subkey: %q", got)
+	}
+	if got := mountPoints2SubKey(`\\landrive\一卷文件中转站\`); got != "##landrive#一卷文件中转站" {
+		t.Fatalf("unexpected MountPoints2 subkey: %q", got)
+	}
+	if got := mountPoints2SubKey(""); got != "" {
+		t.Fatalf("expected empty subkey for empty prefix, got %q", got)
+	}
+}

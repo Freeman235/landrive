@@ -2,7 +2,7 @@
 ; Compliant with SPEC Section 9.1, 9.3 & CR-01 (No UPX, No hidden PowerShell Defender tampering)
 
 #define MyAppName "LanDrive Server"
-#define MyAppVersion "2.0.14"
+#define MyAppVersion "2.0.15"
 #define MyAppPublisher "LanDrive Project"
 #define MyAppExeName "landrive-server.exe"
 #define MyTrayExeName "landrive-server-tray.exe"

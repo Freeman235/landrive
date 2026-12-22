@@ -36,6 +36,7 @@ const (
 	shcneDriveAdd     = 0x00000100
 	shcneDriveRemoved = 0x00000080
 	shcneUpdateDir    = 0x00001000
+	shcneUpdateItem   = 0x00002000
 	shcnfIdList       = 0x0000
 	shcnfPathW        = 0x0005
 	shcnfFlush        = 0x1000
@@ -292,6 +293,34 @@ func TryRelaunchNonElevated(extraArgs ...string) bool {
 	return false
 }
 
+func mountPoints2SubKey(volumePrefix string) string {
+	p := strings.TrimSpace(strings.ReplaceAll(volumePrefix, "/", `\`))
+	p = strings.TrimLeft(p, `\`)
+	p = strings.TrimRight(p, `\`)
+	if p == "" {
+		return ""
+	}
+	return "##" + strings.ReplaceAll(p, `\`, "#")
+}
+
+// SetNetworkDriveFriendlyLabel writes Explorer's HKCU MountPoints2 _LabelFromReg so Windows Explorer
+// and Files App display a clean drive name ("绿联NAS (Y:)") without the redundant "(\\landrive)" suffix,
+// while preserving DRIVE_REMOTE network drive semantics.
+func SetNetworkDriveFriendlyLabel(volumePrefix, friendlyName string) {
+	subKey := mountPoints2SubKey(volumePrefix)
+	label := strings.TrimSpace(friendlyName)
+	if subKey == "" || label == "" {
+		return
+	}
+	regPath := `Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2\` + subKey
+	k, _, err := registry.CreateKey(registry.CURRENT_USER, regPath, registry.SET_VALUE)
+	if err != nil {
+		return
+	}
+	_ = k.SetStringValue("_LabelFromReg", label)
+	_ = k.Close()
+}
+
 // NotifyExplorerDriveAdded broadcasts SHCNE_DRIVEADD, SHCNE_UPDATEDIR (This PC), and synchronous marshaled WM_DEVICECHANGE
 // so Explorer displays the newly mounted drive immediately without reboot.
 func NotifyExplorerDriveAdded(drive string) {
@@ -315,6 +344,9 @@ func notifyExplorerDrive(drive string, added bool) {
 			evt = uintptr(shcneDriveAdd)
 		}
 		procSHChangeNotify.Call(evt, shcnfPathW|shcnfFlush, uintptr(unsafe.Pointer(ptr)), 0)
+		if added {
+			procSHChangeNotify.Call(shcneUpdateItem, shcnfPathW|shcnfFlush, uintptr(unsafe.Pointer(ptr)), 0)
+		}
 	}
 
 	// Also refresh the "This PC" (CSIDL_DRIVES) shell folder so open Explorer windows update immediately.

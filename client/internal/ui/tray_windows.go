@@ -145,7 +145,7 @@ func RunApp(cfg *config.ClientConfig, mgr *vfs.DriveManager, startMinimized bool
 	}
 
 	st := vfs.EnsureWinFspEnv()
-	applog.Info("SYSTEM", "", "LanDrive v2.0.14 已启动，%s", st.DiagnosticMsg)
+	applog.Info("SYSTEM", "", "LanDrive v2.0.15 已启动，%s", st.DiagnosticMsg)
 
 	// Lock the Win32 tray message loop onto a dedicated OS thread.
 	runtime.LockOSThread()
