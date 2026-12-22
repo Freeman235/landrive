@@ -453,24 +453,59 @@
     border: 1px solid #d1d5db;
     border-radius: 8px;
     background: #f8fafc;
-    padding: 10px 12px;
-    max-height: 185px;
+    padding: 8px 10px;
+    max-height: 225px;
     overflow-y: auto;
   }
   .smb-share-item {
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 5px 4px;
+    gap: 6px;
+    padding: 6px 4px;
     border-bottom: 1px solid #e5e7eb;
+    flex-wrap: nowrap;
   }
   .smb-share-item:last-child { border-bottom: none; }
-  .smb-alias-input {
-    width: 150px !important;
+  .smb-share-tag {
+    font-size: 12px;
+    font-weight: 600;
+    color: #1e293b;
+    min-width: 88px;
+    max-width: 118px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .smb-sub-input {
+    flex: 1;
+    min-width: 100px;
     padding: 3px 7px !important;
     font-size: 12px !important;
-    margin-left: auto;
   }
+  .smb-alias-input {
+    width: 112px !important;
+    padding: 3px 7px !important;
+    font-size: 12px !important;
+  }
+  .smb-dir-list {
+    border: 1px solid #e2e8f0;
+    border-radius: 8px;
+    background: #f8fafc;
+    max-height: 260px;
+    overflow-y: auto;
+    margin-top: 8px;
+  }
+  .smb-dir-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 12px;
+    border-bottom: 1px solid #e5e7eb;
+    cursor: pointer;
+    font-size: 13px;
+  }
+  .smb-dir-row:last-child { border-bottom: none; }
+  .smb-dir-row:hover { background: #eff6ff; color: #1d4ed8; }
 
   .empty-state {
     text-align: center;
@@ -882,22 +917,23 @@
           <input id="fSftpPassphrase" type="password" placeholder="可选" />
         </div>
 
-        <!-- SMB Multi-share aggregation panel -->
+        <!-- SMB Multi-share & subdirectory aggregation panel -->
         <div class="field form-full proto-sec sec-smb hidden">
           <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
-            <label style="margin:0;">选择要合并挂载到同一盘符的 NAS 共享目录（支持多选聚合）</label>
+            <label style="margin:0;">选择要合并挂载到同一盘符的 NAS 共享或子目录（支持跨共享多子目录聚合）</label>
             <button type="button" class="btn btn-outline btn-sm" id="btnProbeSmb" onclick="probeSMBShares()">探测共享列表</button>
           </div>
           <div id="smbShareBox" class="smb-share-box">
-            <div style="color:#6b7280;font-size:12px;">点击上方「探测共享列表」自动枚举 NAS 共享，或在下方手动添加共享名。</div>
+            <div style="color:#6b7280;font-size:12px;">点击上方「探测共享列表」自动枚举 NAS 共享，或在下方手动添加「共享名」或「共享名/子目录」。</div>
           </div>
           <div style="display:flex;gap:8px;margin-top:8px;">
-            <input id="fSmbManualShare" type="text" placeholder="手动输入共享名（如 Photos）" style="flex:1;" />
-            <input id="fSmbManualAlias" type="text" placeholder="显示文件夹别名（可选）" style="width:160px;" />
-            <button type="button" class="btn btn-outline btn-sm" onclick="addManualSMBShare()">+ 添加共享</button>
+            <input id="fSmbManualShare" type="text" placeholder="输入共享或子目录（如 2.5寸4T/工作资料）" style="flex:1;" />
+            <input id="fSmbManualAlias" type="text" placeholder="映射文件夹名（可选）" style="width:145px;" />
+            <button type="button" class="btn btn-outline btn-sm" onclick="addManualSMBShare()">+ 添加映射</button>
           </div>
+          <div style="font-size:11.5px;color:#6b7280;margin-top:5px;">提示：可直接为每一行填写或「浏览」子目录，也可多次添加同一共享下的不同子目录合并到同一盘符。</div>
           <label class="check-line" style="margin-top:8px;">
-            <input type="checkbox" id="fSmbSingleRoot" /> 仅勾选 1 个共享时直接映射为该盘根目录（勾选多个共享时自动按子目录合并）
+            <input type="checkbox" id="fSmbSingleRoot" /> 仅勾选 1 条映射时直接作为该盘根目录（勾选多条时自动按映射文件夹名合并为一级目录）
           </label>
         </div>
 
@@ -929,6 +965,29 @@
   </div>
 </div>
 
+<!-- SMB Subdirectory Picker Modal -->
+<div id="smbDirPickerModal" class="modal-mask hidden" style="z-index:1100;">
+  <div class="modal" style="width:520px;max-width:92vw;">
+    <div class="modal-head">
+      <span id="smbDirPickerTitle">选择 NAS 子目录</span>
+      <button class="btn-icon" onclick="closeSMBDirPicker()">✕</button>
+    </div>
+    <div class="modal-body">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+        <div id="smbDirPickerPath" style="font-size:12.5px;color:#1e293b;font-weight:600;word-break:break-all;">/</div>
+        <button type="button" class="btn btn-outline btn-sm" id="btnSmbDirUp" onclick="smbDirPickerUp()">上一级</button>
+      </div>
+      <div id="smbDirListBox" class="smb-dir-list">
+        <div style="padding:16px;text-align:center;color:#6b7280;font-size:12.5px;">正在加载目录...</div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-outline" onclick="closeSMBDirPicker()">取消</button>
+      <button class="btn btn-primary" onclick="confirmSMBDirPicker()">选择当前目录</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast" class="toast hidden"></div>
 
 <script>
@@ -945,7 +1004,8 @@ let state = {
   cacheStats: {},
   diskCacheStats: {},
   modalProto: 'landrive',
-  modalSMBShares: [], // [{share_name, alias, checked}]
+  modalSMBShares: [], // [{share_name, sub_path, alias, checked}]
+  smbDirPicker: { index: -1, shareName: '', subPath: '' },
 };
 
 function toast(msg) {
@@ -1096,8 +1156,9 @@ function renderDrives() {
     const sub = driveSubtitle(d);
     let smbPill = '';
     if (d.protocol === 'smb' && d.smb_shares && d.smb_shares.length > 0) {
-      const names = d.smb_shares.map(s => s.alias || s.share_name).join(' / ');
-      smbPill = `<span class="smb-pill" title="${esc(names)}">已合并 ${d.smb_shares.length} 个共享: ${esc(names.length > 26 ? names.slice(0, 26) + '…' : names)}</span>`;
+      const names = d.smb_shares.map(s => s.alias || (s.sub_path ? s.sub_path.split('/').pop() : s.share_name)).join(' / ');
+      const detail = d.smb_shares.map(s => (s.sub_path ? `${s.share_name}/${s.sub_path}` : s.share_name) + (s.alias ? ` → ${s.alias}` : '')).join('\n');
+      smbPill = `<span class="smb-pill" title="${esc(detail)}">已合并 ${d.smb_shares.length} 项: ${esc(names.length > 26 ? names.slice(0, 26) + '…' : names)}</span>`;
     }
     const modePill = d.effective_mount_mode === 'local'
       ? '<span class="tag tag-amber" title="挂载为 Windows 本地磁盘（设备和驱动器）">本地磁盘</span>'
@@ -1287,7 +1348,12 @@ async function openDriveModal(editId) {
   document.getElementById('fReadOnly').checked = existing ? !!existing.read_only : false;
 
   state.modalSMBShares = (existing && existing.smb_shares)
-    ? existing.smb_shares.map(s => ({ share_name: s.share_name, alias: s.alias || s.share_name, checked: true }))
+    ? existing.smb_shares.map(s => ({
+        share_name: s.share_name,
+        sub_path: s.sub_path || '',
+        alias: s.alias || (s.sub_path ? s.sub_path.split('/').filter(Boolean).pop() : s.share_name),
+        checked: true
+      }))
     : [];
   renderModalSMBShares();
 
@@ -1307,20 +1373,150 @@ function selectProto(p) {
   });
 }
 
+function cleanSubPathInput(v) {
+  return String(v || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').trim();
+}
+
+function defaultSMBAlias(shareName, subPath) {
+  const sp = cleanSubPathInput(subPath);
+  if (sp) {
+    const parts = sp.split('/').filter(Boolean);
+    if (parts.length) return parts[parts.length - 1];
+  }
+  return shareName || '';
+}
+
 function renderModalSMBShares() {
   const box = document.getElementById('smbShareBox');
   if (!state.modalSMBShares.length) {
-    box.innerHTML = '<div style="color:#6b7280;font-size:12px;">点击上方「探测共享列表」自动枚举 NAS 共享，或在下方手动添加共享名。</div>';
+    box.innerHTML = '<div style="color:#6b7280;font-size:12px;">点击上方「探测共享列表」自动枚举 NAS 共享，或在下方手动添加「共享名」或「共享名/子目录」。</div>';
     return;
   }
   box.innerHTML = state.modalSMBShares.map((s, i) => `
     <div class="smb-share-item">
       <input type="checkbox" ${s.checked ? 'checked' : ''} onchange="state.modalSMBShares[${i}].checked=this.checked" />
-      <strong style="font-size:12.5px;">${esc(s.share_name)}</strong>
-      <span style="font-size:11.5px;color:#6b7280;">映射目录名:</span>
-      <input type="text" class="smb-alias-input" value="${esc(s.alias || s.share_name)}" oninput="state.modalSMBShares[${i}].alias=this.value" />
+      <span class="smb-share-tag" title="${esc(s.share_name)}">${esc(s.share_name)}</span>
+      <input type="text" class="smb-sub-input" placeholder="子目录(留空=根目录)" value="${esc(s.sub_path || '')}" oninput="onSMBSubPathEdit(${i}, this.value)" />
+      <button type="button" class="btn btn-outline btn-sm" style="padding:3px 7px;font-size:11.5px;white-space:nowrap;" title="浏览并选择该共享下的子目录" onclick="openSMBDirPicker(${i})">浏览</button>
+      <input type="text" class="smb-alias-input" placeholder="映射名" title="在挂载盘中显示的一级文件夹名" value="${esc(s.alias || defaultSMBAlias(s.share_name, s.sub_path))}" oninput="state.modalSMBShares[${i}].alias=this.value" />
+      <button type="button" class="btn-icon" style="width:24px;height:24px;font-size:13px;" title="复制一行以添加同一共享的其他子目录" onclick="duplicateSMBShareRow(${i})">+</button>
+      <button type="button" class="btn-icon del" style="width:24px;height:24px;font-size:13px;" title="移除该映射" onclick="removeSMBShareRow(${i})">×</button>
     </div>
   `).join('');
+}
+
+function onSMBSubPathEdit(idx, val) {
+  const item = state.modalSMBShares[idx];
+  if (!item) return;
+  const prevDefault = defaultSMBAlias(item.share_name, item.sub_path);
+  item.sub_path = val;
+  if (!item.alias || item.alias === prevDefault) {
+    item.alias = defaultSMBAlias(item.share_name, val);
+    const inputs = document.querySelectorAll('#smbShareBox .smb-alias-input');
+    if (inputs[idx]) inputs[idx].value = item.alias;
+  }
+}
+
+function duplicateSMBShareRow(idx) {
+  const src = state.modalSMBShares[idx];
+  if (!src) return;
+  state.modalSMBShares.splice(idx + 1, 0, {
+    share_name: src.share_name,
+    sub_path: '',
+    alias: src.share_name,
+    checked: true
+  });
+  renderModalSMBShares();
+}
+
+function removeSMBShareRow(idx) {
+  state.modalSMBShares.splice(idx, 1);
+  renderModalSMBShares();
+}
+
+async function openSMBDirPicker(idx) {
+  const host = document.getElementById('fSmbHost').value.trim();
+  if (!host) { toast('请先填写 NAS / SMB 服务器地址'); return; }
+  const item = state.modalSMBShares[idx];
+  if (!item) return;
+  state.smbDirPicker = {
+    index: idx,
+    shareName: item.share_name,
+    subPath: cleanSubPathInput(item.sub_path)
+  };
+  document.getElementById('smbDirPickerModal').classList.remove('hidden');
+  await loadSMBDirPicker();
+}
+
+function closeSMBDirPicker() {
+  document.getElementById('smbDirPickerModal').classList.add('hidden');
+}
+
+async function loadSMBDirPicker() {
+  const p = state.smbDirPicker;
+  document.getElementById('smbDirPickerTitle').textContent = `选择子目录 · ${p.shareName}`;
+  document.getElementById('smbDirPickerPath').textContent = p.subPath ? `${p.shareName}/${p.subPath}` : `${p.shareName}（共享根目录）`;
+  document.getElementById('btnSmbDirUp').disabled = !p.subPath;
+  const box = document.getElementById('smbDirListBox');
+  box.innerHTML = '<div style="padding:18px;text-align:center;color:#6b7280;font-size:12.5px;">正在读取 NAS 目录...</div>';
+  try {
+    const r = await api('/api/smb/list-dirs', {
+      method: 'POST',
+      body: JSON.stringify({
+        drive_id: document.getElementById('fDriveId').value,
+        host: document.getElementById('fSmbHost').value.trim(),
+        port: Number(document.getElementById('fSmbPort').value || 445),
+        domain: document.getElementById('fSmbDomain').value.trim(),
+        username: document.getElementById('fUser').value.trim(),
+        password: document.getElementById('fPass').value,
+        share_name: p.shareName,
+        sub_path: p.subPath
+      })
+    });
+    const dirs = r.dirs || [];
+    if (!dirs.length) {
+      box.innerHTML = '<div style="padding:18px;text-align:center;color:#6b7280;font-size:12.5px;">当前目录下没有更深层的子文件夹（可直接点击下方「选择当前目录」）</div>';
+      return;
+    }
+    box.innerHTML = dirs.map(d => `
+      <div class="smb-dir-row" onclick="smbDirPickerEnter(decodeURIComponent('${encodeURIComponent(d)}'))">
+        <span>📁 ${esc(d)}</span>
+        <span style="font-size:11.5px;color:#94a3b8;">进入 ›</span>
+      </div>
+    `).join('');
+  } catch (e) {
+    box.innerHTML = `<div style="padding:16px;color:#dc2626;font-size:12.5px;">读取失败：${esc(e.message)}</div>`;
+  }
+}
+
+async function smbDirPickerEnter(name) {
+  const p = state.smbDirPicker;
+  p.subPath = p.subPath ? `${p.subPath}/${name}` : name;
+  await loadSMBDirPicker();
+}
+
+async function smbDirPickerUp() {
+  const p = state.smbDirPicker;
+  if (!p.subPath) return;
+  const parts = p.subPath.split('/').filter(Boolean);
+  parts.pop();
+  p.subPath = parts.join('/');
+  await loadSMBDirPicker();
+}
+
+function confirmSMBDirPicker() {
+  const p = state.smbDirPicker;
+  const item = state.modalSMBShares[p.index];
+  if (item) {
+    const prevDefault = defaultSMBAlias(item.share_name, item.sub_path);
+    item.sub_path = p.subPath;
+    if (!item.alias || item.alias === prevDefault || item.alias === item.share_name) {
+      item.alias = defaultSMBAlias(item.share_name, p.subPath);
+    }
+    item.checked = true;
+    renderModalSMBShares();
+  }
+  closeSMBDirPicker();
 }
 
 async function probeSMBShares() {
@@ -1340,16 +1536,13 @@ async function probeSMBShares() {
         password: document.getElementById('fPass').value
       })
     });
-    const prevChecked = new Map(state.modalSMBShares.map(s => [s.share_name.toLowerCase(), s]));
     const discovered = r.shares || [];
     const merged = [];
+    const existingShareLow = new Set(state.modalSMBShares.map(s => s.share_name.toLowerCase()));
+    state.modalSMBShares.forEach(old => merged.push(old));
     discovered.forEach(name => {
-      const old = prevChecked.get(name.toLowerCase());
-      merged.push({ share_name: name, alias: old ? old.alias : name, checked: old ? old.checked : true });
-    });
-    state.modalSMBShares.forEach(old => {
-      if (!discovered.some(n => n.toLowerCase() === old.share_name.toLowerCase())) {
-        merged.push(old);
+      if (!existingShareLow.has(name.toLowerCase())) {
+        merged.push({ share_name: name, sub_path: '', alias: name, checked: state.modalSMBShares.length === 0 });
       }
     });
     state.modalSMBShares = merged;
@@ -1363,10 +1556,14 @@ async function probeSMBShares() {
 }
 
 function addManualSMBShare() {
-  const sn = document.getElementById('fSmbManualShare').value.trim();
+  const raw = document.getElementById('fSmbManualShare').value.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
   const al = document.getElementById('fSmbManualAlias').value.trim();
-  if (!sn) { toast('请输入共享名称'); return; }
-  state.modalSMBShares.push({ share_name: sn, alias: al || sn, checked: true });
+  if (!raw) { toast('请输入共享名或「共享名/子目录」'); return; }
+  const slashIdx = raw.indexOf('/');
+  const sn = slashIdx >= 0 ? raw.slice(0, slashIdx).trim() : raw;
+  const sp = slashIdx >= 0 ? cleanSubPathInput(raw.slice(slashIdx + 1)) : '';
+  if (!sn) { toast('共享名不能为空'); return; }
+  state.modalSMBShares.push({ share_name: sn, sub_path: sp, alias: al || defaultSMBAlias(sn, sp), checked: true });
   document.getElementById('fSmbManualShare').value = '';
   document.getElementById('fSmbManualAlias').value = '';
   renderModalSMBShares();
@@ -1394,7 +1591,14 @@ async function saveDrive(connectNow) {
     drv.port = Number(document.getElementById('fSmbPort').value || 445);
     drv.domain = document.getElementById('fSmbDomain').value.trim();
     drv.single_share_root = document.getElementById('fSmbSingleRoot').checked;
-    drv.smb_shares = state.modalSMBShares.filter(s => s.checked).map(s => ({ share_name: s.share_name, alias: s.alias || s.share_name }));
+    drv.smb_shares = state.modalSMBShares.filter(s => s.checked).map(s => {
+      const sp = cleanSubPathInput(s.sub_path);
+      return {
+        share_name: s.share_name,
+        sub_path: sp,
+        alias: (s.alias || '').trim() || defaultSMBAlias(s.share_name, sp)
+      };
+    });
     if (!drv.host || drv.smb_shares.length === 0) { toast('请填写 NAS 地址并至少勾选 1 个共享目录'); return; }
     if (!drv.name) drv.name = 'NAS ' + drv.host;
   } else if (p === 'sftp') {

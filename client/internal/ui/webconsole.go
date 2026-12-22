@@ -92,6 +92,7 @@ func NewWebConsole(cfg *config.ClientConfig, mgr *vfs.DriveManager, uploader *up
 	mux.HandleFunc("/api/drives/open", wc.auth(wc.handleDriveOpen))
 	mux.HandleFunc("/api/drives/available-letters", wc.auth(wc.handleAvailableLetters))
 	mux.HandleFunc("/api/smb/probe", wc.auth(wc.handleSMBProbe))
+	mux.HandleFunc("/api/smb/list-dirs", wc.auth(wc.handleSMBListDirs))
 	mux.HandleFunc("/api/locks", wc.auth(wc.handleLocks))
 	mux.HandleFunc("/api/locks/unlock", wc.auth(wc.handleForceUnlock))
 	mux.HandleFunc("/api/uploads", wc.auth(wc.handleUploads))
@@ -486,6 +487,39 @@ func (wc *WebConsole) handleSMBProbe(w http.ResponseWriter, r *http.Request) {
 	}
 	applog.Info("SMB", body.DriveID, "成功探测到 %s 上的 %d 个共享目录", body.Host, len(shares))
 	writeJSONResp(w, http.StatusOK, map[string]interface{}{"shares": shares})
+}
+
+func (wc *WebConsole) handleSMBListDirs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+		return
+	}
+	var body struct {
+		DriveID   string `json:"drive_id"`
+		Host      string `json:"host"`
+		Port      int    `json:"port"`
+		Domain    string `json:"domain"`
+		Username  string `json:"username"`
+		Password  string `json:"password"`
+		ShareName string `json:"share_name"`
+		SubPath   string `json:"sub_path"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "invalid json"})
+		return
+	}
+	pwd := body.Password
+	if pwd == "" && body.DriveID != "" {
+		if existing, ok := wc.cfg.GetDrive(body.DriveID); ok {
+			pwd = existing.GetPassword()
+		}
+	}
+	dirs, err := vfs.ListSMBSubdirs(body.Host, body.Port, body.Domain, body.Username, pwd, body.ShareName, body.SubPath)
+	if err != nil {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{"dirs": dirs})
 }
 
 func (wc *WebConsole) handleLocks(w http.ResponseWriter, r *http.Request) {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/billziss-gh/cgofuse/fuse"
+	"github.com/hirochachacha/go-smb2"
 	"landrive/client/internal/config"
 	"landrive/client/internal/transport"
 	"landrive/client/internal/upload"
@@ -520,4 +521,62 @@ func (b *blockingHealthFS) CloseBackend()            {}
 func (b *blockingHealthFS) HealthCheck() error {
 	time.Sleep(b.delay)
 	return nil
+}
+
+func TestSMBSubdirAggregationResolve(t *testing.T) {
+	sh1, sub1, al1 := normalizeSMBShareMount(`2.5寸4T\工作资料\工程图\`, "", "")
+	if sh1 != "2.5寸4T" || sub1 != "工作资料/工程图" || al1 != "工程图" {
+		t.Fatalf("unexpected normalize result: (%q, %q, %q)", sh1, sub1, al1)
+	}
+	sh2, sub2, al2 := normalizeSMBShareMount("personal_folder", "/../../照片/2026/", "我的照片")
+	if sh2 != "personal_folder" || sub2 != "照片/2026" || al2 != "我的照片" {
+		t.Fatalf("unexpected normalize traversal result: (%q, %q, %q)", sh2, sub2, al2)
+	}
+
+	sharedA := &smb2.Share{}
+	sharedB := &smb2.Share{}
+	m1 := &smbMountedShare{alias: "工程图", shareName: "2.5寸4T", subPath: "工作资料/工程图", share: sharedA}
+	m2 := &smbMountedShare{alias: "视频", shareName: "2.5寸4T", subPath: "影音/视频", share: sharedA}
+	m3 := &smbMountedShare{alias: "我的照片", shareName: "personal_folder", subPath: "照片/2026", share: sharedB}
+
+	if got := len(uniqueSMBShares([]*smbMountedShare{m1, m2, m3})); got != 2 {
+		t.Fatalf("expected 2 unique underlying SMB shares, got %d", got)
+	}
+
+	unionFS := &SMBUnionFS{
+		shares: []*smbMountedShare{m1, m2, m3},
+		byAliasLow: map[string]*smbMountedShare{
+			"工程图":  m1,
+			"视频":   m2,
+			"我的照片": m3,
+		},
+	}
+
+	if _, _, isVRoot, isEntryRoot, ok := unionFS.resolve("/"); !ok || !isVRoot || isEntryRoot {
+		t.Fatalf("expected / to resolve to virtual root, got vroot=%v entryRoot=%v ok=%v", isVRoot, isEntryRoot, ok)
+	}
+	if ms, rel, isVRoot, isEntryRoot, ok := unionFS.resolve("/工程图"); !ok || isVRoot || !isEntryRoot || ms != m1 || rel != "工作资料/工程图" {
+		t.Fatalf("expected /工程图 to be entry root at 工作资料/工程图, got rel=%q vroot=%v entryRoot=%v ok=%v", rel, isVRoot, isEntryRoot, ok)
+	}
+	if ms, rel, isVRoot, isEntryRoot, ok := unionFS.resolve("/工程图/A/part.dwg"); !ok || isVRoot || isEntryRoot || ms != m1 || rel != "工作资料/工程图/A/part.dwg" {
+		t.Fatalf("expected nested file path under subdir, got rel=%q vroot=%v entryRoot=%v ok=%v", rel, isVRoot, isEntryRoot, ok)
+	}
+	if ms, rel, isVRoot, isEntryRoot, ok := unionFS.resolve("/我的照片/img.jpg"); !ok || isVRoot || isEntryRoot || ms != m3 || rel != "照片/2026/img.jpg" {
+		t.Fatalf("expected cross-share subdir file path, got rel=%q vroot=%v entryRoot=%v ok=%v", rel, isVRoot, isEntryRoot, ok)
+	}
+	if _, _, _, _, ok := unionFS.resolve("/不存在/a.txt"); ok {
+		t.Fatalf("expected unknown top-level alias not to resolve")
+	}
+
+	singleFS := &SMBUnionFS{
+		singleShareRoot: true,
+		shares:          []*smbMountedShare{m1},
+		byAliasLow:      map[string]*smbMountedShare{"工程图": m1},
+	}
+	if ms, rel, isVRoot, isEntryRoot, ok := singleFS.resolve("/"); !ok || isVRoot || !isEntryRoot || ms != m1 || rel != "工作资料/工程图" {
+		t.Fatalf("expected singleShareRoot / to resolve to subdir root, got rel=%q vroot=%v entryRoot=%v ok=%v", rel, isVRoot, isEntryRoot, ok)
+	}
+	if ms, rel, isVRoot, isEntryRoot, ok := singleFS.resolve("/part.dwg"); !ok || isVRoot || isEntryRoot || ms != m1 || rel != "工作资料/工程图/part.dwg" {
+		t.Fatalf("expected singleShareRoot file to resolve inside subdir, got rel=%q vroot=%v entryRoot=%v ok=%v", rel, isVRoot, isEntryRoot, ok)
+	}
 }

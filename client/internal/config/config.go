@@ -40,9 +40,10 @@ type dataBlob struct {
 	pbData *byte
 }
 
-// SMBShareMount describes one NAS SMB share included in a unified or single SMB drive.
+// SMBShareMount describes one NAS SMB share (or a subdirectory inside a share) included in a unified or single SMB drive.
 type SMBShareMount struct {
 	ShareName string `yaml:"share_name" json:"share_name"`
+	SubPath   string `yaml:"sub_path,omitempty" json:"sub_path,omitempty"`
 	Alias     string `yaml:"alias,omitempty" json:"alias,omitempty"`
 }
 
