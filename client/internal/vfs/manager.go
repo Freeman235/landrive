@@ -4,8 +4,6 @@ package vfs
 
 import (
 	"fmt"
-	"net"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -124,35 +122,17 @@ func sanitizeUNCComponent(s, fallback string) string {
 }
 
 func buildNetworkVolumePrefix(drv *config.DriveConfig, letter string, existing map[string]*mountedEntry) string {
-	server := "LanDrive"
-	switch drv.Protocol {
-	case config.ProtoLanDrive:
-		raw := strings.TrimSpace(drv.ServerAddr)
-		if raw == "" {
-			raw = strings.TrimSpace(drv.Host)
-		}
-		if h, _, err := net.SplitHostPort(raw); err == nil && h != "" {
-			server = h
-		} else if raw != "" {
-			server = raw
-		}
-	case config.ProtoSMB, config.ProtoSFTP:
-		if strings.TrimSpace(drv.Host) != "" {
-			server = strings.TrimSpace(drv.Host)
-		}
-	case config.ProtoWebDAV:
-		if u, err := url.Parse(strings.TrimSpace(drv.BaseURL)); err == nil && u.Hostname() != "" {
-			server = u.Hostname()
-		}
-	}
-	safeHost := sanitizeUNCComponent(server, "LanDrive")
+	// Always use a pure virtual, non-IP server prefix ("\landrive\<share>") instead of raw LAN IPs.
+	// Using a real IP as the UNC server causes Windows MUP (every 15 minutes when PrefixCacheTimeoutInSeconds=900
+	// expires) to probe LanmanWorkstation (SMB 445) / WebClient (HTTP 80) against that IP, stalling drive Stat calls.
+	const virtualServer = "landrive"
 	safeShare := sanitizeUNCComponent(drv.Name, strings.TrimSuffix(letter, ":"))
-	prefix := `\` + safeHost + `\` + safeShare
+	prefix := `\` + virtualServer + `\` + safeShare
 
 	// Ensure UNC VolumePrefix uniqueness across concurrently mounted drives to avoid WinFsp name collision.
 	for id, e := range existing {
 		if id != drv.ID && (e.connected || e.connecting) && strings.EqualFold(e.volumePrefix, prefix) {
-			prefix = `\` + safeHost + `\` + safeShare + "-" + strings.TrimSuffix(letter, ":")
+			prefix = `\` + virtualServer + `\` + safeShare + "-" + strings.TrimSuffix(letter, ":")
 			break
 		}
 	}

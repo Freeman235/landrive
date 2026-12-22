@@ -5,10 +5,13 @@ package vfs
 import (
 	"bytes"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"landrive/client/internal/config"
 )
 
 func TestIsSyncOnlyFileNameRFPartAndTemp(t *testing.T) {
@@ -159,5 +162,55 @@ func TestMetaCacheSoftEvictionKeepsFreshEntries(t *testing.T) {
 	}
 	if _, _, hit := mc.GetAttr("/expired/0"); hit {
 		t.Fatal("expired entry should have been pruned")
+	}
+}
+
+func TestBuildNetworkVolumePrefixUsesVirtualHost(t *testing.T) {
+	drv1 := &config.DriveConfig{
+		ID:       "drv-1",
+		Name:     "绿联NAS",
+		Protocol: config.ProtoSMB,
+		Host:     "192.168.5.173",
+	}
+	p1 := buildNetworkVolumePrefix(drv1, "Y:", nil)
+	if p1 != `\landrive\绿联NAS` {
+		t.Fatalf("expected virtual prefix \\landrive\\绿联NAS, got %q", p1)
+	}
+	if strings.Contains(p1, "192.168") {
+		t.Fatalf("volumePrefix must not embed raw LAN IP: %q", p1)
+	}
+
+	// Duplicate share name across two connected drives must disambiguate with drive letter.
+	drv2 := &config.DriveConfig{
+		ID:       "drv-2",
+		Name:     "绿联NAS",
+		Protocol: config.ProtoLanDrive,
+		Host:     "172.16.29.146",
+	}
+	existing := map[string]*mountedEntry{
+		"drv-1": {connected: true, volumePrefix: p1},
+	}
+	p2 := buildNetworkVolumePrefix(drv2, "Z:", existing)
+	if p2 != `\landrive\绿联NAS-Z` {
+		t.Fatalf("expected disambiguated prefix \\landrive\\绿联NAS-Z, got %q", p2)
+	}
+}
+
+func TestWatchdogFailureThresholdPreventsMUPFalseRemount(t *testing.T) {
+	// Single-tick MUP timeout while drive still exists must NOT trigger immediate teardown.
+	if got := watchdogFailureThreshold(driveAccessTimeout, true, false); got != 2 {
+		t.Fatalf("expected threshold=2 for driveAccessTimeout, got %d", got)
+	}
+	// Transient error while drive letter still registered requires 2 ticks.
+	if got := watchdogFailureThreshold(driveAccessUnavailable, true, false); got != 2 {
+		t.Fatalf("expected threshold=2 for unavailable-but-registered drive, got %d", got)
+	}
+	// Genuinely vanished drive letter must trigger immediately.
+	if got := watchdogFailureThreshold(driveAccessUnavailable, false, false); got != 1 {
+		t.Fatalf("expected threshold=1 for vanished drive, got %d", got)
+	}
+	// Reconnecting session gets 3 ticks grace.
+	if got := watchdogFailureThreshold(driveAccessOK, true, true); got != 3 {
+		t.Fatalf("expected threshold=3 for reconnecting session, got %d", got)
 	}
 }

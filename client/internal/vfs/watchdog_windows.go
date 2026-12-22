@@ -280,19 +280,51 @@ func checkBackendHealth(fsImpl MountableFS, timeout time.Duration) error {
 	}
 }
 
-func checkDriveLetterAccessible(driveLetter string, timeout time.Duration) bool {
+type driveAccessState int
+
+const (
+	driveAccessOK driveAccessState = iota
+	driveAccessTimeout
+	driveAccessUnavailable
+)
+
+func checkDriveLetterState(driveLetter string, timeout time.Duration) (driveAccessState, bool, string) {
+	if !IsDriveLetterInUse(driveLetter) {
+		return driveAccessUnavailable, false, "盘符已丢失"
+	}
 	root := config.NormalizeDriveLetter(driveLetter) + `\`
-	done := make(chan bool, 1)
+	type statRes struct {
+		err error
+	}
+	done := make(chan statRes, 1)
 	go func() {
 		_, err := os.Stat(root)
-		done <- (err == nil)
+		done <- statRes{err: err}
 	}()
 	select {
-	case ok := <-done:
-		return ok
+	case res := <-done:
+		if res.err == nil {
+			return driveAccessOK, true, ""
+		}
+		exists := IsDriveLetterInUse(driveLetter)
+		return driveAccessUnavailable, exists, fmt.Sprintf("盘符不可访问: %v", res.err)
 	case <-time.After(timeout):
-		return false
+		return driveAccessTimeout, IsDriveLetterInUse(driveLetter), fmt.Sprintf("盘符访问超时 (%v)", timeout)
 	}
+}
+
+func watchdogFailureThreshold(driveState driveAccessState, driveExists bool, reconnecting bool) int {
+	if driveState == driveAccessUnavailable && !driveExists {
+		// Drive letter genuinely vanished from Windows -> recover immediately.
+		return 1
+	}
+	if driveState == driveAccessOK && reconnecting {
+		// Give built-in session reconnect ~24s before forcing full remount.
+		return 3
+	}
+	// For single-tick MUP/IO timeouts or transient errors while drive letter still exists,
+	// require 2 consecutive unhealthy ticks (~16-22s) to avoid false-positive teardown.
+	return 2
 }
 
 func (m *DriveManager) watchdogLoop() {
@@ -379,13 +411,13 @@ func (m *DriveManager) watchdogCheckDrive(dCopy config.DriveConfig, entryPtr *mo
 	}
 
 	// Case 2: Drive is marked connected -> verify both Windows drive letter & protocol backend health.
-	driveOK := checkDriveLetterAccessible(letter, 3*time.Second)
+	driveState, driveExists, driveDetail := checkDriveLetterState(letter, 6*time.Second)
 	var backendErr error
-	if driveOK && fsImpl != nil {
+	if (driveState == driveAccessOK || driveState == driveAccessTimeout) && fsImpl != nil {
 		backendErr = checkBackendHealth(fsImpl, 6*time.Second)
 	}
 
-	if driveOK && backendErr == nil {
+	if driveState == driveAccessOK && backendErr == nil {
 		if unhealthy > 0 {
 			m.mu.Lock()
 			if cur, ok := m.entries[dCopy.ID]; ok && cur == entryPtr {
@@ -396,7 +428,6 @@ func (m *DriveManager) watchdogCheckDrive(dCopy config.DriveConfig, entryPtr *mo
 		return
 	}
 
-	// If LanDrive's own reconnect loop is actively running and the drive letter is still mounted, give it 3 ticks first.
 	m.mu.Lock()
 	if cur, ok := m.entries[dCopy.ID]; ok && cur == entryPtr && cur.connected {
 		cur.unhealthyCount++
@@ -407,19 +438,22 @@ func (m *DriveManager) watchdogCheckDrive(dCopy config.DriveConfig, entryPtr *mo
 	}
 	m.mu.Unlock()
 
-	threshold := 2
-	if !driveOK {
-		threshold = 1 // Drive letter vanished or completely inaccessible -> recover immediately
-	} else if reconnecting {
-		threshold = 3 // Give built-in session reconnect ~24s before forcing full remount
-	}
+	threshold := watchdogFailureThreshold(driveState, driveExists, reconnecting)
 	if unhealthy < threshold {
+		if driveState == driveAccessTimeout {
+			applog.Info("WATCHDOG", dCopy.ID, "盘符 %s 单次访问超时（可能为 Windows MUP 缓存刷新或瞬时繁忙），将在下次巡检复核", letter)
+		}
 		return
 	}
 
-	reason := "盘符不可访问"
-	if driveOK && backendErr != nil {
+	reason := driveDetail
+	if reason == "" {
+		reason = "盘符不可访问"
+	}
+	if driveState == driveAccessOK && backendErr != nil {
 		reason = fmt.Sprintf("连接健康检查失败: %v", backendErr)
+	} else if driveState == driveAccessTimeout && backendErr != nil {
+		reason = fmt.Sprintf("%s 且后端检查失败: %v", driveDetail, backendErr)
 	}
 	serviceReady, hostAlive, endpoint := probeDriveReachable(&dCopy)
 	if serviceReady {
