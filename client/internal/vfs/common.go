@@ -125,7 +125,7 @@ func (r *ReadAheadBuf) Read(dst []byte, offset int64, fetchFn func(buf []byte, o
 }
 
 // mountFuseHost mounts any MountableFS on driveLetter and waits for the real WinFsp Init() signal before returning.
-// When volumePrefix is non-empty (e.g. `\192.168.5.173\绿联NAS`), WinFsp registers the mount as a Windows Network Drive
+// When volumePrefix is non-empty (e.g. `\192.168.1.10\NAS`), WinFsp registers the mount as a Windows Network Drive
 // (\Device\WinFsp.Net / DRIVE_REMOTE) so Windows Search Indexer, Defender, and Explorer stop background-scanning it.
 // If onUnexpectedExit is provided, it is invoked when host.Mount returns after successful initialization.
 func mountFuseHost(fsImpl MountableFS, driveLetter, volName, volumePrefix string, fileInfoTimeoutMs int, onUnexpectedExit func()) (*fuse.FileSystemHost, error) {
