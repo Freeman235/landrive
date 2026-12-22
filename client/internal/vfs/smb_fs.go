@@ -186,9 +186,10 @@ type SMBUnionFS struct {
 	stopCh    chan struct{}
 	closeOnce sync.Once
 
-	hMu    sync.RWMutex
-	nextFH atomic.Uint64
-	byFH   map[uint64]*smbHandle
+	hMu          sync.RWMutex
+	nextFH       atomic.Uint64
+	byFH         map[uint64]*smbHandle
+	stageCommits stageCommitTracker
 }
 
 // ProbeSMBShares connects to an SMB2/SMB3 server and returns non-hidden share names for UI selection.
@@ -510,7 +511,20 @@ func (fs *SMBUnionFS) keepaliveLoop() {
 			if probe == nil {
 				continue
 			}
-			if _, err := probe.share.Stat(probe.rootPath()); err != nil && isSMBConnErr(err) {
+			errCh := make(chan error, 1)
+			go func(p *smbMountedShare) {
+				_, err := p.share.Stat(p.rootPath())
+				errCh <- err
+			}(probe)
+			var err error
+			select {
+			case err = <-errCh:
+			case <-time.After(5 * time.Second):
+				err = fmt.Errorf("keepalive timeout: connection reset")
+			case <-fs.stopCh:
+				return
+			}
+			if err != nil && isSMBConnErr(err) {
 				_ = fs.reconnect(gen, err)
 			}
 		}
@@ -804,8 +818,22 @@ func (fs *SMBUnionFS) snapshotShares() []*smbMountedShare {
 func (fs *SMBUnionFS) GetSpaceInfo() SpaceInfo {
 	var totalBytes, freeBytes uint64
 	seenVol := make(map[string]struct{})
-	for _, sh := range uniqueSMBShares(fs.snapshotShares()) {
+	gen := fs.currentConnGen()
+	reconnected := false
+	shares := uniqueSMBShares(fs.snapshotShares())
+	for i := 0; i < len(shares); i++ {
+		sh := shares[i]
 		info, err := sh.Statfs(".")
+		if err != nil && isSMBConnErr(err) && !reconnected {
+			reconnected = true
+			if fs.reconnect(gen, err) == nil {
+				shares = uniqueSMBShares(fs.snapshotShares())
+				totalBytes, freeBytes = 0, 0
+				seenVol = make(map[string]struct{})
+				i = -1
+				continue
+			}
+		}
 		if err != nil || info == nil {
 			continue
 		}
@@ -1344,12 +1372,30 @@ func (fs *SMBUnionFS) Read(p string, buff []byte, ofst int64, fh uint64) int {
 			}
 		}
 		return fs.chunks.Read(fullPath, h.getVer(), buff, ofst, &h.cursor, func(dst []byte, off int64) (int, int) {
-			f, oErr := ms.share.Open(relPath)
+			gen := fs.currentConnGen()
+			curMS, curSub := ms, relPath
+			f, oErr := curMS.share.Open(curSub)
+			if oErr != nil && isSMBConnErr(oErr) && fs.reconnect(gen, oErr) == nil {
+				if ms2, sub2, _, _, ok2 := fs.resolve(fullPath); ok2 && ms2 != nil {
+					curMS, curSub = ms2, sub2
+					f, oErr = curMS.share.Open(curSub)
+				}
+			}
 			if oErr != nil {
 				return 0, mapOSFileErr(oErr)
 			}
 			n, err := f.ReadAt(dst, off)
 			_ = f.Close()
+			if err != nil && err != io.EOF && isSMBConnErr(err) && fs.reconnect(gen, err) == nil {
+				if ms2, sub2, _, _, ok2 := fs.resolve(fullPath); ok2 && ms2 != nil {
+					if f2, oErr2 := ms2.share.Open(sub2); oErr2 == nil {
+						n, err = f2.ReadAt(dst, off)
+						_ = f2.Close()
+					} else {
+						err = oErr2
+					}
+				}
+			}
 			if err != nil && err != io.EOF {
 				return 0, mapOSFileErr(err)
 			}
@@ -1542,6 +1588,30 @@ func (fs *SMBUnionFS) uploadStageToSMB(ctx context.Context, ms *smbMountedShare,
 	return err
 }
 
+func (fs *SMBUnionFS) flushActiveStageForPath(p string) {
+	norm := normalizeCachePath(p)
+	prefix := norm
+	if !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	fs.hMu.RLock()
+	var targets []*smbHandle
+	for _, h := range fs.byFH {
+		h.mu.Lock()
+		hp := normalizeCachePath(h.fullPath)
+		hasStage := h.stageFile != nil && !h.stageReadOnly && !h.stageCommitted && !h.unlinked
+		h.mu.Unlock()
+		if hasStage && (hp == norm || strings.HasPrefix(hp, prefix)) {
+			targets = append(targets, h)
+		}
+	}
+	fs.hMu.RUnlock()
+	for _, h := range targets {
+		_ = fs.commitStageHandle(h)
+	}
+	fs.stageCommits.WaitPrefix(p)
+}
+
 // commitStageHandle flushes a staged write synchronously (for files <= 256 KB) or registers it in the
 // background upload overlay (for files > 256 KB) during WinFsp Flush (IRP_MJ_CLEANUP) BEFORE CloseHandle returns.
 // This ensures file managers (Explorer, Files App, etc.) verifying size/content/mtime immediately after copy/move
@@ -1561,7 +1631,14 @@ func (fs *SMBUnionFS) commitStageHandle(h *smbHandle) int {
 	unlinked := h.unlinked
 	h.stageFile = nil
 	h.stageCommitted = true
+	var finishCommit func()
+	if !unlinked {
+		finishCommit = fs.stageCommits.Begin(fullPath)
+	}
 	h.mu.Unlock()
+	if finishCommit != nil {
+		defer finishCommit()
+	}
 
 	fi, statErr := sf.Stat()
 	_ = sf.Close()
@@ -1617,17 +1694,20 @@ func (fs *SMBUnionFS) commitStageHandle(h *smbHandle) int {
 }
 
 func (fs *SMBUnionFS) Release(p string, fh uint64) int {
-	fs.hMu.Lock()
+	fs.hMu.RLock()
 	h, ok := fs.byFH[fh]
-	if ok {
-		delete(fs.byFH, fh)
-	}
-	fs.hMu.Unlock()
+	fs.hMu.RUnlock()
 	if !ok {
 		return 0
 	}
-	// Commit any staged write if Flush was skipped; no-op if already committed in Flush.
+	// Commit any staged write BEFORE removing fh from byFH so concurrent Rename/Unlink always sees this handle.
 	fs.commitStageHandle(h)
+
+	fs.hMu.Lock()
+	if cur, exists := fs.byFH[fh]; exists && cur == h {
+		delete(fs.byFH, fh)
+	}
+	fs.hMu.Unlock()
 
 	h.mu.Lock()
 	sf := h.stageFile
@@ -1650,6 +1730,7 @@ func (fs *SMBUnionFS) Truncate(p string, size int64, fh uint64) int {
 		h, ok := fs.byFH[fh]
 		fs.hMu.RUnlock()
 		if ok {
+			gen := fs.currentConnGen()
 			h.mu.Lock()
 			if h.stageFile != nil && !h.stageReadOnly {
 				err := h.stageFile.Truncate(size)
@@ -1661,11 +1742,38 @@ func (fs *SMBUnionFS) Truncate(p string, size int64, fh uint64) int {
 				return 0
 			}
 			f, oErr := h.ensureOpenLocked(fs)
+			if oErr != nil && isSMBConnErr(oErr) {
+				h.mu.Unlock()
+				if fs.reconnect(gen, oErr) == nil {
+					h.mu.Lock()
+					f, oErr = h.ensureOpenLocked(fs)
+				} else {
+					return mapOSFileErr(oErr)
+				}
+			}
 			if oErr != nil {
 				h.mu.Unlock()
 				return mapOSFileErr(oErr)
 			}
 			err := f.Truncate(size)
+			if err != nil && isSMBConnErr(err) {
+				h.closeFileLocked()
+				h.mu.Unlock()
+				if fs.reconnect(gen, err) == nil {
+					h.mu.Lock()
+					if f2, oErr2 := h.ensureOpenLocked(fs); oErr2 == nil {
+						err = f2.Truncate(size)
+					} else {
+						err = oErr2
+					}
+					h.dirty = true
+					fullPath := h.fullPath
+					h.mu.Unlock()
+					fs.invalidatePathCache(fullPath)
+					return mapOSFileErr(err)
+				}
+				return mapOSFileErr(err)
+			}
 			h.dirty = true
 			fullPath := h.fullPath
 			h.mu.Unlock()
@@ -1677,8 +1785,89 @@ func (fs *SMBUnionFS) Truncate(p string, size int64, fh uint64) int {
 	if !ok || isVRoot || isEntryRoot {
 		return -fuse.EACCES
 	}
+	gen := fs.currentConnGen()
+	err := ms.share.Truncate(sub, size)
+	if err != nil && isSMBConnErr(err) && fs.reconnect(gen, err) == nil {
+		if ms2, sub2, _, _, ok2 := fs.resolve(p); ok2 && ms2 != nil {
+			err = ms2.share.Truncate(sub2, size)
+		}
+	}
 	fs.invalidatePathCache(p)
-	return mapOSFileErr(ms.share.Truncate(sub, size))
+	return mapOSFileErr(err)
+}
+
+func (fs *SMBUnionFS) copyCrossShareEntry(oldMS *smbMountedShare, oldSub string, newMS *smbMountedShare, newSub string) error {
+	info, err := oldMS.share.Stat(oldSub)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		if err := newMS.share.Mkdir(newSub, 0755); err != nil && !os.IsExist(err) {
+			return err
+		}
+		entries, err := oldMS.share.ReadDir(oldSub)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if name == "." || name == ".." {
+				continue
+			}
+			if err := fs.copyCrossShareEntry(oldMS, path.Join(oldSub, name), newMS, path.Join(newSub, name)); err != nil {
+				return err
+			}
+		}
+		_ = newMS.share.Chtimes(newSub, info.ModTime(), info.ModTime())
+		return nil
+	}
+	src, err := oldMS.share.Open(oldSub)
+	if err != nil {
+		return err
+	}
+	dst, err := newMS.share.OpenFile(newSub, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0666)
+	if err != nil {
+		_ = src.Close()
+		return err
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		_ = dst.Close()
+		_ = src.Close()
+		_ = newMS.share.Remove(newSub)
+		return err
+	}
+	if err := dst.Close(); err != nil {
+		_ = src.Close()
+		return err
+	}
+	_ = src.Close()
+	if !info.ModTime().IsZero() {
+		_ = newMS.share.Chtimes(newSub, info.ModTime(), info.ModTime())
+	}
+	return nil
+}
+
+func (fs *SMBUnionFS) removeRecursiveSMB(ms *smbMountedShare, sub string) error {
+	info, err := ms.share.Stat(sub)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		entries, err := ms.share.ReadDir(sub)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if name == "." || name == ".." {
+				continue
+			}
+			if err := fs.removeRecursiveSMB(ms, path.Join(sub, name)); err != nil {
+				return err
+			}
+		}
+	}
+	return ms.share.Remove(sub)
 }
 
 func (fs *SMBUnionFS) Rename(oldp, newp string) int {
@@ -1690,6 +1879,8 @@ func (fs *SMBUnionFS) Rename(oldp, newp string) int {
 	if !ok1 || !ok2 || oldVRoot || newVRoot || oldEntryRoot || newEntryRoot {
 		return -fuse.EACCES
 	}
+	// Flush active staged handles and wait for in-flight synchronous stage commits on oldp before Rename.
+	fs.flushActiveStageForPath(oldp)
 	// Close any local open SMB2 handles on source/target before Rename to prevent go-smb2 sharing violation.
 	renamedPend, wasRunning := fs.uploader.RenamePending(fs.driveID, oldp, newp, fs.driveLetter)
 	if wasRunning {
@@ -1762,29 +1953,15 @@ func (fs *SMBUnionFS) Rename(oldp, newp string) int {
 		updateMovedHandles()
 		return 0
 	}
-	// Cross-share move inside aggregated SMB drive: stream copy + verify + remove source.
-	src, err := oldMS.share.Open(oldSub)
-	if err != nil {
-		applog.Warn("SMB", fs.driveID, "跨共享移动打开源文件 %s 失败: %v", oldp, err)
-		return mapOSFileErr(err)
-	}
-	defer src.Close()
-	dst, err := newMS.share.OpenFile(newSub, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0666)
-	if err != nil {
-		applog.Warn("SMB", fs.driveID, "跨共享移动创建目标文件 %s 失败: %v", newp, err)
-		return mapOSFileErr(err)
-	}
-	if _, err := io.Copy(dst, src); err != nil {
-		_ = dst.Close()
-		_ = newMS.share.Remove(newSub)
+	// Cross-share move inside aggregated SMB drive: copy file/directory preserving mtime, then remove source.
+	if err := fs.copyCrossShareEntry(oldMS, oldSub, newMS, newSub); err != nil {
+		if renamedPend {
+			fs.uploader.RenamePending(fs.driveID, newp, oldp, fs.driveLetter)
+		}
 		applog.Warn("SMB", fs.driveID, "跨共享移动复制 %s -> %s 失败: %v", oldp, newp, err)
 		return mapOSFileErr(err)
 	}
-	if err := dst.Close(); err != nil {
-		return mapOSFileErr(err)
-	}
-	_ = src.Close()
-	if err := oldMS.share.Remove(oldSub); err != nil {
+	if err := fs.removeRecursiveSMB(oldMS, oldSub); err != nil {
 		applog.Warn("SMB", fs.driveID, "跨共享移动后删除源文件 %s 失败: %v", oldp, err)
 		return mapOSFileErr(err)
 	}
@@ -1804,6 +1981,7 @@ func (fs *SMBUnionFS) Unlink(p string) int {
 	// Close any local open SMB2 handles on this path first because WinFsp invokes Unlink()
 	// during Cleanup BEFORE Release(), and go-smb2 OpenFile omits FILE_SHARE_DELETE.
 	closedHandles := fs.closeHandlesForPath(p, true)
+	fs.stageCommits.Wait(p)
 	gen := fs.currentConnGen()
 	err := ms.share.Remove(sub)
 	if err != nil && isSMBConnErr(err) {
@@ -1852,7 +2030,14 @@ func (fs *SMBUnionFS) Utimens(p string, tmsp []fuse.Timespec) int {
 	}
 	fs.setActiveStageModTime(p, mtime)
 	fs.uploader.UpdatePendingModTime(fs.driveID, p, mtime)
-	_ = ms.share.Chtimes(sub, atime, mtime)
+	gen := fs.currentConnGen()
+	if err := ms.share.Chtimes(sub, atime, mtime); err != nil && isSMBConnErr(err) {
+		if fs.reconnect(gen, err) == nil {
+			if ms2, sub2, _, _, ok2 := fs.resolve(p); ok2 && ms2 != nil {
+				_ = ms2.share.Chtimes(sub2, atime, mtime)
+			}
+		}
+	}
 	fs.meta.Invalidate(p)
 	return 0
 }

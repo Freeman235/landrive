@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"landrive/client/internal/upload"
 )
@@ -32,12 +33,95 @@ func IsSyncOnlyFileName(relPath string) bool {
 	if base == "desktop.ini" || base == "thumbs.db" {
 		return true
 	}
+	if strings.HasSuffix(base, "~") {
+		return true
+	}
 	ext := strings.ToLower(filepath.Ext(base))
 	switch ext {
-	case ".tmp", ".temp", ".part", ".crdownload", ".partial", ".lock", ".lck", ".bak":
+	case ".tmp", ".temp", ".part", ".rfpart", ".filepart", ".crdownload", ".partial", ".downloading", ".!ut", ".lock", ".lck", ".bak", ".swp", ".swo":
 		return true
 	}
 	return false
+}
+
+type stageCommitWaiter struct {
+	count int
+	done  chan struct{}
+}
+
+// stageCommitTracker serializes in-flight synchronous stage commits against concurrent Rename/Unlink
+// operations on the same path (or parent directory prefix) so Rename/Unlink can never overtake a small-file
+// (<= 256 KB) commit and leave behind a 0-byte renamed stub alongside a re-created temp file.
+type stageCommitTracker struct {
+	mu       sync.Mutex
+	inFlight map[string]*stageCommitWaiter
+}
+
+func (t *stageCommitTracker) Begin(relPath string) func() {
+	norm := normalizeCachePath(relPath)
+	t.mu.Lock()
+	if t.inFlight == nil {
+		t.inFlight = make(map[string]*stageCommitWaiter)
+	}
+	w, ok := t.inFlight[norm]
+	if !ok {
+		w = &stageCommitWaiter{done: make(chan struct{})}
+		t.inFlight[norm] = w
+	}
+	w.count++
+	t.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			t.mu.Lock()
+			if cur, exists := t.inFlight[norm]; exists && cur == w {
+				cur.count--
+				if cur.count <= 0 {
+					delete(t.inFlight, norm)
+					close(cur.done)
+				}
+			}
+			t.mu.Unlock()
+		})
+	}
+}
+
+func (t *stageCommitTracker) Wait(relPath string) {
+	norm := normalizeCachePath(relPath)
+	for {
+		t.mu.Lock()
+		w := t.inFlight[norm]
+		t.mu.Unlock()
+		if w == nil {
+			return
+		}
+		<-w.done
+	}
+}
+
+func (t *stageCommitTracker) WaitPrefix(relPath string) {
+	norm := normalizeCachePath(relPath)
+	prefix := norm
+	if !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	for {
+		var waits []chan struct{}
+		t.mu.Lock()
+		for k, w := range t.inFlight {
+			if k == norm || strings.HasPrefix(k, prefix) {
+				waits = append(waits, w.done)
+			}
+		}
+		t.mu.Unlock()
+		if len(waits) == 0 {
+			return
+		}
+		for _, ch := range waits {
+			<-ch
+		}
+	}
 }
 
 // CreateStageFile allocates a high-speed local SSD staging file under %LocalAppData%\LanDrive\UploadStage\.

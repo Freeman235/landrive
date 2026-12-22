@@ -24,12 +24,15 @@ var (
 	procDestroyMenuTray        = modUser32.NewProc("DestroyMenu")
 	procGetCursorPosTray       = modUser32.NewProc("GetCursorPos")
 	procRegisterWindowMsgWTray = modUser32.NewProc("RegisterWindowMessageW")
+	procFindWindowWTray        = modUser32.NewProc("FindWindowW")
 )
 
 const (
 	wmTrayCallback  = 0x0400 + 21
 	wmTrayUpdateTip = 0x0400 + 22
 	wmTrayQuit      = 0x0400 + 23
+	wmTrayActivate  = 0x0400 + 24
+	wmTrayBalloon   = 0x0400 + 25
 	wmDestroyTray   = 0x0002
 	wmCommandTray   = 0x0111
 	wmLButtonDblClk = 0x0203
@@ -53,6 +56,40 @@ const (
 	cmdTrayOpenBrowser   = 3006
 	cmdTrayQuit          = 3007
 )
+
+const clientTrayClassName = "LanDriveClientTrayWnd"
+
+// AcquireSingleInstance prevents multiple concurrent LanDrive client instances from colliding over
+// client.yaml, system tray icons, and WinFsp drive letters. If an instance is already running, it signals
+// the existing tray window to open/foreground the control panel and returns ok=false.
+func AcquireSingleInstance() (release func(), ok bool) {
+	namePtr, err := windows.UTF16PtrFromString(`Local\LanDriveClientMutex`)
+	if err != nil {
+		return func() {}, true
+	}
+	h, err := windows.CreateMutex(nil, false, namePtr)
+	if err == windows.ERROR_ALREADY_EXISTS {
+		if h != 0 {
+			_ = windows.CloseHandle(h)
+		}
+		if clsPtr, cErr := windows.UTF16PtrFromString(clientTrayClassName); cErr == nil {
+			existing, _, _ := procFindWindowWTray.Call(uintptr(unsafe.Pointer(clsPtr)), 0)
+			if existing != 0 {
+				procPostMessageUI.Call(existing, wmTrayActivate, 0, 0)
+			}
+		}
+		return func() {}, false
+	}
+	if err != nil {
+		return func() {}, true
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			_ = windows.CloseHandle(h)
+		})
+	}, true
+}
 
 // RunApp starts the local embedded UI server, native Win32 system tray (supporting left double-click to open),
 // and native WebView2 (or browser fallback) main window.
@@ -108,7 +145,7 @@ func RunApp(cfg *config.ClientConfig, mgr *vfs.DriveManager, startMinimized bool
 	}
 
 	st := vfs.EnsureWinFspEnv()
-	applog.Info("SYSTEM", "", "LanDrive v2.0.12 已启动，%s", st.DiagnosticMsg)
+	applog.Info("SYSTEM", "", "LanDrive v2.0.13 已启动，%s", st.DiagnosticMsg)
 
 	// Lock the Win32 tray message loop onto a dedicated OS thread.
 	runtime.LockOSThread()
@@ -191,14 +228,26 @@ func RunApp(cfg *config.ClientConfig, mgr *vfs.DriveManager, startMinimized bool
 	shutdownAll := func(hwnd uintptr) {
 		quitOnce.Do(func() {
 			CleanupBalloonIcon()
-			mgr.StopWatchdog()
-			mgr.DisconnectAll()
+			CleanupWindowIcons()
+			mgr.Close()
 			console.Close()
 			procPostMessageUI.Call(hwnd, wmTrayQuit, 0, 0)
 		})
 	}
 
-	className, _ := windows.UTF16PtrFromString("LanDriveClientTrayWnd")
+	win.OnClosed = func() {
+		_, minTray, _, _, _, _, _, _, _ := cfg.GetOptions()
+		if !minTray {
+			tipMu.Lock()
+			h := trayHwnd
+			tipMu.Unlock()
+			if h != 0 {
+				go shutdownAll(h)
+			}
+		}
+	}
+
+	className, _ := windows.UTF16PtrFromString(clientTrayClassName)
 	wndProc := windows.NewCallback(func(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		if wmTaskbarCreated != 0 && msg == wmTaskbarCreated {
 			addOrUpdateIcon(hwnd, nimAdd)
@@ -212,6 +261,24 @@ func RunApp(cfg *config.ClientConfig, mgr *vfs.DriveManager, startMinimized bool
 				win.Show()
 			case wmRButtonUpTray:
 				showContextMenu(hwnd)
+			}
+			return 0
+		case wmTrayActivate:
+			win.Show()
+			return 0
+		case wmTrayBalloon:
+			for _, item := range drainBalloonQueue() {
+				var nid notifyIconDataW
+				nid.cbSize = uint32(unsafe.Sizeof(nid))
+				nid.hWnd = hwnd
+				nid.uID = 1
+				nid.uFlags = nifInfo | nifIcon
+				nid.hIcon = trayIconH
+				nid.uTimeout = 6000
+				nid.dwInfoFlags = niifWarning
+				copyUTF16(nid.szInfoTitle[:], item.title)
+				copyUTF16(nid.szInfo[:], item.body)
+				procShellNotifyIcon.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
 			}
 			return 0
 		case wmTrayUpdateTip:
@@ -268,6 +335,7 @@ func RunApp(cfg *config.ClientConfig, mgr *vfs.DriveManager, startMinimized bool
 	trayHwnd = hwnd
 	tipMu.Unlock()
 
+	registerPrimaryTrayForBalloon(hwnd, wmTrayBalloon)
 	addOrUpdateIcon(hwnd, nimAdd)
 	updateTrayTooltip()
 
@@ -286,5 +354,9 @@ func RunApp(cfg *config.ClientConfig, mgr *vfs.DriveManager, startMinimized bool
 		}
 		procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
 		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+	}
+	unregisterPrimaryTrayForBalloon()
+	if trayIconH != 0 {
+		procDestroyIconUI.Call(trayIconH)
 	}
 }

@@ -41,6 +41,7 @@ type davHandle struct {
 	stageReadOnly  bool
 	stageCommitted bool
 	stageMtime     time.Time
+	unlinked       bool
 	ver            FileVersion
 	cursor         ReadCursor
 }
@@ -62,9 +63,10 @@ type WebDAVFS struct {
 	meta        *MetaCache
 	httpClient  *http.Client
 
-	hMu    sync.RWMutex
-	nextFH atomic.Uint64
-	byFH   map[uint64]*davHandle
+	hMu          sync.RWMutex
+	nextFH       atomic.Uint64
+	byFH         map[uint64]*davHandle
+	stageCommits stageCommitTracker
 }
 
 func NewWebDAVFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cacheSizeMB int, disk *DiskCache, uploader *upload.Manager, asyncUpload bool) (*WebDAVFS, error) {
@@ -863,29 +865,124 @@ func (fs *WebDAVFS) Write(p string, buff []byte, ofst int64, fh uint64) int {
 	return n
 }
 
+func (fs *WebDAVFS) flushActiveStageForPath(p string) {
+	norm := normalizeCachePath(p)
+	prefix := norm
+	if !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	fs.hMu.RLock()
+	var targets []*davHandle
+	for _, h := range fs.byFH {
+		h.mu.Lock()
+		hp := normalizeCachePath(h.relPath)
+		hasStage := h.tmpFile != nil && !h.stageReadOnly && !h.stageCommitted && h.dirty && !h.unlinked
+		h.mu.Unlock()
+		if hasStage && (hp == norm || strings.HasPrefix(hp, prefix)) {
+			targets = append(targets, h)
+		}
+	}
+	fs.hMu.RUnlock()
+	for _, h := range targets {
+		_ = fs.commitStageHandle(h)
+	}
+	fs.stageCommits.WaitPrefix(p)
+}
+
+func (fs *WebDAVFS) markStageUnlinkedForPath(p string) {
+	norm := normalizeCachePath(p)
+	fs.hMu.RLock()
+	all := make([]*davHandle, 0, len(fs.byFH))
+	for _, h := range fs.byFH {
+		all = append(all, h)
+	}
+	fs.hMu.RUnlock()
+	for _, h := range all {
+		h.mu.Lock()
+		if normalizeCachePath(h.relPath) == norm {
+			h.unlinked = true
+			if h.tmpFile != nil && !h.stageReadOnly && !h.stageCommitted {
+				tf := h.tmpFile
+				name := tf.Name()
+				h.tmpFile = nil
+				h.dirty = false
+				h.stageCommitted = true
+				h.mu.Unlock()
+				_ = tf.Close()
+				_ = os.Remove(name)
+				continue
+			}
+		}
+		h.mu.Unlock()
+	}
+}
+
+func (fs *WebDAVFS) updateMovedHandlePaths(oldp, newp string) {
+	oldNorm := normalizeCachePath(oldp)
+	oldPrefix := oldNorm
+	if !strings.HasSuffix(oldPrefix, "/") {
+		oldPrefix += "/"
+	}
+	cleanNew := path.Clean("/" + strings.ReplaceAll(newp, `\`, "/"))
+	cleanOld := path.Clean("/" + strings.ReplaceAll(oldp, `\`, "/"))
+	fs.hMu.RLock()
+	all := make([]*davHandle, 0, len(fs.byFH))
+	for _, h := range fs.byFH {
+		all = append(all, h)
+	}
+	fs.hMu.RUnlock()
+	for _, h := range all {
+		h.mu.Lock()
+		hp := normalizeCachePath(h.relPath)
+		if hp == oldNorm {
+			h.relPath = cleanNew
+			h.ver.Valid = false
+		} else if strings.HasPrefix(hp, oldPrefix) {
+			normNew := strings.TrimRight(cleanNew, "/")
+			normOld := strings.TrimRight(cleanOld, "/")
+			if len(h.relPath) >= len(normOld) {
+				h.relPath = normNew + h.relPath[len(normOld):]
+			}
+			h.ver.Valid = false
+		}
+		h.mu.Unlock()
+	}
+}
+
 func (fs *WebDAVFS) commitStageHandle(h *davHandle) int {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.tmpFile == nil || h.stageReadOnly || h.stageCommitted {
+	if h.tmpFile == nil || h.stageReadOnly || h.stageCommitted || !h.dirty {
+		h.mu.Unlock()
 		return 0
 	}
-	if !h.dirty {
+	if h.unlinked {
+		tf := h.tmpFile
+		name := tf.Name()
+		h.tmpFile = nil
+		h.dirty = false
+		h.stageCommitted = true
+		h.mu.Unlock()
+		_ = tf.Close()
+		_ = os.Remove(name)
 		return 0
 	}
+	rel := h.relPath
+	finishCommit := fs.stageCommits.Begin(rel)
 	name := h.tmpFile.Name()
 	if fs.asyncUpload && fs.uploader != nil &&
-		!IsSyncOnlyFileName(h.relPath) && !fs.uploader.IsPanelUploading(fs.driveLetter, h.relPath) {
+		!IsSyncOnlyFileName(rel) && !fs.uploader.IsPanelUploading(fs.driveLetter, rel) {
 		if fi, err := h.tmpFile.Stat(); err == nil && fi.Size() > AsyncUploadThresholdBytes {
 			size := fi.Size()
 			modTime := h.stageMtime
 			if modTime.IsZero() {
 				modTime = fi.ModTime()
 			}
-			rel := h.relPath
 			_ = h.tmpFile.Close()
 			h.tmpFile = nil
 			h.dirty = false
 			h.stageCommitted = true
+			h.mu.Unlock()
+			defer finishCommit()
 			if _, eErr := fs.uploader.EnqueueStagedUpload(upload.StagedUploadReq{
 				DriveID:     fs.driveID,
 				DriveLetter: fs.driveLetter,
@@ -911,7 +1008,10 @@ func (fs *WebDAVFS) commitStageHandle(h *davHandle) int {
 			return 0
 		}
 	}
-	if err := fs.uploadTmp(h); err != nil {
+	err := fs.uploadTmp(h)
+	h.mu.Unlock()
+	finishCommit()
+	if err != nil {
 		return -fuse.EIO
 	}
 	return 0
@@ -943,27 +1043,32 @@ func (fs *WebDAVFS) Fsync(p string, datasync bool, fh uint64) int {
 }
 
 func (fs *WebDAVFS) Release(p string, fh uint64) int {
-	fs.hMu.Lock()
+	fs.hMu.RLock()
 	h, ok := fs.byFH[fh]
-	if ok {
+	fs.hMu.RUnlock()
+	if !ok {
+		return 0
+	}
+	fs.commitStageHandle(h)
+
+	fs.hMu.Lock()
+	if cur, exists := fs.byFH[fh]; exists && cur == h {
 		delete(fs.byFH, fh)
 	}
 	fs.hMu.Unlock()
-	if ok {
-		fs.commitStageHandle(h)
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		if h.tmpFile != nil {
-			if h.stageReadOnly {
-				_ = h.tmpFile.Close()
-				h.tmpFile = nil
-				return 0
-			}
-			name := h.tmpFile.Name()
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.tmpFile != nil {
+		if h.stageReadOnly {
 			_ = h.tmpFile.Close()
 			h.tmpFile = nil
-			_ = os.Remove(name)
+			return 0
 		}
+		name := h.tmpFile.Name()
+		_ = h.tmpFile.Close()
+		h.tmpFile = nil
+		_ = os.Remove(name)
 	}
 	return 0
 }
@@ -1005,6 +1110,7 @@ func (fs *WebDAVFS) Rename(oldp, newp string) int {
 	if fs.readOnly {
 		return -fuse.EROFS
 	}
+	fs.flushActiveStageForPath(oldp)
 	renamedPend, wasRunning := fs.uploader.RenamePending(fs.driveID, oldp, newp, fs.driveLetter)
 	if wasRunning {
 		time.Sleep(80 * time.Millisecond)
@@ -1021,11 +1127,13 @@ func (fs *WebDAVFS) Rename(oldp, newp string) int {
 	}
 	resp.Body.Close()
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		fs.updateMovedHandlePaths(oldp, newp)
 		fs.invalidateCache(oldp)
 		fs.invalidateCache(newp)
 		return 0
 	}
 	if renamedPend && resp.StatusCode == http.StatusNotFound {
+		fs.updateMovedHandlePaths(oldp, newp)
 		fs.invalidateCache(oldp)
 		fs.invalidateCache(newp)
 		return 0
@@ -1040,7 +1148,9 @@ func (fs *WebDAVFS) Unlink(p string) int {
 	if fs.readOnly {
 		return -fuse.EROFS
 	}
+	fs.markStageUnlinkedForPath(p)
 	fs.uploader.CancelByPath(fs.driveID, p)
+	fs.stageCommits.Wait(p)
 	resp, err := fs.doReq("DELETE", p, nil, nil)
 	if err != nil {
 		return -fuse.EIO

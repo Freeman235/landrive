@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -32,9 +33,12 @@ const (
 	nimModify = 0x00000001
 	nimDelete = 0x00000002
 
-	nifIcon = 0x00000002
-	nifTip  = 0x00000004
-	nifInfo = 0x00000010
+	nifIcon  = 0x00000002
+	nifTip   = 0x00000004
+	nifState = 0x00000008
+	nifInfo  = 0x00000010
+
+	nisHidden = 0x00000001
 
 	niifWarning = 0x00000002
 
@@ -67,13 +71,34 @@ type balloonPayload struct {
 
 var (
 	notifyInitOnce  sync.Once
-	notifyHwnd      uintptr
+	notifyHwnd      atomic.Uintptr
 	notifyIconH     uintptr
+	primaryTrayHwnd atomic.Uintptr
+	primaryTrayMsg  uint32
 	notifyQueueMu   sync.Mutex
 	notifyQueue     []balloonPayload
 	conflictLogMu   sync.Mutex
 	recentConflicts []protocol.LockConflictNotifyPush
 )
+
+// registerPrimaryTrayForBalloon routes balloon notifications through the primary tray icon
+// so conflict alerts never spawn a duplicate second tray icon.
+func registerPrimaryTrayForBalloon(hwnd uintptr, msg uint32) {
+	primaryTrayMsg = msg
+	primaryTrayHwnd.Store(hwnd)
+}
+
+func unregisterPrimaryTrayForBalloon() {
+	primaryTrayHwnd.Store(0)
+}
+
+func drainBalloonQueue() []balloonPayload {
+	notifyQueueMu.Lock()
+	items := notifyQueue
+	notifyQueue = nil
+	notifyQueueMu.Unlock()
+	return items
+}
 
 // RecordConflict stores recent lock conflict pushes for inspection.
 func RecordConflict(ev protocol.LockConflictNotifyPush) {
@@ -200,13 +225,15 @@ func startNotifyPump() {
 			0, uintptr(unsafe.Pointer(className)), uintptr(unsafe.Pointer(className)),
 			0, 0, 0, 0, 0, hwndMessage, 0, hInst, 0,
 		)
-		notifyHwnd = hwnd
+		notifyHwnd.Store(hwnd)
 		if hwnd != 0 {
 			var addNid notifyIconDataW
 			addNid.cbSize = uint32(unsafe.Sizeof(addNid))
 			addNid.hWnd = hwnd
 			addNid.uID = 2
-			addNid.uFlags = nifIcon | nifTip
+			addNid.uFlags = nifIcon | nifTip | nifState
+			addNid.dwState = nisHidden
+			addNid.dwStateMask = nisHidden
 			addNid.hIcon = notifyIconH
 			copyUTF16(addNid.szTip[:], "LanDrive 通知服务")
 			procShellNotifyIcon.Call(nimAdd, uintptr(unsafe.Pointer(&addNid)))
@@ -231,21 +258,27 @@ func startNotifyPump() {
 
 // ShowBalloonNotification displays a Windows 7/10/11 native Shell_NotifyIconW balloon without blocking caller threads.
 func ShowBalloonNotification(title, body string) {
-	notifyInitOnce.Do(startNotifyPump)
-	if notifyHwnd == 0 {
-		return
-	}
 	notifyQueueMu.Lock()
 	notifyQueue = append(notifyQueue, balloonPayload{title: title, body: body})
 	notifyQueueMu.Unlock()
-	procPostMessageUI.Call(notifyHwnd, wmNotifyBalloon, 0, 0)
+
+	if trayHwnd := primaryTrayHwnd.Load(); trayHwnd != 0 && primaryTrayMsg != 0 {
+		procPostMessageUI.Call(trayHwnd, uintptr(primaryTrayMsg), 0, 0)
+		return
+	}
+	notifyInitOnce.Do(startNotifyPump)
+	hwnd := notifyHwnd.Load()
+	if hwnd == 0 {
+		return
+	}
+	procPostMessageUI.Call(hwnd, wmNotifyBalloon, 0, 0)
 }
 
 // CleanupBalloonIcon removes the transient notification icon on application exit.
 func CleanupBalloonIcon() {
-	if notifyHwnd != 0 {
-		procPostMessageUI.Call(notifyHwnd, wmNotifyQuit, 0, 0)
-		notifyHwnd = 0
+	unregisterPrimaryTrayForBalloon()
+	if hwnd := notifyHwnd.Swap(0); hwnd != 0 {
+		procPostMessageUI.Call(hwnd, wmNotifyQuit, 0, 0)
 	}
 }
 

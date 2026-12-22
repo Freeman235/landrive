@@ -365,10 +365,11 @@ func (m *Manager) CancelByPath(driveID, relPath string) bool {
 	if p != nil {
 		stagePath = p.StagePath
 	}
+	isRunning := task != nil && task.Status == StatusRunning
 	m.mu.Unlock()
 
-	if stagePath != "" && (task == nil || task.Status != StatusRunning) {
-		_ = os.Remove(stagePath)
+	if stagePath != "" && !isRunning {
+		removeStageEventually(stagePath)
 	}
 	if ok {
 		m.notify()
@@ -403,7 +404,7 @@ func (m *Manager) CancelAllForDrive(driveID string) {
 	}
 	m.mu.Unlock()
 	for _, sp := range stagesToRemove {
-		_ = os.Remove(sp)
+		removeStageEventually(sp)
 	}
 	m.notify()
 }
@@ -800,9 +801,13 @@ func (m *Manager) StreamUpload(ctx context.Context, driveLetter, subDir, relFile
 	m.tasks = append(m.tasks, t)
 	m.byID[id] = t
 	if len(m.tasks) > 200 {
-		old := m.tasks[0]
-		m.tasks = m.tasks[1:]
-		delete(m.byID, old.ID)
+		for idx, old := range m.tasks {
+			if old.Status != StatusRunning && old.Status != StatusQueued {
+				m.tasks = append(m.tasks[:idx], m.tasks[idx+1:]...)
+				delete(m.byID, old.ID)
+				break
+			}
+		}
 	}
 	m.mu.Unlock()
 	m.notify()

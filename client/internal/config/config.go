@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -271,7 +272,40 @@ func (c *ClientConfig) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(c.Path, data, 0600)
+	tmpPath := c.Path + ".tmp"
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	fromPtr, err := windows.UTF16PtrFromString(tmpPath)
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	toPtr, err := windows.UTF16PtrFromString(c.Path)
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := windows.MoveFileEx(fromPtr, toPtr, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 func (c *ClientConfig) ListDrives() []DriveConfig {
@@ -327,7 +361,8 @@ func (c *ClientConfig) UpsertDrive(in DriveConfig, newPassword string, clearPass
 	for _, d := range c.Drives {
 		if in.ID != "" && d.ID == in.ID {
 			target = d
-			break
+		} else if strings.EqualFold(d.DriveLetter, in.DriveLetter) {
+			return nil, fmt.Errorf("盘符 %s 已被磁盘「%s」占用，请选择其他盘符", in.DriveLetter, d.Name)
 		}
 	}
 	if target == nil {

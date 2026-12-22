@@ -3,11 +3,19 @@ package vfs
 import (
 	"container/list"
 	"path"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
+
+var chunkFetchBufPool = sync.Pool{
+	New: func() interface{} {
+		b := make([]byte, MaxSeqFetchBlocks*ChunkBlockSize)
+		return &b
+	},
+}
 
 const (
 	ChunkBlockSize    = 64 * 1024 // 64 KB aligned blocks to avoid random-read amplification (e.g. PPTX/ZIP)
@@ -58,6 +66,11 @@ type cachedFileState struct {
 	blocks map[int64]*chunkEntry
 }
 
+type chunkFlight struct {
+	done chan struct{}
+	rc   int
+}
+
 // ChunkCache is a shared, cross-handle LRU 64 KB block cache validated by (path, MtimeNs, Size).
 // It eliminates ZIP/PPTX random-seek read amplification and Defender/Explorer/Office reopen re-downloads
 // while guaranteeing zero stale reads whenever a file changes remotely or locally.
@@ -71,6 +84,9 @@ type ChunkCache struct {
 	lru        *list.List // front = MRU, back = LRU
 	files      map[string]*cachedFileState
 	genSeq     uint64
+
+	flightMu sync.Mutex
+	inflight map[chunkKey]*chunkFlight
 
 	hits   atomic.Uint64
 	misses atomic.Uint64
@@ -106,6 +122,7 @@ func NewChunkCacheWithDisk(driveKey string, maxMB int, readAheadKB int, disk *Di
 		seqBlocks: seqBlocks,
 		lru:       list.New(),
 		files:     make(map[string]*cachedFileState),
+		inflight:  make(map[chunkKey]*chunkFlight),
 	}
 }
 
@@ -260,26 +277,34 @@ func (c *ChunkCache) getBlock(norm string, ver FileVersion, idx int64) ([]byte, 
 	return nil, fs.gen, false
 }
 
-func (c *ChunkCache) putBlocks(norm string, ver FileVersion, expectedGen uint64, startIdx int64, raw []byte) {
-	if len(raw) == 0 || c.maxBytes <= 0 {
-		return
+func (c *ChunkCache) putBlocks(norm string, ver FileVersion, expectedGen uint64, startIdx int64, raw []byte) [][]byte {
+	if len(raw) == 0 {
+		return nil
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	fs, ok := c.files[norm]
-	if !ok || fs.gen != expectedGen || fs.ver != ver {
-		return
-	}
-
-	for off, idx := 0, startIdx; off < len(raw); off, idx = off+ChunkBlockSize, idx+1 {
+	numBlocks := (len(raw) + ChunkBlockSize - 1) / ChunkBlockSize
+	parts := make([][]byte, 0, numBlocks)
+	for off := 0; off < len(raw); off += ChunkBlockSize {
 		end := off + ChunkBlockSize
 		if end > len(raw) {
 			end = len(raw)
 		}
 		part := make([]byte, end-off)
 		copy(part, raw[off:end])
+		parts = append(parts, part)
+	}
+	if c.maxBytes <= 0 {
+		return parts
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
+	fs, ok := c.files[norm]
+	if !ok || fs.gen != expectedGen || fs.ver != ver {
+		return parts
+	}
+
+	for i, part := range parts {
+		idx := startIdx + int64(i)
 		if old, exists := fs.blocks[idx]; exists {
 			c.totalBytes -= int64(len(old.data))
 			old.data = part
@@ -316,6 +341,7 @@ func (c *ChunkCache) putBlocks(norm string, ver FileVersion, expectedGen uint64,
 	if c.totalBytes < 0 {
 		c.totalBytes = 0
 	}
+	return parts
 }
 
 // Read serves dst at offset from aligned 64 KB cached blocks when valid, or fetches from remote via fetchFn.
@@ -406,7 +432,36 @@ func (c *ChunkCache) Read(relPath string, ver FileVersion, dst []byte, offset in
 			}
 		}
 
-		c.misses.Add(1)
+		// Singleflight deduplication: if another WinFsp worker thread is already fetching this exact block
+		// from the remote server/NAS, wait for it instead of issuing a duplicate network read.
+		key := chunkKey{path: norm, idx: blockIdx}
+		c.flightMu.Lock()
+		if existing, busy := c.inflight[key]; busy {
+			c.flightMu.Unlock()
+			<-existing.done
+			if existing.rc != 0 {
+				if total > 0 {
+					break
+				}
+				return existing.rc
+			}
+			if data2, _, hit2 := c.getBlock(norm, ver, blockIdx); hit2 {
+				c.hits.Add(1)
+				if inBlockOff >= len(data2) {
+					break
+				}
+				n := copy(dst[total:], data2[inBlockOff:])
+				total += n
+				curOff += int64(n)
+				if len(data2) < ChunkBlockSize && inBlockOff+n >= len(data2) {
+					break
+				}
+				continue
+			}
+			// Fall through to fetch if block was evicted or L1 cache is disabled.
+			c.flightMu.Lock()
+		}
+
 		blockOff := blockIdx * ChunkBlockSize
 		fetchBlocks := 1
 		if isSeq && c.seqBlocks > fetchBlocks {
@@ -430,36 +485,68 @@ func (c *ChunkCache) Read(relPath string, ver FileVersion, dst []byte, offset in
 			}
 		}
 		if fetchLen <= 0 {
+			c.flightMu.Unlock()
 			break
 		}
 
-		buf := make([]byte, fetchLen)
+		flight := &chunkFlight{done: make(chan struct{})}
+		ownedKeys := make([]chunkKey, 0, fetchBlocks)
+		for i := 0; i < fetchBlocks; i++ {
+			k := chunkKey{path: norm, idx: blockIdx + int64(i)}
+			if _, taken := c.inflight[k]; !taken {
+				c.inflight[k] = flight
+				ownedKeys = append(ownedKeys, k)
+			}
+		}
+		c.flightMu.Unlock()
+
+		releaseFlight := func(rc int) {
+			flight.rc = rc
+			c.flightMu.Lock()
+			for _, k := range ownedKeys {
+				if c.inflight[k] == flight {
+					delete(c.inflight, k)
+				}
+			}
+			c.flightMu.Unlock()
+			close(flight.done)
+		}
+
+		c.misses.Add(1)
+		bp := chunkFetchBufPool.Get().(*[]byte)
+		buf := (*bp)[:fetchLen]
 		n, rc := fetchFn(buf, blockOff)
 		if rc != 0 {
+			chunkFetchBufPool.Put(bp)
+			releaseFlight(rc)
 			if total > 0 {
 				break
 			}
 			return rc
 		}
 		if n <= 0 {
+			chunkFetchBufPool.Put(bp)
+			releaseFlight(0)
 			break
 		}
 
-		c.putBlocks(norm, ver, gen, blockIdx, buf[:n])
+		// Store immutable 64 KB blocks once and share read-only slices with DiskCache (zero extra copy).
+		parts := c.putBlocks(norm, ver, gen, blockIdx, buf[:n])
 		if c.disk != nil && c.disk.Enabled() {
-			for off, idx := 0, blockIdx; off < n; off, idx = off+ChunkBlockSize, idx+1 {
-				end := off + ChunkBlockSize
-				if end > n {
-					end = n
-				}
-				c.disk.PutAsync(c.driveKey, norm, ver, idx, buf[off:end])
+			for i, part := range parts {
+				c.disk.PutAsyncShared(c.driveKey, norm, ver, blockIdx+int64(i), part)
 			}
 		}
+		releaseFlight(0)
 
+		var copied int
+		if inBlockOff < n {
+			copied = copy(dst[total:], buf[inBlockOff:n])
+		}
+		chunkFetchBufPool.Put(bp)
 		if inBlockOff >= n {
 			break
 		}
-		copied := copy(dst[total:], buf[inBlockOff:n])
 		total += copied
 		curOff += int64(copied)
 		if n < fetchLen {
@@ -541,19 +628,72 @@ func (m *MetaCache) GetAttr(relPath string) (CachedAttr, bool, bool) {
 	return e.attr, e.found, true
 }
 
+func (m *MetaCache) pruneAttrsLocked(now time.Time) {
+	for k, v := range m.attrs {
+		if now.After(v.expires) {
+			delete(m.attrs, k)
+		}
+	}
+	if len(m.attrs) <= 8192 {
+		return
+	}
+	type kv struct {
+		key string
+		exp time.Time
+	}
+	items := make([]kv, 0, len(m.attrs))
+	for k, v := range m.attrs {
+		items = append(items, kv{key: k, exp: v.expires})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].exp.Before(items[j].exp)
+	})
+	drop := len(items) - 4096
+	for i := 0; i < drop; i++ {
+		delete(m.attrs, items[i].key)
+	}
+}
+
+func (m *MetaCache) pruneDirsLocked(now time.Time) {
+	for k, v := range m.dirs {
+		if now.After(v.expires) {
+			delete(m.dirs, k)
+		}
+	}
+	if len(m.dirs) <= 512 {
+		return
+	}
+	type kv struct {
+		key string
+		exp time.Time
+	}
+	items := make([]kv, 0, len(m.dirs))
+	for k, v := range m.dirs {
+		items = append(items, kv{key: k, exp: v.expires})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].exp.Before(items[j].exp)
+	})
+	drop := len(items) - 256
+	for i := 0; i < drop; i++ {
+		delete(m.dirs, items[i].key)
+	}
+}
+
 func (m *MetaCache) PutAttr(relPath string, attr CachedAttr) {
 	if m == nil {
 		return
 	}
 	norm := normalizeCachePath(relPath)
+	now := time.Now()
 	m.mu.Lock()
 	if len(m.attrs) > 8192 {
-		m.attrs = make(map[string]metaAttrEntry)
+		m.pruneAttrsLocked(now)
 	}
 	m.attrs[norm] = metaAttrEntry{
 		found:   true,
 		attr:    attr,
-		expires: time.Now().Add(m.ttl),
+		expires: now.Add(m.ttl),
 	}
 	m.mu.Unlock()
 }
@@ -563,13 +703,14 @@ func (m *MetaCache) PutNotFound(relPath string) {
 		return
 	}
 	norm := normalizeCachePath(relPath)
+	now := time.Now()
 	m.mu.Lock()
 	if len(m.attrs) > 8192 {
-		m.attrs = make(map[string]metaAttrEntry)
+		m.pruneAttrsLocked(now)
 	}
 	m.attrs[norm] = metaAttrEntry{
 		found:   false,
-		expires: time.Now().Add(m.negTTL),
+		expires: now.Add(m.negTTL),
 	}
 	m.mu.Unlock()
 }
@@ -593,16 +734,17 @@ func (m *MetaCache) PutDir(dirPath string, entries []CachedAttr) {
 		return
 	}
 	normDir := normalizeCachePath(dirPath)
-	exp := time.Now().Add(m.ttl)
+	now := time.Now()
+	exp := now.Add(m.ttl)
 	cp := make([]CachedAttr, len(entries))
 	copy(cp, entries)
 
 	m.mu.Lock()
 	if len(m.dirs) > 512 {
-		m.dirs = make(map[string]metaDirEntry)
+		m.pruneDirsLocked(now)
 	}
 	if len(m.attrs) > 8192 {
-		m.attrs = make(map[string]metaAttrEntry)
+		m.pruneAttrsLocked(now)
 	}
 	m.dirs[normDir] = metaDirEntry{entries: cp, expires: exp}
 	for _, e := range cp {

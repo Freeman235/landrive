@@ -33,6 +33,7 @@ type localHandle struct {
 	stageReadOnly  bool
 	stageCommitted bool
 	stageMtime     time.Time
+	unlinked       bool
 
 	verMu  sync.RWMutex
 	ver    FileVersion
@@ -69,10 +70,11 @@ type LanDriveFS struct {
 	sessMu sync.RWMutex
 	sess   *transport.Session
 
-	hMu      sync.RWMutex
-	nextFH   atomic.Uint64
-	byFH     map[uint64]*localHandle
-	byRemote map[uint64]uint64
+	hMu          sync.RWMutex
+	nextFH       atomic.Uint64
+	byFH         map[uint64]*localHandle
+	byRemote     map[uint64]uint64
+	stageCommits stageCommitTracker
 
 	spaceMu sync.RWMutex
 	space   SpaceInfo
@@ -245,6 +247,7 @@ func (fs *LanDriveFS) updateMovedHandlePaths(oldpath, newpath string) {
 	}
 	fs.hMu.Lock()
 	for _, lh := range fs.byFH {
+		lh.stageMu.Lock()
 		hp := normalizeCachePath(lh.relPath)
 		if hp == oldNorm {
 			lh.relPath = newpath
@@ -258,8 +261,62 @@ func (fs *LanDriveFS) updateMovedHandlePaths(oldpath, newpath string) {
 			}
 			lh.invalidateVer()
 		}
+		lh.stageMu.Unlock()
 	}
 	fs.hMu.Unlock()
+}
+
+func (fs *LanDriveFS) flushActiveStageForPath(p string) {
+	norm := normalizeCachePath(p)
+	prefix := norm
+	if !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	fs.hMu.RLock()
+	var targets []*localHandle
+	for _, lh := range fs.byFH {
+		lh.stageMu.Lock()
+		hp := normalizeCachePath(lh.relPath)
+		hasStage := lh.stageFile != nil && !lh.stageReadOnly && !lh.stageCommitted && !lh.unlinked
+		lh.stageMu.Unlock()
+		if hasStage && (hp == norm || strings.HasPrefix(hp, prefix)) {
+			targets = append(targets, lh)
+		}
+	}
+	fs.hMu.RUnlock()
+	for _, lh := range targets {
+		_ = fs.commitStageHandle(lh)
+	}
+	fs.stageCommits.WaitPrefix(p)
+}
+
+func (fs *LanDriveFS) markStageUnlinkedForPath(p string) {
+	norm := normalizeCachePath(p)
+	fs.hMu.RLock()
+	handles := make([]*localHandle, 0, len(fs.byFH))
+	for _, lh := range fs.byFH {
+		handles = append(handles, lh)
+	}
+	fs.hMu.RUnlock()
+	for _, lh := range handles {
+		lh.stageMu.Lock()
+		if normalizeCachePath(lh.relPath) == norm {
+			lh.unlinked = true
+			if lh.stageFile != nil && !lh.stageReadOnly && !lh.stageCommitted {
+				sf := lh.stageFile
+				sp := lh.stagePath
+				lh.stageFile = nil
+				lh.stageCommitted = true
+				lh.stageMu.Unlock()
+				_ = sf.Close()
+				if sp != "" {
+					_ = os.Remove(sp)
+				}
+				continue
+			}
+		}
+		lh.stageMu.Unlock()
+	}
 }
 
 func (fs *LanDriveFS) invalidatePrefixCache(path string) {
@@ -990,12 +1047,24 @@ func (fs *LanDriveFS) commitStageHandle(lh *localHandle) int {
 	sp := lh.stagePath
 	rel := lh.relPath
 	desiredMtime := lh.stageMtime
+	unlinked := lh.unlinked
 	lh.stageFile = nil
 	lh.stageCommitted = true
+	var finishCommit func()
+	if !unlinked {
+		finishCommit = fs.stageCommits.Begin(rel)
+	}
 	lh.stageMu.Unlock()
+	if finishCommit != nil {
+		defer finishCommit()
+	}
 
 	fi, statErr := sf.Stat()
 	_ = sf.Close()
+	if unlinked {
+		_ = os.Remove(sp)
+		return 0
+	}
 	var size int64
 	modTime := desiredMtime
 	if statErr == nil && fi != nil {
@@ -1052,20 +1121,24 @@ func (fs *LanDriveFS) commitStageHandle(lh *localHandle) int {
 }
 
 func (fs *LanDriveFS) Release(path string, fh uint64) int {
-	fs.hMu.Lock()
+	fs.hMu.RLock()
 	lh, ok := fs.byFH[fh]
-	if ok {
+	fs.hMu.RUnlock()
+	if !ok {
+		return 0
+	}
+
+	// Commit staged writes BEFORE removing fh from byFH so concurrent Rename/Unlink always sees this handle.
+	fs.commitStageHandle(lh)
+
+	fs.hMu.Lock()
+	if cur, exists := fs.byFH[fh]; exists && cur == lh {
 		delete(fs.byFH, fh)
 		if lh.remoteID != 0 {
 			delete(fs.byRemote, lh.remoteID)
 		}
 	}
 	fs.hMu.Unlock()
-	if !ok {
-		return 0
-	}
-
-	fs.commitStageHandle(lh)
 
 	lh.stageMu.Lock()
 	sf := lh.stageFile
@@ -1141,6 +1214,8 @@ func (fs *LanDriveFS) Rename(oldpath string, newpath string) int {
 		applog.Warn("LANDRIVE", fs.driveID, "重命名 %s -> %s 失败: 会话已断开", oldpath, newpath)
 		return -fuse.EIO
 	}
+	// Ensure any active or in-flight staged writes on oldpath finish committing before remote Rename.
+	fs.flushActiveStageForPath(oldpath)
 	renamedPend, wasRunning := fs.uploader.RenamePending(fs.driveID, oldpath, newpath, fs.driveLetter)
 	if wasRunning {
 		// Give the cancelled upload worker a brief moment to release its remote handle on oldpath.
@@ -1207,7 +1282,9 @@ func (fs *LanDriveFS) Unlink(path string) int {
 		applog.Warn("LANDRIVE", fs.driveID, "删除文件 %s 失败: 会话已断开", path)
 		return -fuse.EIO
 	}
+	fs.markStageUnlinkedForPath(path)
 	fs.uploader.CancelByPath(fs.driveID, path)
+	fs.stageCommits.Wait(path)
 	var resp protocol.UnlinkResp
 	if err := sess.CallJSON(protocol.OpUnlink, protocol.UnlinkReq{RelPath: path}, &resp); err != nil {
 		applog.Warn("LANDRIVE", fs.driveID, "删除文件 %s 通信失败: %v", path, err)

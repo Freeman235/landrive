@@ -92,6 +92,15 @@ func (m *DriveManager) StopWatchdog() {
 	})
 }
 
+// Close gracefully stops the watchdog, unmounts all drives, and shuts down the persistent SSD disk cache.
+func (m *DriveManager) Close() {
+	m.StopWatchdog()
+	m.DisconnectAll()
+	if m.diskCache != nil {
+		m.diskCache.Close()
+	}
+}
+
 func (m *DriveManager) SetUploadManager(u *upload.Manager) {
 	m.mu.Lock()
 	m.uploader = u
@@ -685,6 +694,11 @@ func (m *DriveManager) reconnectLanDriveLoop(driveID string) {
 				applog.Warn("LANDRIVE", driveID, "管理员强制解除了句柄 #%d (%s)", handleID, relPath)
 			},
 			OnLockConflict: func(ev protocol.LockConflictNotifyPush) {
+				holder := ev.HolderUser + "(" + ev.HolderHost + ")"
+				if ev.ConflictType == "LOCAL_HOST" {
+					holder = fmt.Sprintf("宿主机 %s(PID:%d)", ev.LocalProcessName, ev.LocalPID)
+				}
+				applog.Warn("LOCK", driveID, "文件冲突：%s:%s 正被 %s 占用", ev.ShareName, ev.RelPath, holder)
 				if m.OnLockConflict != nil {
 					m.OnLockConflict(drv.Name, drv.Username, ev)
 				}

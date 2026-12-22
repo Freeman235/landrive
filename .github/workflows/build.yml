@@ -85,7 +85,7 @@ jobs:
           Push-Location client
           $env:CGO_ENABLED = "0"
           & $env:GO120_EXE mod tidy
-          & $env:GO120_EXE test -v ./internal/vfs/...
+          & $env:GO120_EXE test -v ./internal/vfs/... ./internal/config/...
           if ($LASTEXITCODE -ne 0) { throw "client vfs tests failed on Go 1.20" }
           Pop-Location
 

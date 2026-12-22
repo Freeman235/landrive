@@ -38,6 +38,14 @@ func main() {
 	// Ensure WinFsp DLL search directory is registered immediately so mounting works right after installation without reboot.
 	vfs.EnsureWinFspEnv()
 
+	if !*cliMode {
+		releaseSingle, ok := ui.AcquireSingleInstance()
+		if !ok {
+			return
+		}
+		defer releaseSingle()
+	}
+
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		log.Fatalf("[FATAL] load client config failed: %v", err)
@@ -52,7 +60,7 @@ func main() {
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 		<-sigCh
-		mgr.DisconnectAll()
+		mgr.Close()
 		return
 	}
 

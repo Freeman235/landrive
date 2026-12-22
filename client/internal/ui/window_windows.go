@@ -28,7 +28,12 @@ var (
 	procReleaseDCUI         = modUser32.NewProc("ReleaseDC")
 	procMonitorFromWindowUI = modUser32.NewProc("MonitorFromWindow")
 	procGetMonitorInfoWUI   = modUser32.NewProc("GetMonitorInfoW")
+	procDestroyIconUI       = modUser32.NewProc("DestroyIcon")
 	procGetDeviceCapsUI     = modGdi32UI.NewProc("GetDeviceCaps")
+
+	appIconOnce   sync.Once
+	appIconSmallH uintptr
+	appIconBigH   uintptr
 )
 
 const (
@@ -54,11 +59,12 @@ type monitorInfo struct {
 
 // AppWindow manages the native desktop UI window (WebView2 on Win10/11, automatic browser fallback on Win7).
 type AppWindow struct {
-	mu      sync.Mutex
-	url     string
-	open    bool
-	hwnd    uintptr
-	closing bool
+	mu       sync.Mutex
+	url      string
+	open     bool
+	hwnd     uintptr
+	closing  bool
+	OnClosed func()
 }
 
 func NewAppWindow(url string) *AppWindow {
@@ -139,7 +145,11 @@ func (aw *AppWindow) runWebViewOrFallback(targetURL string) {
 	aw.mu.Lock()
 	aw.open = false
 	aw.hwnd = 0
+	onClosed := aw.OnClosed
 	aw.mu.Unlock()
+	if onClosed != nil {
+		onClosed()
+	}
 }
 
 func getSystemDPIScale() float64 {
@@ -224,11 +234,27 @@ func applyDarkTitlebarAndIcon(hwnd uintptr) {
 	procDwmSetWindowAttr.Call(hwnd, 20, uintptr(unsafe.Pointer(&useDark)), unsafe.Sizeof(useDark))
 	procDwmSetWindowAttr.Call(hwnd, 19, uintptr(unsafe.Pointer(&useDark)), unsafe.Sizeof(useDark))
 
-	// Apply crisp embedded HD client icon to title bar & taskbar.
-	if hSmall := loadHIconFromICO(AppIconBytes(), 16); hSmall != 0 {
-		procSendMessageUI.Call(hwnd, wmSetIcon, 0, hSmall) // ICON_SMALL
+	// Apply crisp embedded HD client icon to title bar & taskbar (cached to prevent GDI handle leaks).
+	appIconOnce.Do(func() {
+		appIconSmallH = loadHIconFromICO(AppIconBytes(), 16)
+		appIconBigH = loadHIconFromICO(AppIconBytes(), 48)
+	})
+	if appIconSmallH != 0 {
+		procSendMessageUI.Call(hwnd, wmSetIcon, 0, appIconSmallH) // ICON_SMALL
 	}
-	if hBig := loadHIconFromICO(AppIconBytes(), 48); hBig != 0 {
-		procSendMessageUI.Call(hwnd, wmSetIcon, 1, hBig) // ICON_BIG
+	if appIconBigH != 0 {
+		procSendMessageUI.Call(hwnd, wmSetIcon, 1, appIconBigH) // ICON_BIG
+	}
+}
+
+// CleanupWindowIcons releases cached window HICON GDI handles on application exit.
+func CleanupWindowIcons() {
+	if appIconSmallH != 0 {
+		procDestroyIconUI.Call(appIconSmallH)
+		appIconSmallH = 0
+	}
+	if appIconBigH != 0 {
+		procDestroyIconUI.Call(appIconBigH)
+		appIconBigH = 0
 	}
 }

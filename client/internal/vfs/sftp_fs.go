@@ -31,6 +31,7 @@ type sftpHandle struct {
 	stageMtime     time.Time
 	fullPath       string
 	dirty          bool
+	unlinked       bool
 
 	verMu  sync.RWMutex
 	ver    FileVersion
@@ -66,9 +67,10 @@ type SFTPFS struct {
 	sshClient   *ssh.Client
 	client      *sftp.Client
 
-	hMu    sync.RWMutex
-	nextFH atomic.Uint64
-	byFH   map[uint64]*sftpHandle
+	hMu          sync.RWMutex
+	nextFH       atomic.Uint64
+	byFH         map[uint64]*sftpHandle
+	stageCommits stageCommitTracker
 }
 
 func NewSFTPFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cacheSizeMB int, disk *DiskCache, uploader *upload.Manager, asyncUpload bool) (*SFTPFS, error) {
@@ -232,7 +234,7 @@ func (fs *SFTPFS) CloseBackend() {
 	}
 }
 
-func (fs *SFTPFS) closeHandlesForPath(p string) {
+func (fs *SFTPFS) closeHandlesForPath(p string, markUnlinked bool) {
 	target := normalizeCachePath(p)
 	fs.hMu.RLock()
 	all := make([]*sftpHandle, 0, len(fs.byFH))
@@ -242,12 +244,84 @@ func (fs *SFTPFS) closeHandlesForPath(p string) {
 	fs.hMu.RUnlock()
 	for _, h := range all {
 		h.mu.Lock()
-		if normalizeCachePath(h.fullPath) == target && h.file != nil {
-			_ = h.file.Close()
-			h.file = nil
+		if normalizeCachePath(h.fullPath) == target {
+			if h.file != nil {
+				_ = h.file.Close()
+				h.file = nil
+			}
+			if markUnlinked {
+				h.unlinked = true
+				if h.stageFile != nil && !h.stageReadOnly && !h.stageCommitted {
+					sf := h.stageFile
+					sp := h.stagePath
+					h.stageFile = nil
+					h.stageCommitted = true
+					h.mu.Unlock()
+					_ = sf.Close()
+					if sp != "" {
+						_ = os.Remove(sp)
+					}
+					continue
+				}
+			}
 		}
 		h.mu.Unlock()
 	}
+}
+
+func (fs *SFTPFS) updateMovedHandlePaths(oldp, newp string) {
+	oldNorm := normalizeCachePath(oldp)
+	oldPrefix := oldNorm
+	if !strings.HasSuffix(oldPrefix, "/") {
+		oldPrefix += "/"
+	}
+	fs.hMu.RLock()
+	all := make([]*sftpHandle, 0, len(fs.byFH))
+	for _, h := range fs.byFH {
+		all = append(all, h)
+	}
+	fs.hMu.RUnlock()
+	for _, h := range all {
+		h.mu.Lock()
+		hp := normalizeCachePath(h.fullPath)
+		if hp == oldNorm {
+			h.fullPath = newp
+			h.invalidateVer()
+		} else if strings.HasPrefix(hp, oldPrefix) {
+			normNew := strings.TrimRight(strings.ReplaceAll(newp, `\`, "/"), "/")
+			normOld := strings.TrimRight(strings.ReplaceAll(oldp, `\`, "/"), "/")
+			normCur := strings.ReplaceAll(h.fullPath, `\`, "/")
+			if len(normCur) >= len(normOld) {
+				h.fullPath = normNew + normCur[len(normOld):]
+			}
+			h.invalidateVer()
+		}
+		h.mu.Unlock()
+	}
+}
+
+func (fs *SFTPFS) flushActiveStageForPath(p string) {
+	norm := normalizeCachePath(p)
+	prefix := norm
+	if !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	fs.hMu.RLock()
+	var targets []*sftpHandle
+	for _, h := range fs.byFH {
+		h.mu.Lock()
+		hp := normalizeCachePath(h.fullPath)
+		hasStage := h.stageFile != nil && !h.stageReadOnly && !h.stageCommitted && !h.unlinked
+		h.mu.Unlock()
+		if hasStage && (hp == norm || strings.HasPrefix(hp, prefix)) {
+			targets = append(targets, h)
+		}
+	}
+	fs.hMu.RUnlock()
+	for _, h := range targets {
+		_ = fs.commitStageHandle(h)
+	}
+	fs.stageCommits.WaitPrefix(p)
 }
 
 func (fs *SFTPFS) remotePath(p string) string {
@@ -790,12 +864,24 @@ func (fs *SFTPFS) commitStageHandle(h *sftpHandle) int {
 	sp := h.stagePath
 	fullPath := h.fullPath
 	desiredMtime := h.stageMtime
+	unlinked := h.unlinked
 	h.stageFile = nil
 	h.stageCommitted = true
+	var finishCommit func()
+	if !unlinked {
+		finishCommit = fs.stageCommits.Begin(fullPath)
+	}
 	h.mu.Unlock()
+	if finishCommit != nil {
+		defer finishCommit()
+	}
 
 	fi, statErr := sf.Stat()
 	_ = sf.Close()
+	if unlinked {
+		_ = os.Remove(sp)
+		return 0
+	}
 	var size int64
 	modTime := desiredMtime
 	if statErr == nil && fi != nil {
@@ -842,16 +928,19 @@ func (fs *SFTPFS) commitStageHandle(h *sftpHandle) int {
 }
 
 func (fs *SFTPFS) Release(p string, fh uint64) int {
-	fs.hMu.Lock()
+	fs.hMu.RLock()
 	h, ok := fs.byFH[fh]
-	if ok {
-		delete(fs.byFH, fh)
-	}
-	fs.hMu.Unlock()
+	fs.hMu.RUnlock()
 	if !ok {
 		return 0
 	}
 	fs.commitStageHandle(h)
+
+	fs.hMu.Lock()
+	if cur, exists := fs.byFH[fh]; exists && cur == h {
+		delete(fs.byFH, fh)
+	}
+	fs.hMu.Unlock()
 
 	h.mu.Lock()
 	sf := h.stageFile
@@ -905,6 +994,7 @@ func (fs *SFTPFS) Rename(oldp, newp string) int {
 	if fs.readOnly {
 		return -fuse.EROFS
 	}
+	fs.flushActiveStageForPath(oldp)
 	renamedPend, wasRunning := fs.uploader.RenamePending(fs.driveID, oldp, newp, fs.driveLetter)
 	if wasRunning {
 		time.Sleep(80 * time.Millisecond)
@@ -918,21 +1008,25 @@ func (fs *SFTPFS) Rename(oldp, newp string) int {
 	o := fs.remotePath(oldp)
 	n := fs.remotePath(newp)
 	if err := fs.client.PosixRename(o, n); err != nil {
-		fs.closeHandlesForPath(oldp)
+		fs.closeHandlesForPath(oldp, false)
 		if !strings.EqualFold(o, n) {
 			_ = fs.client.Remove(n)
 		}
 		err2 := fs.client.Rename(o, n)
 		if err2 != nil {
 			if renamedPend && mapOSFileErr(err2) == -fuse.ENOENT {
+				fs.updateMovedHandlePaths(oldp, newp)
 				return 0
 			}
 			if renamedPend {
 				fs.uploader.RenamePending(fs.driveID, newp, oldp, fs.driveLetter)
 			}
+			return mapOSFileErr(err2)
 		}
-		return mapOSFileErr(err2)
+		fs.updateMovedHandlePaths(oldp, newp)
+		return 0
 	}
+	fs.updateMovedHandlePaths(oldp, newp)
 	return 0
 }
 
@@ -941,10 +1035,12 @@ func (fs *SFTPFS) Unlink(p string) int {
 		return -fuse.EROFS
 	}
 	fs.uploader.CancelByPath(fs.driveID, p)
+	fs.closeHandlesForPath(p, true)
+	fs.stageCommits.Wait(p)
 	err := fs.client.Remove(fs.remotePath(p))
 	if err != nil {
 		// Some SFTP servers (e.g. Windows OpenSSH) reject unlink while WinFsp still holds an open handle.
-		fs.closeHandlesForPath(p)
+		fs.closeHandlesForPath(p, true)
 		err = fs.client.Remove(fs.remotePath(p))
 	}
 	rc := mapOSFileErr(err)

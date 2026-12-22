@@ -55,12 +55,15 @@ type DiskCache struct {
 
 	mu        sync.Mutex
 	writeMu   sync.Mutex
+	evictMu   sync.Mutex
 	usedBytes int64
 	entries   map[string]diskEntryMeta
 
-	writeCh chan diskWriteJob
-	stopCh  chan struct{}
-	stopWg  sync.WaitGroup
+	writeCh   chan diskWriteJob
+	touchCh   chan string
+	stopCh    chan struct{}
+	closeOnce sync.Once
+	stopWg    sync.WaitGroup
 }
 
 func DefaultDiskCacheDir() string {
@@ -85,6 +88,7 @@ func NewDiskCache(dir string, maxMB int) *DiskCache {
 		dir:     dir,
 		entries: make(map[string]diskEntryMeta),
 		writeCh: make(chan diskWriteJob, 512),
+		touchCh: make(chan string, 128),
 		stopCh:  make(chan struct{}),
 	}
 	d.maxBytes.Store(int64(maxMB) * 1024 * 1024)
@@ -122,7 +126,9 @@ func (d *DiskCache) Close() {
 	if d == nil {
 		return
 	}
-	close(d.stopCh)
+	d.closeOnce.Do(func() {
+		close(d.stopCh)
+	})
 	d.stopWg.Wait()
 }
 
@@ -161,9 +167,10 @@ func (d *DiskCache) Get(driveKey, normPath string, ver FileVersion, blockIdx int
 			if now.Sub(e.modTime) > 2*time.Minute {
 				e.modTime = now
 				d.entries[rel] = e
-				go func(p string, t time.Time) {
-					_ = os.Chtimes(p, t, t)
-				}(full, now)
+				select {
+				case d.touchCh <- full:
+				default:
+				}
 			}
 		} else {
 			d.entries[rel] = diskEntryMeta{relPath: rel, size: int64(len(data)), modTime: now}
@@ -174,19 +181,27 @@ func (d *DiskCache) Get(driveKey, normPath string, ver FileVersion, blockIdx int
 	return data, true
 }
 
-// PutAsync enqueues a 64KB block for non-blocking background persistence to SSD.
+// PutAsync enqueues a 64KB block for non-blocking background persistence to SSD, copying data defensively.
 func (d *DiskCache) PutAsync(driveKey, normPath string, ver FileVersion, blockIdx int64, data []byte) {
 	if !d.Enabled() || !ver.Valid || len(data) == 0 {
 		return
 	}
-	bucket, name, _ := d.blockRelPath(driveKey, normPath, ver, blockIdx)
 	cp := make([]byte, len(data))
 	copy(cp, data)
+	d.PutAsyncShared(driveKey, normPath, ver, blockIdx, cp)
+}
+
+// PutAsyncShared enqueues an immutable read-only 64KB block slice without an extra memory copy.
+func (d *DiskCache) PutAsyncShared(driveKey, normPath string, ver FileVersion, blockIdx int64, immutableData []byte) {
+	if !d.Enabled() || !ver.Valid || len(immutableData) == 0 {
+		return
+	}
+	bucket, name, _ := d.blockRelPath(driveKey, normPath, ver, blockIdx)
 	job := diskWriteJob{
 		gen:    d.clearGen.Load(),
 		bucket: bucket,
 		name:   name,
-		data:   cp,
+		data:   immutableData,
 	}
 	select {
 	case d.writeCh <- job:
@@ -295,6 +310,9 @@ func (d *DiskCache) worker() {
 			if needEvict {
 				d.evictIfNeeded()
 			}
+		case touchPath := <-d.touchCh:
+			now := time.Now()
+			_ = os.Chtimes(touchPath, now, now)
 		}
 	}
 }
@@ -344,7 +362,10 @@ func (d *DiskCache) evictIfNeeded() {
 	if limit <= 0 {
 		return
 	}
-	target := (limit * 9) / 10 // Evict down to 90% to amortize sorting cost
+	d.evictMu.Lock()
+	defer d.evictMu.Unlock()
+
+	target := (limit * 85) / 100 // Evict down to 85% low-watermark to amortize sorting cost
 
 	d.mu.Lock()
 	if d.usedBytes <= limit {

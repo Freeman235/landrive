@@ -39,6 +39,10 @@ type WebConsole struct {
 	wsMu      sync.RWMutex
 	wsClients map[*wsSub]struct{}
 	upgrader  websocket.Upgrader
+
+	stopCh    chan struct{}
+	closeOnce sync.Once
+	unsubLog  func()
 }
 
 type wsSub struct {
@@ -72,11 +76,22 @@ func NewWebConsole(cfg *config.ClientConfig, mgr *vfs.DriveManager, uploader *up
 		baseURL:   fmt.Sprintf("http://%s/?token=%s", ln.Addr().String(), token),
 		ln:        ln,
 		wsClients: make(map[*wsSub]struct{}),
+		stopCh:    make(chan struct{}),
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  1024,
 			WriteBufferSize: 8192,
 			CheckOrigin: func(r *http.Request) bool {
-				return strings.HasPrefix(r.RemoteAddr, "127.0.0.1:") || strings.HasPrefix(r.RemoteAddr, "[::1]:")
+				if !strings.HasPrefix(r.RemoteAddr, "127.0.0.1:") && !strings.HasPrefix(r.RemoteAddr, "[::1]:") {
+					return false
+				}
+				origin := strings.TrimSpace(r.Header.Get("Origin"))
+				if origin == "" {
+					return true
+				}
+				low := strings.ToLower(origin)
+				return strings.HasPrefix(low, "http://127.0.0.1:") ||
+					strings.HasPrefix(low, "http://localhost:") ||
+					strings.HasPrefix(low, "http://[::1]:")
 			},
 		},
 	}
@@ -132,7 +147,7 @@ func NewWebConsole(cfg *config.ClientConfig, mgr *vfs.DriveManager, uploader *up
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	applog.Default.Subscribe(func(e applog.Entry) {
+	wc.unsubLog = applog.Default.Subscribe(func(e applog.Entry) {
 		wc.broadcast("log", e)
 	})
 
@@ -144,8 +159,13 @@ func NewWebConsole(cfg *config.ClientConfig, mgr *vfs.DriveManager, uploader *up
 	go func() {
 		ticker := time.NewTicker(20 * time.Second)
 		defer ticker.Stop()
-		for range ticker.C {
-			wc.mgr.RefreshAllSpaces()
+		for {
+			select {
+			case <-wc.stopCh:
+				return
+			case <-ticker.C:
+				wc.mgr.RefreshAllSpaces()
+			}
 		}
 	}()
 
@@ -157,9 +177,23 @@ func (wc *WebConsole) URL() string {
 }
 
 func (wc *WebConsole) Close() {
-	if wc.srv != nil {
-		_ = wc.srv.Close()
-	}
+	wc.closeOnce.Do(func() {
+		if wc.unsubLog != nil {
+			wc.unsubLog()
+		}
+		if wc.stopCh != nil {
+			close(wc.stopCh)
+		}
+		wc.wsMu.Lock()
+		for c := range wc.wsClients {
+			delete(wc.wsClients, c)
+			c.close()
+		}
+		wc.wsMu.Unlock()
+		if wc.srv != nil {
+			_ = wc.srv.Close()
+		}
+	})
 }
 
 func (wc *WebConsole) BroadcastDrives() {
@@ -214,7 +248,7 @@ func (wc *WebConsole) auth(next http.HandlerFunc) http.HandlerFunc {
 func (wc *WebConsole) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	autoStart, minTray, fiTimeout, raKB, cacheMB, diskMB, mountNet, asyncUp, watchdogOn := wc.cfg.GetOptions()
 	writeJSONResp(w, http.StatusOK, map[string]interface{}{
-		"version":           "2.0.12",
+		"version":           "2.0.13",
 		"drives":            wc.mgr.ListViews(),
 		"available_letters": vfs.ListAvailableDrives(""),
 		"winfsp":            vfs.EnsureWinFspEnv(),

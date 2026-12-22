@@ -52,7 +52,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Filename: "{win}\explorer.exe"; Parameters: """{app}\{#MyAppExeName}"""; Description: "立即启动 LanDrive 客户端"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
-Type: filesandordirs; Name: "{userappdata}\LanDrive"
+Type: filesandordirs; Name: "{localappdata}\LanDrive"
 
 [Code]
 function IsWinFspInstalled(): Boolean;
@@ -72,14 +72,23 @@ begin
   Exec(ExpandConstant('{sys}\sc.exe'), 'start WinFsp.Launcher', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
 end;
 
+procedure StopRunningClient();
+var
+  ResultCode: Integer;
+begin
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM landrive-client.exe', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+  Sleep(600);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM landrive-client.exe', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+  Sleep(500);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
 begin
   if CurStep = ssInstall then
   begin
-    Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM landrive-client.exe', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
-    Sleep(500);
+    StopRunningClient();
   end
   else if CurStep = ssPostInstall then
   begin
@@ -99,14 +108,24 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-var
-  ResultCode: Integer;
 begin
   if CurUninstallStep = usUninstall then
   begin
-    Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM landrive-client.exe', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
-    Sleep(800);
+    StopRunningClient();
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'LanDriveClient');
     RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\*\shell\LanDriveInspectLock');
+  end
+  else if CurUninstallStep = usPostUninstall then
+  begin
+    if DirExists(ExpandConstant('{userappdata}\LanDrive')) then
+    begin
+      if not UninstallSilent() then
+      begin
+        if MsgBox('是否同时删除保存的磁盘连接配置与受信任服务器指纹？' + #13#10 + '（若计划重新安装或升级，建议选择“否”保留配置）', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+        begin
+          DelTree(ExpandConstant('{userappdata}\LanDrive'), True, True, True);
+        end;
+      end;
+    end;
   end;
 end;
