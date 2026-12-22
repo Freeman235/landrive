@@ -78,7 +78,7 @@ jobs:
 
           Push-Location server
           go mod tidy
-          go test -v ./internal/winfs/... ./internal/notify/...
+          go test -v ./internal/winfs/... ./internal/notify/... ./internal/handle/...
           if ($LASTEXITCODE -ne 0) { throw "server tests failed" }
           Pop-Location
 

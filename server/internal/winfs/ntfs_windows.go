@@ -16,19 +16,39 @@ import (
 )
 
 var (
-	modkernel32          = windows.NewLazySystemDLL("kernel32.dll")
-	procSetFilePointerEx = modkernel32.NewProc("SetFilePointerEx")
+	modkernel32             = windows.NewLazySystemDLL("kernel32.dll")
+	procSetFilePointerEx    = modkernel32.NewProc("SetFilePointerEx")
+	procSetFileInfoByHandle = modkernel32.NewProc("SetFileInformationByHandle")
 
 	usageCacheMu sync.Mutex
-	usageCache   = make(map[string]cachedDirUsage)
+	usageCache   = make(map[string]*cachedDirUsage)
 
 	realRootMu    sync.RWMutex
 	realRootCache = make(map[string]string)
 )
 
+const fileEndOfFileInfoClass = 6 // FILE_INFO_BY_HANDLE_CLASS::FileEndOfFileInfo
+
+type fileEndOfFileInfo struct {
+	EndOfFile int64
+}
+
 type cachedDirUsage struct {
 	usedBytes uint64
 	updatedAt time.Time
+	inFlight  bool
+	doneCh    chan struct{}
+}
+
+// InvalidateRealRootCache clears cached symlink resolution for a host share root (e.g. after share path edit).
+func InvalidateRealRootCache(hostRoot string) {
+	realRootMu.Lock()
+	if strings.TrimSpace(hostRoot) == "" {
+		realRootCache = make(map[string]string)
+	} else if abs, err := filepath.Abs(filepath.Clean(hostRoot)); err == nil {
+		delete(realRootCache, abs)
+	}
+	realRootMu.Unlock()
 }
 
 func getCachedRealRoot(absRoot string) string {
@@ -242,7 +262,20 @@ func ReadDirPaged(fullPath string, offset, limit int) ([]protocol.AttrEntry, boo
 	}
 
 	var fd windows.Win32finddata
-	findHandle, err := windows.FindFirstFile(patPtr, &fd)
+	findHandle, err := windows.FindFirstFileEx(
+		patPtr,
+		windows.FindExInfoBasic,
+		&fd,
+		windows.FindExSearchNameMatch,
+		nil,
+		windows.FIND_FIRST_EX_LARGE_FETCH,
+	)
+	if err != nil {
+		// Fallback to standard FindFirstFile if the underlying filesystem rejects LARGE_FETCH/Basic.
+		if !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) && !errors.Is(err, windows.ERROR_PATH_NOT_FOUND) && !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			findHandle, err = windows.FindFirstFile(patPtr, &fd)
+		}
+	}
 	if err != nil {
 		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
 			return []protocol.AttrEntry{}, false, offset, protocol.ErrOK
@@ -344,10 +377,26 @@ func Flush(h windows.Handle) protocol.ErrCode {
 	return protocol.ErrOK
 }
 
-// TruncateHandle resizes an open file handle via SetFilePointerEx + SetEndOfFile.
+// TruncateHandle resizes an open file handle atomically via SetFileInformationByHandle(FileEndOfFileInfo)
+// without touching or racing against the handle's file pointer.
 func TruncateHandle(h windows.Handle, size int64) protocol.ErrCode {
 	if size < 0 {
 		return protocol.ErrInvalidArg
+	}
+	if procSetFileInfoByHandle.Find() == nil {
+		info := fileEndOfFileInfo{EndOfFile: size}
+		r1, _, e1 := procSetFileInfoByHandle.Call(
+			uintptr(h),
+			uintptr(fileEndOfFileInfoClass),
+			uintptr(unsafe.Pointer(&info)),
+			unsafe.Sizeof(info),
+		)
+		if r1 != 0 {
+			return protocol.ErrOK
+		}
+		if errno, ok := e1.(windows.Errno); ok && errno != windows.ERROR_NOT_SUPPORTED && errno != windows.ERROR_INVALID_FUNCTION {
+			return MapWin32Error(e1)
+		}
 	}
 	r1, _, e1 := procSetFilePointerEx.Call(uintptr(h), uintptr(size), 0, 0)
 	if r1 == 0 {
@@ -540,15 +589,7 @@ func StatFS(hostRoot string, quotaBytes int64) (totalBytes, freeBytes, availByte
 	return totalBytes, freeBytes, availBytes, protocol.ErrOK
 }
 
-func cachedDirectoryUsage(absRoot string) uint64 {
-	usageCacheMu.Lock()
-	entry, ok := usageCache[absRoot]
-	if ok && time.Since(entry.updatedAt) < 15*time.Second {
-		usageCacheMu.Unlock()
-		return entry.usedBytes
-	}
-	usageCacheMu.Unlock()
-
+func scanDirectoryUsage(absRoot string) uint64 {
 	var total uint64
 	_ = filepath.WalkDir(absRoot, func(_ string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
@@ -559,9 +600,63 @@ func cachedDirectoryUsage(absRoot string) uint64 {
 		}
 		return nil
 	})
+	return total
+}
+
+// cachedDirectoryUsage uses stale-while-revalidate + singleflight deduplication (60s TTL)
+// so concurrent StatFS / dashboard calls never trigger a WalkDir thundering herd.
+func cachedDirectoryUsage(absRoot string) uint64 {
+	const usageTTL = 60 * time.Second
 
 	usageCacheMu.Lock()
-	usageCache[absRoot] = cachedDirUsage{usedBytes: total, updatedAt: time.Now()}
+	entry, ok := usageCache[absRoot]
+	if ok && !entry.updatedAt.IsZero() {
+		if time.Since(entry.updatedAt) < usageTTL {
+			val := entry.usedBytes
+			usageCacheMu.Unlock()
+			return val
+		}
+		// Stale value available: return immediately and refresh asynchronously in a single goroutine.
+		val := entry.usedBytes
+		if !entry.inFlight {
+			entry.inFlight = true
+			go func(root string, e *cachedDirUsage) {
+				total := scanDirectoryUsage(root)
+				usageCacheMu.Lock()
+				e.usedBytes = total
+				e.updatedAt = time.Now()
+				e.inFlight = false
+				usageCacheMu.Unlock()
+			}(absRoot, entry)
+		}
+		usageCacheMu.Unlock()
+		return val
+	}
+
+	// Cold cache: deduplicate concurrent first-time scans via doneCh.
+	if ok && entry.inFlight && entry.doneCh != nil {
+		waitCh := entry.doneCh
+		usageCacheMu.Unlock()
+		<-waitCh
+		usageCacheMu.Lock()
+		val := entry.usedBytes
+		usageCacheMu.Unlock()
+		return val
+	}
+
+	doneCh := make(chan struct{})
+	entry = &cachedDirUsage{inFlight: true, doneCh: doneCh}
+	usageCache[absRoot] = entry
+	usageCacheMu.Unlock()
+
+	total := scanDirectoryUsage(absRoot)
+
+	usageCacheMu.Lock()
+	entry.usedBytes = total
+	entry.updatedAt = time.Now()
+	entry.inFlight = false
+	entry.doneCh = nil
+	close(doneCh)
 	usageCacheMu.Unlock()
 	return total
 }

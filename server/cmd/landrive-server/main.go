@@ -5,10 +5,12 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -140,6 +142,82 @@ func (ws *winService) Execute(_ []string, r <-chan svc.ChangeRequest, changes ch
 	return false, 0
 }
 
+// rotatingLogWriter bounds landrive-server.log to maxBytes per file and keeps up to maxBackups rotated files.
+type rotatingLogWriter struct {
+	mu         sync.Mutex
+	path       string
+	maxBytes   int64
+	maxBackups int
+	f          *os.File
+	curSize    int64
+}
+
+func newRotatingLogWriter(path string, maxBytes int64, maxBackups int) (*rotatingLogWriter, error) {
+	w := &rotatingLogWriter{
+		path:       path,
+		maxBytes:   maxBytes,
+		maxBackups: maxBackups,
+	}
+	if err := w.openLocked(); err != nil {
+		return nil, err
+	}
+	return w, nil
+}
+
+func (w *rotatingLogWriter) openLocked() error {
+	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		return err
+	}
+	var sz int64
+	if fi, err := f.Stat(); err == nil {
+		sz = fi.Size()
+	}
+	w.f = f
+	w.curSize = sz
+	return nil
+}
+
+func (w *rotatingLogWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.f == nil {
+		if err := w.openLocked(); err != nil {
+			return 0, err
+		}
+	}
+	if w.maxBytes > 0 && w.curSize+int64(len(p)) > w.maxBytes {
+		_ = w.f.Close()
+		w.f = nil
+		for i := w.maxBackups; i >= 1; i-- {
+			src := w.path
+			if i > 1 {
+				src = fmt.Sprintf("%s.%d", w.path, i-1)
+			}
+			dst := fmt.Sprintf("%s.%d", w.path, i)
+			_ = os.Remove(dst)
+			_ = os.Rename(src, dst)
+		}
+		if err := w.openLocked(); err != nil {
+			return 0, err
+		}
+	}
+	n, err := w.f.Write(p)
+	w.curSize += int64(n)
+	return n, err
+}
+
+func (w *rotatingLogWriter) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.f != nil {
+		err := w.f.Close()
+		w.f = nil
+		return err
+	}
+	return nil
+}
+
 func main() {
 	exePath, _ := os.Executable()
 	defaultCfg := filepath.Join(filepath.Dir(exePath), "config.yaml")
@@ -154,10 +232,10 @@ func main() {
 
 	isSvc, err := svc.IsWindowsService()
 	if err == nil && isSvc {
-		logFile, lErr := os.OpenFile(filepath.Join(filepath.Dir(*cfgFlag), "landrive-server.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+		logWriter, lErr := newRotatingLogWriter(filepath.Join(filepath.Dir(*cfgFlag), "landrive-server.log"), 10*1024*1024, 5)
 		if lErr == nil {
-			log.SetOutput(logFile)
-			defer logFile.Close()
+			log.SetOutput(logWriter)
+			defer logWriter.Close()
 		}
 		if err := svc.Run(serviceName, &winService{cfgPath: *cfgFlag}); err != nil {
 			log.Fatalf("[FATAL] service execution failed: %v", err)

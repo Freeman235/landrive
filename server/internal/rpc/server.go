@@ -28,6 +28,26 @@ import (
 	"landrive/shared/protocol"
 )
 
+const (
+	readFramePrefixBytes = protocol.FrameHeaderSize + 4 // 12B frame header + 4B ErrCode
+	pooledReadBufSize    = readFramePrefixBytes + int(protocol.MaxChunkSize)
+	unauthedConnTimeout  = 15 * time.Second
+	authFailWindow       = 1 * time.Minute
+	authMaxFailsPerIP    = 15
+)
+
+var readBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, pooledReadBufSize)
+		return &b
+	},
+}
+
+type failWindow struct {
+	count   int
+	resetAt time.Time
+}
+
 // Server accepts TLS 1.3 connections and multiplexes concurrent file I/O streams over yamux.
 type Server struct {
 	listenAddr  string
@@ -39,6 +59,12 @@ type Server struct {
 
 	ln       net.Listener
 	stopOnce sync.Once
+
+	connsMu     sync.Mutex
+	activeConns map[*yamux.Session]struct{}
+
+	authLimitMu sync.Mutex
+	authFails   map[string]*failWindow
 }
 
 type authSession struct {
@@ -67,6 +93,8 @@ func NewServer(listenAddr string, bundle *cert.Bundle, store *db.Store, aclCache
 		aclCache:    aclCache,
 		handleTable: ht,
 		notifyHub:   hub,
+		activeConns: make(map[*yamux.Session]struct{}),
+		authFails:   make(map[string]*failWindow),
 	}
 }
 
@@ -88,7 +116,66 @@ func (s *Server) Stop() {
 		if s.ln != nil {
 			_ = s.ln.Close()
 		}
+		s.connsMu.Lock()
+		conns := make([]*yamux.Session, 0, len(s.activeConns))
+		for ym := range s.activeConns {
+			conns = append(conns, ym)
+		}
+		s.activeConns = make(map[*yamux.Session]struct{})
+		s.connsMu.Unlock()
+		for _, ym := range conns {
+			_ = ym.Close()
+		}
 	})
+}
+
+func (s *Server) isAuthRateLimited(remoteAddr string) bool {
+	ip := extractIPOnly(remoteAddr)
+	now := time.Now()
+	s.authLimitMu.Lock()
+	defer s.authLimitMu.Unlock()
+	if fw, ok := s.authFails[ip]; ok {
+		if now.Before(fw.resetAt) {
+			return fw.count >= authMaxFailsPerIP
+		}
+		delete(s.authFails, ip)
+	}
+	return false
+}
+
+func (s *Server) recordAuthFailure(remoteAddr string) {
+	ip := extractIPOnly(remoteAddr)
+	now := time.Now()
+	s.authLimitMu.Lock()
+	defer s.authLimitMu.Unlock()
+	if len(s.authFails) > 1024 {
+		for k, v := range s.authFails {
+			if !now.Before(v.resetAt) {
+				delete(s.authFails, k)
+			}
+		}
+	}
+	fw, ok := s.authFails[ip]
+	if !ok || !now.Before(fw.resetAt) {
+		s.authFails[ip] = &failWindow{count: 1, resetAt: now.Add(authFailWindow)}
+		return
+	}
+	fw.count++
+}
+
+func (s *Server) clearAuthFailures(remoteAddr string) {
+	ip := extractIPOnly(remoteAddr)
+	s.authLimitMu.Lock()
+	delete(s.authFails, ip)
+	s.authLimitMu.Unlock()
+}
+
+func extractIPOnly(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		return strings.TrimSpace(remoteAddr)
+	}
+	return strings.TrimSpace(host)
 }
 
 func (s *Server) acceptLoop() {
@@ -126,12 +213,28 @@ func (s *Server) handleConn(rawConn net.Conn) {
 	if err != nil {
 		return
 	}
-	defer ymSess.Close()
+	s.connsMu.Lock()
+	s.activeConns[ymSess] = struct{}{}
+	s.connsMu.Unlock()
+	defer func() {
+		s.connsMu.Lock()
+		delete(s.activeConns, ymSess)
+		s.connsMu.Unlock()
+		_ = ymSess.Close()
+	}()
 
 	cc := &connContext{
 		yamuxSess: ymSess,
 		remoteIP:  rawConn.RemoteAddr().String(),
 	}
+	// Disconnect idle unauthenticated connections after 15s so rogue TCP/TLS sockets cannot leak goroutines.
+	authTimer := time.AfterFunc(unauthedConnTimeout, func() {
+		if cc.authed.Load() == nil {
+			_ = ymSess.Close()
+		}
+	})
+	defer authTimer.Stop()
+
 	defer func() {
 		if a := cc.authed.Load(); a != nil {
 			closed := s.handleTable.UnregisterSession(a.sessionID)
@@ -247,6 +350,16 @@ func (s *Server) dispatchFrame(cc *connContext, stream net.Conn, f *protocol.Fra
 }
 
 func (s *Server) handleAuth(cc *connContext, stream net.Conn, f *protocol.Frame) error {
+	if cc.authed.Load() != nil {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.AuthResp{
+			BaseResp: protocol.BaseResp{Code: protocol.ErrInvalidArg, Message: "session already authenticated"},
+		})
+	}
+	if s.isAuthRateLimited(cc.remoteIP) {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.AuthResp{
+			BaseResp: protocol.BaseResp{Code: protocol.ErrAuthFailed, Message: "too many failed authentication attempts, please retry later"},
+		})
+	}
 	var req protocol.AuthReq
 	if err := json.Unmarshal(f.Payload, &req); err != nil {
 		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.AuthResp{
@@ -256,6 +369,9 @@ func (s *Server) handleAuth(cc *connContext, stream net.Conn, f *protocol.Frame)
 
 	u, sh, level, code := s.aclCache.AuthenticateShare(req.Username, req.Password, req.ShareName)
 	if code != protocol.ErrOK {
+		if code == protocol.ErrAuthFailed {
+			s.recordAuthFailure(cc.remoteIP)
+		}
 		s.store.EnqueueAudit(db.AuditEvent{
 			Username:   req.Username,
 			ClientIP:   cc.remoteIP,
@@ -271,6 +387,7 @@ func (s *Server) handleAuth(cc *connContext, stream net.Conn, f *protocol.Frame)
 			BaseResp: protocol.BaseResp{Code: code, Message: "authentication or permission check failed"},
 		})
 	}
+	s.clearAuthFailures(cc.remoteIP)
 
 	sessID := newSessionID()
 	ymSess := cc.yamuxSess
@@ -290,8 +407,12 @@ func (s *Server) handleAuth(cc *connContext, stream net.Conn, f *protocol.Frame)
 		clientHostname: displayHost,
 		notifyPush:     notifyFn,
 	}
-	cc.authed.Store(as)
-	s.handleTable.RegisterSession(sessID, u.ID, u.Username, displayIP, displayHost, sh.Name, func() {
+	if !cc.authed.CompareAndSwap(nil, as) {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.AuthResp{
+			BaseResp: protocol.BaseResp{Code: protocol.ErrInvalidArg, Message: "session already authenticated"},
+		})
+	}
+	s.handleTable.RegisterSession(sessID, u.ID, u.Username, displayIP, displayHost, sh.ID, sh.Name, func() {
 		_ = cc.yamuxSess.Close()
 	}, notifyFn)
 
@@ -353,11 +474,14 @@ func (s *Server) handleGetAttr(sess *authSession, stream net.Conn, f *protocol.F
 
 	if req.HandleID != 0 {
 		if entry, ok := s.handleTable.Get(req.HandleID); ok && entry.SessionID == sess.sessionID {
-			attr, aCode := winfs.GetAttrByHandle(entry.OSHandle, entry.RelPath)
-			return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.GetAttrResp{
-				BaseResp: protocol.BaseResp{Code: aCode},
-				Attr:     attr,
-			})
+			if oh, hOK := entry.AcquireHandle(); hOK {
+				attr, aCode := winfs.GetAttrByHandle(oh, entry.RelPath)
+				entry.ReleaseHandle()
+				return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.GetAttrResp{
+					BaseResp: protocol.BaseResp{Code: aCode},
+					Attr:     attr,
+				})
+			}
 		}
 	}
 
@@ -550,6 +674,9 @@ func (s *Server) handleRead(sess *authSession, stream net.Conn, f *protocol.Fram
 	if err != nil {
 		return protocol.WriteFrame(stream, f.OpCode, f.ReqID, protocol.EncodeReadResp(protocol.ErrInvalidArg, nil, err.Error()))
 	}
+	if _, _, aCode := s.aclCache.CheckAccess(sess.userID, sess.shareID, false); aCode != protocol.ErrOK {
+		return protocol.WriteFrame(stream, f.OpCode, f.ReqID, protocol.EncodeReadResp(aCode, nil, "read access denied"))
+	}
 	if length > protocol.MaxPayloadSize-64 {
 		length = protocol.MaxPayloadSize - 64
 	}
@@ -557,13 +684,27 @@ func (s *Server) handleRead(sess *authSession, stream net.Conn, f *protocol.Fram
 	if !ok || entry.SessionID != sess.sessionID {
 		return protocol.WriteFrame(stream, f.OpCode, f.ReqID, protocol.EncodeReadResp(protocol.ErrHandleRevoked, nil, "handle closed or revoked"))
 	}
+	oh, hOK := entry.AcquireHandle()
+	if !hOK {
+		return protocol.WriteFrame(stream, f.OpCode, f.ReqID, protocol.EncodeReadResp(protocol.ErrHandleRevoked, nil, "handle closed or revoked"))
+	}
 
-	buf := make([]byte, length)
-	n, rCode := winfs.ReadAt(entry.OSHandle, buf, offset)
+	var buf []byte
+	var pooled *[]byte
+	if int(length) <= int(protocol.MaxChunkSize) {
+		pooled = readBufPool.Get().(*[]byte)
+		buf = *pooled
+		defer readBufPool.Put(pooled)
+	} else {
+		buf = make([]byte, readFramePrefixBytes+int(length))
+	}
+
+	n, rCode := winfs.ReadAt(oh, buf[readFramePrefixBytes:readFramePrefixBytes+int(length)], offset)
+	entry.ReleaseHandle()
 	if rCode != protocol.ErrOK {
 		return protocol.WriteFrame(stream, f.OpCode, f.ReqID, protocol.EncodeReadResp(rCode, nil, "read failed"))
 	}
-	return protocol.WriteFrame(stream, f.OpCode, f.ReqID, protocol.EncodeReadResp(protocol.ErrOK, buf[:n], ""))
+	return protocol.WriteReadOKFrame(stream, f.ReqID, buf, n)
 }
 
 func (s *Server) handleWrite(sess *authSession, stream net.Conn, f *protocol.Frame) error {
@@ -571,15 +712,20 @@ func (s *Server) handleWrite(sess *authSession, stream net.Conn, f *protocol.Fra
 	if err != nil {
 		return protocol.WriteFrame(stream, f.OpCode, f.ReqID, protocol.EncodeWriteResp(protocol.ErrInvalidArg, 0, err.Error()))
 	}
+	if _, _, aCode := s.aclCache.CheckAccess(sess.userID, sess.shareID, true); aCode != protocol.ErrOK {
+		return protocol.WriteFrame(stream, f.OpCode, f.ReqID, protocol.EncodeWriteResp(aCode, 0, "write access denied"))
+	}
 	entry, ok := s.handleTable.Get(hid)
 	if !ok || entry.SessionID != sess.sessionID {
 		return protocol.WriteFrame(stream, f.OpCode, f.ReqID, protocol.EncodeWriteResp(protocol.ErrHandleRevoked, 0, "handle closed or revoked"))
 	}
-	if _, _, aCode := s.aclCache.CheckAccess(sess.userID, sess.shareID, true); aCode != protocol.ErrOK {
-		return protocol.WriteFrame(stream, f.OpCode, f.ReqID, protocol.EncodeWriteResp(aCode, 0, "write access denied"))
+	oh, hOK := entry.AcquireHandle()
+	if !hOK {
+		return protocol.WriteFrame(stream, f.OpCode, f.ReqID, protocol.EncodeWriteResp(protocol.ErrHandleRevoked, 0, "handle closed or revoked"))
 	}
 
-	written, wCode := winfs.WriteAt(entry.OSHandle, data, offset)
+	written, wCode := winfs.WriteAt(oh, data, offset)
+	entry.ReleaseHandle()
 	return protocol.WriteFrame(stream, f.OpCode, f.ReqID, protocol.EncodeWriteResp(wCode, written, ""))
 }
 
@@ -590,13 +736,25 @@ func (s *Server) handleFlush(sess *authSession, stream net.Conn, f *protocol.Fra
 			BaseResp: protocol.BaseResp{Code: protocol.ErrInvalidArg},
 		})
 	}
+	if _, _, aCode := s.aclCache.CheckAccess(sess.userID, sess.shareID, false); aCode != protocol.ErrOK {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.FlushResp{
+			BaseResp: protocol.BaseResp{Code: aCode},
+		})
+	}
 	entry, ok := s.handleTable.Get(req.HandleID)
 	if !ok || entry.SessionID != sess.sessionID {
 		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.FlushResp{
 			BaseResp: protocol.BaseResp{Code: protocol.ErrHandleRevoked},
 		})
 	}
-	code := winfs.Flush(entry.OSHandle)
+	oh, hOK := entry.AcquireHandle()
+	if !hOK {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.FlushResp{
+			BaseResp: protocol.BaseResp{Code: protocol.ErrHandleRevoked},
+		})
+	}
+	code := winfs.Flush(oh)
+	entry.ReleaseHandle()
 	return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.FlushResp{
 		BaseResp: protocol.BaseResp{Code: code},
 	})
@@ -618,10 +776,13 @@ func (s *Server) handleTruncate(sess *authSession, stream net.Conn, f *protocol.
 
 	if req.HandleID != 0 {
 		if entry, ok := s.handleTable.Get(req.HandleID); ok && entry.SessionID == sess.sessionID {
-			tCode := winfs.TruncateHandle(entry.OSHandle, req.Size)
-			return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.TruncateResp{
-				BaseResp: protocol.BaseResp{Code: tCode},
-			})
+			if oh, hOK := entry.AcquireHandle(); hOK {
+				tCode := winfs.TruncateHandle(oh, req.Size)
+				entry.ReleaseHandle()
+				return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.TruncateResp{
+					BaseResp: protocol.BaseResp{Code: tCode},
+				})
+			}
 		}
 	}
 
@@ -745,13 +906,16 @@ func (s *Server) handleSetTimes(sess *authSession, stream net.Conn, f *protocol.
 
 	if req.HandleID != 0 {
 		if entry, ok := s.handleTable.Get(req.HandleID); ok && entry.SessionID == sess.sessionID {
-			if fullPath == "" {
-				fullPath = entry.FullPath
+			if oh, hOK := entry.AcquireHandle(); hOK {
+				if fullPath == "" {
+					fullPath = entry.FullPath
+				}
+				stCode := winfs.SetTimesAndAttrs(fullPath, oh, req.CreationTimeNs, req.AccessTimeNs, req.ModifyTimeNs, req.Attributes, req.SetAttributes)
+				entry.ReleaseHandle()
+				return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.SetTimesResp{
+					BaseResp: protocol.BaseResp{Code: stCode},
+				})
 			}
-			stCode := winfs.SetTimesAndAttrs(fullPath, entry.OSHandle, req.CreationTimeNs, req.AccessTimeNs, req.ModifyTimeNs, req.Attributes, req.SetAttributes)
-			return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.SetTimesResp{
-				BaseResp: protocol.BaseResp{Code: stCode},
-			})
 		}
 	}
 
@@ -825,7 +989,7 @@ func (s *Server) emitLockConflict(sess *authSession, shareID int64, shareName, r
 }
 
 func (s *Server) handleListLocks(sess *authSession, stream net.Conn, f *protocol.Frame) error {
-	if sess.role != "admin" {
+	if !s.aclCache.IsEnabledAdmin(sess.userID) {
 		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.ListLocksResp{
 			BaseResp: protocol.BaseResp{Code: protocol.ErrPermissionDenied, Message: "admin role required"},
 		})
@@ -884,7 +1048,7 @@ func (s *Server) handleListLocks(sess *authSession, stream net.Conn, f *protocol
 }
 
 func (s *Server) handleForceUnlock(sess *authSession, stream net.Conn, f *protocol.Frame) error {
-	if sess.role != "admin" {
+	if !s.aclCache.IsEnabledAdmin(sess.userID) {
 		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.ForceUnlockResp{
 			BaseResp: protocol.BaseResp{Code: protocol.ErrPermissionDenied, Message: "admin role required"},
 		})

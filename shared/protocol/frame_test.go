@@ -47,3 +47,28 @@ func TestWriteCodecRoundTrip(t *testing.T) {
 		t.Fatalf("mismatch code=%v written=%d msg=%q", code, written, msg)
 	}
 }
+
+func TestWriteReadOKFrameZeroCopy(t *testing.T) {
+	payload := []byte("zero-copy-pooled-read-payload-1234567890")
+	buf := make([]byte, FrameHeaderSize+4+len(payload))
+	copy(buf[FrameHeaderSize+4:], payload)
+
+	var wire bytes.Buffer
+	if err := WriteReadOKFrame(&wire, 777, buf, len(payload)); err != nil {
+		t.Fatalf("WriteReadOKFrame failed: %v", err)
+	}
+	f, err := ReadFrame(&wire)
+	if err != nil {
+		t.Fatalf("ReadFrame failed: %v", err)
+	}
+	if f.OpCode != OpRead || f.ReqID != 777 {
+		t.Fatalf("unexpected header op=%v reqID=%d", f.OpCode, f.ReqID)
+	}
+	code, data, errMsg, err := DecodeReadResp(f.Payload)
+	if err != nil {
+		t.Fatalf("DecodeReadResp failed: %v", err)
+	}
+	if code != ErrOK || errMsg != "" || !bytes.Equal(data, payload) {
+		t.Fatalf("unexpected decode code=%v errMsg=%q data=%q", code, errMsg, string(data))
+	}
+}

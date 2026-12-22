@@ -104,9 +104,11 @@ type AuditLogRow struct {
 }
 
 type Store struct {
-	Pool    *pgxpool.Pool
-	auditCh chan AuditEvent
-	wg      sync.WaitGroup
+	Pool     *pgxpool.Pool
+	auditMu  sync.RWMutex
+	closed   bool
+	auditCh  chan AuditEvent
+	wg       sync.WaitGroup
 	stopOnce sync.Once
 }
 
@@ -140,10 +142,13 @@ func NewStore(ctx context.Context, databaseURL string) (*Store, error) {
 	return s, nil
 }
 
-// Close flushes pending audit logs and closes pgxpool.
+// Close flushes pending audit logs and closes pgxpool safely without panicking concurrent writers.
 func (s *Store) Close() {
 	s.stopOnce.Do(func() {
+		s.auditMu.Lock()
+		s.closed = true
 		close(s.auditCh)
+		s.auditMu.Unlock()
 		s.wg.Wait()
 		s.Pool.Close()
 	})
@@ -153,6 +158,11 @@ func (s *Store) Close() {
 func (s *Store) EnqueueAudit(ev AuditEvent) {
 	if ev.CreatedAt.IsZero() {
 		ev.CreatedAt = time.Now()
+	}
+	s.auditMu.RLock()
+	defer s.auditMu.RUnlock()
+	if s.closed {
+		return
 	}
 	select {
 	case s.auditCh <- ev:
@@ -166,6 +176,19 @@ func (s *Store) auditWorker() {
 	defer s.wg.Done()
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
+	pruneTicker := time.NewTicker(24 * time.Hour)
+	defer pruneTicker.Stop()
+
+	pruneOldAuditLogs := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		tag, err := s.Pool.Exec(ctx, `DELETE FROM audit_logs WHERE created_at < NOW() - INTERVAL '90 days'`)
+		if err != nil {
+			log.Printf("[WARN] audit_logs retention prune failed: %v", err)
+		} else if tag.RowsAffected() > 0 {
+			log.Printf("[INFO] pruned %d expired audit_logs (>90 days)", tag.RowsAffected())
+		}
+	}
 
 	batch := make([]AuditEvent, 0, 200)
 	flush := func() {
@@ -223,6 +246,8 @@ func (s *Store) auditWorker() {
 			}
 		case <-ticker.C:
 			flush()
+		case <-pruneTicker.C:
+			pruneOldAuditLogs()
 		}
 	}
 }

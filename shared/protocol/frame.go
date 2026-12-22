@@ -166,6 +166,27 @@ func EncodeReadResp(code ErrCode, data []byte, errMsg string) []byte {
 	return buf
 }
 
+// WriteReadOKFrame writes a zero-copy OpRead OK frame in-place.
+// Caller must place the data payload in buf[FrameHeaderSize+4 : FrameHeaderSize+4+dataLen].
+func WriteReadOKFrame(w io.Writer, reqID uint32, buf []byte, dataLen int) error {
+	payloadLen := uint32(4 + dataLen)
+	if payloadLen > MaxPayloadSize {
+		return fmt.Errorf("%w: %d bytes", ErrPayloadTooLarge, payloadLen)
+	}
+	totalLen := FrameHeaderSize + 4 + dataLen
+	if len(buf) < totalLen {
+		return ErrMalformedPayload
+	}
+	binary.BigEndian.PutUint16(buf[0:2], FrameMagic)
+	buf[2] = ProtocolVersion
+	buf[3] = uint8(OpRead)
+	binary.BigEndian.PutUint32(buf[4:8], reqID)
+	binary.BigEndian.PutUint32(buf[8:12], payloadLen)
+	binary.BigEndian.PutUint32(buf[12:16], uint32(ErrOK))
+	_, err := w.Write(buf[:totalLen])
+	return err
+}
+
 // DecodeReadResp decodes a binary READ response.
 func DecodeReadResp(b []byte) (code ErrCode, data []byte, errMsg string, err error) {
 	if len(b) < 4 {

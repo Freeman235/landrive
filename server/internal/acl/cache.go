@@ -145,6 +145,14 @@ func (c *Cache) CheckAccess(userID, shareID int64, requireWrite bool) (*db.Share
 	return &sh, level, protocol.ErrOK
 }
 
+// IsEnabledAdmin checks live user state in ACLCache so demoted/disabled admins lose privileges immediately.
+func (c *Cache) IsEnabledAdmin(userID int64) bool {
+	c.mu.RLock()
+	u, ok := c.usersByID[userID]
+	c.mu.RUnlock()
+	return ok && u.IsEnabled && u.Role == "admin"
+}
+
 // ListSharesSnapshot returns all shares currently cached in memory.
 func (c *Cache) ListSharesSnapshot() []db.Share {
 	c.mu.RLock()

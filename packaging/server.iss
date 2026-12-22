@@ -41,7 +41,7 @@ Source: "tools\restore_share_acl.ps1"; DestDir: "{app}\tools"; Flags: ignorevers
 Source: "..\build_cache\pgsql\*"; DestDir: "{app}\pgsql"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Dirs]
-Name: "{commonappdata}\LanDrive Server"; Permissions: users-modify
+Name: "{commonappdata}\LanDrive Server"
 
 [Icons]
 Name: "{group}\LanDrive Web Admin"; Filename: "http://127.0.0.1:8443"; IconFilename: "{app}\landrive-server.ico"
@@ -134,9 +134,11 @@ begin
     Exec(ExpandConstant('{sys}\sc.exe'), 'delete LanDrive-PG', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
     Sleep(500);
 
-    RandomPwd := GenerateRandomPassword(24);
+    RandomPwd := '';
     if not FileExists(PgData + '\PG_VERSION') then
     begin
+      Randomize;
+      RandomPwd := GenerateRandomPassword(24);
       PwFile := ExpandConstant('{tmp}\ld_pg_pw.txt');
       SaveStringToFile(PwFile, RandomPwd, False);
       Exec(PgBin + '\initdb.exe',

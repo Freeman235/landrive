@@ -40,6 +40,8 @@ var (
 	procDestroyMenu         = modUser32.NewProc("DestroyMenu")
 	procGetCursorPos        = modUser32.NewProc("GetCursorPos")
 	procSetForegroundWin    = modUser32.NewProc("SetForegroundWindow")
+	procPostMessageW        = modUser32.NewProc("PostMessageW")
+	procRegisterWindowMsgW  = modUser32.NewProc("RegisterWindowMessageW")
 	procShellNotifyIconW    = modShell32.NewProc("Shell_NotifyIconW")
 	procShellExecuteW       = modShell32.NewProc("ShellExecuteW")
 	procGetModuleHandleW    = modKernel32.NewProc("GetModuleHandleW")
@@ -117,16 +119,35 @@ type notifyIconDataW struct {
 }
 
 var (
-	trayHwnd     uintptr
-	trayIconH    uintptr
-	adminBaseURL = "http://127.0.0.1:8443"
+	trayHwnd         uintptr
+	trayIconH        uintptr
+	wmTaskbarCreated uint32
+	adminBaseURL     = "http://127.0.0.1:8443"
 )
 
 func main() {
+	// Single-instance guard so repeated launches never stack duplicate tray icons.
+	mutexName, _ := windows.UTF16PtrFromString("Local\\LanDriveServerTrayMutex")
+	hMutex, err := windows.CreateMutex(nil, false, mutexName)
+	if err == windows.ERROR_ALREADY_EXISTS {
+		if hMutex != 0 {
+			_ = windows.CloseHandle(hMutex)
+		}
+		return
+	}
+	if hMutex != 0 {
+		defer windows.CloseHandle(hMutex)
+	}
+
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
 	adminBaseURL = resolveAdminURL()
+
+	taskbarMsgPtr, _ := windows.UTF16PtrFromString("TaskbarCreated")
+	if r, _, _ := procRegisterWindowMsgW.Call(uintptr(unsafe.Pointer(taskbarMsgPtr))); r != 0 {
+		wmTaskbarCreated = uint32(r)
+	}
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
 	// Load crisp embedded multi-resolution server icon so tray icon always renders sharply at any DPI.
@@ -217,6 +238,10 @@ func removeTrayIcon() {
 }
 
 func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
+	if wmTaskbarCreated != 0 && msg == wmTaskbarCreated {
+		addTrayIcon()
+		return 0
+	}
 	switch msg {
 	case wmTrayIcon:
 		switch lParam & 0xFFFF {
@@ -271,6 +296,7 @@ func showContextMenu(hwnd uintptr) {
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 	procSetForegroundWin.Call(hwnd)
 	procTrackPopupMenu.Call(menu, tpmBottom|tpmRight, uintptr(pt.x), uintptr(pt.y), 0, hwnd, 0)
+	procPostMessageW.Call(hwnd, 0, 0, 0)
 }
 
 func openBrowser(url string) {

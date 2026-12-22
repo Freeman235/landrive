@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -36,6 +37,16 @@ type adminSession struct {
 	ExpiresAt time.Time
 }
 
+type loginFailWindow struct {
+	count   int
+	resetAt time.Time
+}
+
+const (
+	webLoginFailWindow = 1 * time.Minute
+	webLoginMaxFails   = 15
+)
+
 // Server provides the embedded Web management console and JSON REST APIs (SPEC section 8).
 type Server struct {
 	cfg         *config.Config
@@ -45,9 +56,12 @@ type Server struct {
 	handleTable *handle.Table
 	notifyHub   *notify.Hub
 
-	httpSrv  *http.Server
-	sessMu   sync.RWMutex
-	sessions map[string]adminSession
+	httpSrv     *http.Server
+	setupMu     sync.Mutex
+	sessMu      sync.RWMutex
+	sessions    map[string]adminSession
+	loginLimMu  sync.Mutex
+	loginFails  map[string]*loginFailWindow
 }
 
 func NewServer(cfg *config.Config, bundle *cert.Bundle, store *db.Store, aclCache *acl.Cache, ht *handle.Table, hub *notify.Hub) *Server {
@@ -59,6 +73,7 @@ func NewServer(cfg *config.Config, bundle *cert.Bundle, store *db.Store, aclCach
 		handleTable: ht,
 		notifyHub:   hub,
 		sessions:    make(map[string]adminSession),
+		loginFails:  make(map[string]*loginFailWindow),
 	}
 }
 
@@ -141,22 +156,53 @@ func (s *Server) currentSession(r *http.Request) (adminSession, bool) {
 	if err != nil || c.Value == "" {
 		return adminSession{}, false
 	}
+	now := time.Now()
 	s.sessMu.RLock()
 	sess, ok := s.sessions[c.Value]
 	s.sessMu.RUnlock()
-	if !ok || time.Now().After(sess.ExpiresAt) {
+	if !ok {
+		return adminSession{}, false
+	}
+	if now.After(sess.ExpiresAt) {
+		s.sessMu.Lock()
+		delete(s.sessions, c.Value)
+		s.sessMu.Unlock()
+		return adminSession{}, false
+	}
+	// Verify live admin role & enabled status so demoted/disabled admins lose Web access immediately.
+	if !s.aclCache.IsEnabledAdmin(sess.UserID) {
+		s.sessMu.Lock()
+		delete(s.sessions, c.Value)
+		s.sessMu.Unlock()
 		return adminSession{}, false
 	}
 	return sess, true
+}
+
+func (s *Server) invalidateUserWebSessions(userID int64) {
+	s.sessMu.Lock()
+	for tok, sess := range s.sessions {
+		if sess.UserID == userID {
+			delete(s.sessions, tok)
+		}
+	}
+	s.sessMu.Unlock()
 }
 
 func (s *Server) createSessionCookie(w http.ResponseWriter, userID int64, username string) {
 	var raw [24]byte
 	_, _ = rand.Read(raw[:])
 	token := hex.EncodeToString(raw[:])
-	exp := time.Now().Add(12 * time.Hour)
+	now := time.Now()
+	exp := now.Add(12 * time.Hour)
 
 	s.sessMu.Lock()
+	// Sweep expired sessions to prevent unbounded memory growth.
+	for tok, sess := range s.sessions {
+		if now.After(sess.ExpiresAt) {
+			delete(s.sessions, tok)
+		}
+	}
 	s.sessions[token] = adminSession{
 		UserID:    userID,
 		Username:  username,
@@ -173,6 +219,55 @@ func (s *Server) createSessionCookie(w http.ResponseWriter, userID int64, userna
 		SameSite: http.SameSiteStrictMode,
 		Expires:  exp,
 	})
+}
+
+func (s *Server) isLoginRateLimited(remoteAddr string) bool {
+	ip := adminRemoteIP(remoteAddr)
+	now := time.Now()
+	s.loginLimMu.Lock()
+	defer s.loginLimMu.Unlock()
+	if fw, ok := s.loginFails[ip]; ok {
+		if now.Before(fw.resetAt) {
+			return fw.count >= webLoginMaxFails
+		}
+		delete(s.loginFails, ip)
+	}
+	return false
+}
+
+func (s *Server) recordLoginFailure(remoteAddr string) {
+	ip := adminRemoteIP(remoteAddr)
+	now := time.Now()
+	s.loginLimMu.Lock()
+	defer s.loginLimMu.Unlock()
+	if len(s.loginFails) > 512 {
+		for k, v := range s.loginFails {
+			if !now.Before(v.resetAt) {
+				delete(s.loginFails, k)
+			}
+		}
+	}
+	fw, ok := s.loginFails[ip]
+	if !ok || !now.Before(fw.resetAt) {
+		s.loginFails[ip] = &loginFailWindow{count: 1, resetAt: now.Add(webLoginFailWindow)}
+		return
+	}
+	fw.count++
+}
+
+func (s *Server) clearLoginFailures(remoteAddr string) {
+	ip := adminRemoteIP(remoteAddr)
+	s.loginLimMu.Lock()
+	delete(s.loginFails, ip)
+	s.loginLimMu.Unlock()
+}
+
+func adminRemoteIP(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		return strings.TrimSpace(remoteAddr)
+	}
+	return strings.TrimSpace(host)
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -194,6 +289,8 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
 		return
 	}
+	s.setupMu.Lock()
+	defer s.setupMu.Unlock()
 	hasAdmin, err := s.store.HasAnyAdmin(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
@@ -230,6 +327,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
 		return
 	}
+	if s.isLoginRateLimited(r.RemoteAddr) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]interface{}{"error": "登录失败次数过多，请 1 分钟后重试"})
+		return
+	}
 	var body struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -240,6 +341,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	u, ok := s.aclCache.AuthenticateAdmin(body.Username, body.Password)
 	if !ok {
+		s.recordLoginFailure(r.RemoteAddr)
 		s.store.EnqueueAudit(db.AuditEvent{
 			Username:   body.Username,
 			ClientIP:   r.RemoteAddr,
@@ -250,6 +352,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]interface{}{"error": "管理员账号或密码错误"})
 		return
 	}
+	s.clearLoginFailures(r.RemoteAddr)
 
 	uid := u.ID
 	s.store.EnqueueAudit(db.AuditEvent{
@@ -381,6 +484,12 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = s.aclCache.Reload(ctx)
+		if !body.IsEnabled || body.NewPassword != "" || body.Role != "admin" {
+			s.invalidateUserWebSessions(body.ID)
+		}
+		if !body.IsEnabled || body.NewPassword != "" {
+			s.handleTable.KickUserSessions(body.ID)
+		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
 
 	case http.MethodDelete:
@@ -395,6 +504,8 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = s.aclCache.Reload(ctx)
+		s.invalidateUserWebSessions(id)
+		s.handleTable.KickUserSessions(id)
 		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
 
 	default:
@@ -450,10 +561,15 @@ func (s *Server) handleShares(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "invalid json"})
 			return
 		}
+		if st, err := os.Stat(strings.TrimSpace(body.HostPath)); err != nil || !st.IsDir() {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "宿主机目录不存在或不是有效文件夹，请检查路径"})
+			return
+		}
 		if err := s.store.UpdateShare(ctx, body.ID, body.Name, body.HostPath, body.QuotaBytes); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
 			return
 		}
+		winfs.InvalidateRealRootCache("")
 		_ = s.aclCache.Reload(ctx)
 		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
 
@@ -463,7 +579,9 @@ func (s *Server) handleShares(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
 			return
 		}
+		winfs.InvalidateRealRootCache("")
 		_ = s.aclCache.Reload(ctx)
+		s.handleTable.KickShareSessions(id)
 		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
 
 	default:
@@ -498,6 +616,9 @@ func (s *Server) handlePermissions(w http.ResponseWriter, r *http.Request) {
 		}
 		// SPEC 2.2: write DB first, then synchronously refresh ACLCache.
 		_ = s.aclCache.Reload(ctx)
+		if body.AccessLevel == "deny" {
+			s.handleTable.KickShareUserSessions(body.UserID, body.ShareID)
+		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
 
 	default:
@@ -546,9 +667,19 @@ func (s *Server) handleShareACL(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		statuses := make(map[int64]winfs.ShareACLStatus, len(shares))
+		var stMu sync.Mutex
+		var wg sync.WaitGroup
 		for _, sh := range shares {
-			statuses[sh.ID] = winfs.InspectShareACL(sh.HostPath)
+			wg.Add(1)
+			go func(share db.Share) {
+				defer wg.Done()
+				st := winfs.InspectShareACL(share.HostPath)
+				stMu.Lock()
+				statuses[share.ID] = st
+				stMu.Unlock()
+			}(sh)
 		}
+		wg.Wait()
 		writeJSON(w, http.StatusOK, map[string]interface{}{"statuses": statuses})
 
 	case http.MethodPost:

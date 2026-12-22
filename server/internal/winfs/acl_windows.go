@@ -3,12 +3,14 @@
 package winfs
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 	"unicode/utf16"
 	"unicode/utf8"
 	"unsafe"
@@ -17,8 +19,8 @@ import (
 )
 
 var (
-	modKernel32ACL          = windows.NewLazySystemDLL("kernel32.dll")
-	procMultiByteToWideChar = modKernel32ACL.NewProc("MultiByteToWideChar")
+	modKernel32ACL           = windows.NewLazySystemDLL("kernel32.dll")
+	procMultiByteToWideChar  = modKernel32ACL.NewProc("MultiByteToWideChar")
 )
 
 const (
@@ -87,17 +89,31 @@ func decodeWindowsANSI(b []byte) string {
 	return string(utf16.Decode(wbuf[:r]))
 }
 
-func runIcacls(args ...string) (string, error) {
-	cmd := exec.Command(icaclsPath(), args...)
+func runIcaclsWithTimeout(timeout time.Duration, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, icaclsPath(), args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, err := cmd.CombinedOutput()
+	if ctx.Err() == context.DeadlineExceeded {
+		return strings.TrimSpace(decodeWindowsANSI(out)), fmt.Errorf("icacls 执行超时 (%v)", timeout)
+	}
 	return strings.TrimSpace(decodeWindowsANSI(out)), err
 }
 
+func runIcacls(args ...string) (string, error) {
+	return runIcaclsWithTimeout(180*time.Second, args...)
+}
+
 func runTakeown(args ...string) (string, error) {
-	cmd := exec.Command(takeownPath(), args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, takeownPath(), args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, err := cmd.CombinedOutput()
+	if ctx.Err() == context.DeadlineExceeded {
+		return strings.TrimSpace(decodeWindowsANSI(out)), fmt.Errorf("takeown 执行超时 (180s)")
+	}
 	return strings.TrimSpace(decodeWindowsANSI(out)), err
 }
 
@@ -153,6 +169,23 @@ func ValidateACLSafety(hostPath string) (dangerous bool, reason string) {
 			return true, "禁止对系统关键目录执行 NTFS 权限修改"
 		}
 	}
+
+	// Protect LanDrive Server's own install directory and ProgramData directory (PostgreSQL / TLS key).
+	prefixBlocked := []string{}
+	if pd := strings.TrimRight(os.Getenv("ProgramData"), `\`); pd != "" {
+		prefixBlocked = append(prefixBlocked, strings.ToLower(filepath.Join(pd, "LanDrive Server")))
+	}
+	if exe, err := os.Executable(); err == nil {
+		exeDir := strings.ToLower(strings.TrimRight(filepath.Dir(exe), `\`))
+		if exeDir != "" && strings.Contains(exeDir, "landrive") {
+			prefixBlocked = append(prefixBlocked, exeDir)
+		}
+	}
+	for _, p := range prefixBlocked {
+		if p != "" && (low == p || strings.HasPrefix(low, p+`\`)) {
+			return true, "禁止对 LanDrive 服务端程序或数据目录执行 NTFS 权限修改"
+		}
+	}
 	return false, ""
 }
 
@@ -173,7 +206,7 @@ func InspectShareACL(hostPath string) ShareACLStatus {
 	}
 	st.Exists = true
 
-	out, err := runIcacls(abs)
+	out, err := runIcaclsWithTimeout(15*time.Second, abs)
 	st.RawOutput = out
 	if err != nil {
 		st.Mode = "standard"

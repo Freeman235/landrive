@@ -21,6 +21,8 @@ type RevokeCallback func(handleID uint64, relPath, reason string)
 type ConflictCallback func(ev protocol.LockConflictNotifyPush)
 
 // Entry mirrors the exact HandleTable schema in SPEC section 5.2.
+// ioMu guards OSHandle against Windows handle-number reuse while I/O is in flight:
+// I/O callers hold ioMu.RLock() via AcquireHandle/ReleaseHandle, while CloseHandleOnce acquires ioMu.Lock().
 type Entry struct {
 	HandleID       uint64
 	SessionID      string
@@ -38,6 +40,38 @@ type Entry struct {
 	lastActiveUnix atomic.Int64
 	OSHandle       windows.Handle
 	RevokePush     RevokeCallback
+
+	ioMu   sync.RWMutex
+	closed bool
+}
+
+// AcquireHandle pins OSHandle under a shared read lock so CloseHandle cannot recycle it mid-syscall.
+// Callers MUST pair every ok==true call with ReleaseHandle().
+func (e *Entry) AcquireHandle() (windows.Handle, bool) {
+	e.ioMu.RLock()
+	if e.closed || e.OSHandle == 0 || e.OSHandle == windows.InvalidHandle {
+		e.ioMu.RUnlock()
+		return windows.InvalidHandle, false
+	}
+	return e.OSHandle, true
+}
+
+func (e *Entry) ReleaseHandle() {
+	e.ioMu.RUnlock()
+}
+
+// CloseHandleOnce waits for in-flight Win32 I/O to finish and closes OSHandle exactly once.
+func (e *Entry) CloseHandleOnce() {
+	e.ioMu.Lock()
+	if !e.closed && e.OSHandle != 0 && e.OSHandle != windows.InvalidHandle {
+		e.closed = true
+		h := e.OSHandle
+		e.OSHandle = windows.InvalidHandle
+		_ = windows.CloseHandle(h)
+	} else {
+		e.closed = true
+	}
+	e.ioMu.Unlock()
 }
 
 func (e *Entry) Touch() {
@@ -82,6 +116,7 @@ type sessionState struct {
 	Username       string
 	ClientIP       string
 	ClientHostname string
+	ShareID        int64
 	ShareName      string
 	ConnectedAt    time.Time
 	lastSeenUnix   atomic.Int64
@@ -119,18 +154,37 @@ func NewTable(heartbeatTimeout time.Duration) *Table {
 func (t *Table) Stop() {
 	t.stopOnce.Do(func() {
 		close(t.stopCh)
+
+		// Close all active sessions first so clients unwind immediately during server shutdown.
+		t.sessMu.Lock()
+		conns := make([]func(), 0, len(t.sessions))
+		for id, st := range t.sessions {
+			if st.CloseConn != nil {
+				conns = append(conns, st.CloseConn)
+			}
+			delete(t.sessions, id)
+		}
+		t.sessMu.Unlock()
+		for _, fn := range conns {
+			fn()
+		}
+
+		var entries []*Entry
 		for i := 0; i < numShards; i++ {
 			t.shards[i].mu.Lock()
 			for id, e := range t.shards[i].items {
-				_ = windows.CloseHandle(e.OSHandle)
+				entries = append(entries, e)
 				delete(t.shards[i].items, id)
 			}
 			t.shards[i].mu.Unlock()
 		}
+		for _, e := range entries {
+			e.CloseHandleOnce()
+		}
 	})
 }
 
-func (t *Table) RegisterSession(sessionID string, userID int64, username, clientIP, hostname, shareName string, closeFn func(), notifyFn ConflictCallback) {
+func (t *Table) RegisterSession(sessionID string, userID int64, username, clientIP, hostname string, shareID int64, shareName string, closeFn func(), notifyFn ConflictCallback) {
 	now := time.Now()
 	st := &sessionState{
 		SessionID:      sessionID,
@@ -138,6 +192,7 @@ func (t *Table) RegisterSession(sessionID string, userID int64, username, client
 		Username:       username,
 		ClientIP:       clientIP,
 		ClientHostname: hostname,
+		ShareID:        shareID,
 		ShareName:      shareName,
 		ConnectedAt:    now,
 		CloseConn:      closeFn,
@@ -163,6 +218,48 @@ func (t *Table) UnregisterSession(sessionID string) int {
 	delete(t.sessions, sessionID)
 	t.sessMu.Unlock()
 	return t.CloseSessionHandles(sessionID)
+}
+
+// KickUserSessions immediately disconnects all RPC sessions and closes open handles for userID
+// (used when an admin disables, deletes, demotes, or resets a user's password).
+func (t *Table) KickUserSessions(userID int64) int {
+	return t.kickMatchingSessions(func(st *sessionState) bool {
+		return st.UserID == userID
+	})
+}
+
+// KickShareUserSessions disconnects active sessions for a specific (userID, shareID) pair (e.g. permission set to deny).
+func (t *Table) KickShareUserSessions(userID, shareID int64) int {
+	return t.kickMatchingSessions(func(st *sessionState) bool {
+		return st.UserID == userID && st.ShareID == shareID
+	})
+}
+
+// KickShareSessions disconnects all active sessions mounted on shareID (e.g. share deleted).
+func (t *Table) KickShareSessions(shareID int64) int {
+	return t.kickMatchingSessions(func(st *sessionState) bool {
+		return st.ShareID == shareID
+	})
+}
+
+func (t *Table) kickMatchingSessions(match func(*sessionState) bool) int {
+	var kicked []*sessionState
+	t.sessMu.Lock()
+	for id, st := range t.sessions {
+		if match(st) {
+			kicked = append(kicked, st)
+			delete(t.sessions, id)
+		}
+	}
+	t.sessMu.Unlock()
+
+	for _, st := range kicked {
+		t.CloseSessionHandles(st.SessionID)
+		if st.CloseConn != nil {
+			st.CloseConn()
+		}
+	}
+	return len(kicked)
 }
 
 func (t *Table) OnlineSessionCount() int {
@@ -212,12 +309,12 @@ func (t *Table) CloseAndDelete(id uint64, sessionID string) bool {
 	delete(sh.items, id)
 	sh.mu.Unlock()
 
-	_ = windows.CloseHandle(e.OSHandle)
+	e.CloseHandleOnce()
 	return true
 }
 
 // ForceUnlock implements SPEC section 5.2 admin force-unlock:
-// removes entry from HandleTable -> immediately calls windows.CloseHandle -> pushes OP_HANDLE_REVOKED.
+// removes entry from HandleTable -> safely closes windows.Handle once in-flight I/O unwinds -> pushes OP_HANDLE_REVOKED.
 func (t *Table) ForceUnlock(id uint64) (*EntryView, bool) {
 	sh := &t.shards[id%numShards]
 	sh.mu.Lock()
@@ -229,7 +326,7 @@ func (t *Table) ForceUnlock(id uint64) (*EntryView, bool) {
 	delete(sh.items, id)
 	sh.mu.Unlock()
 
-	_ = windows.CloseHandle(e.OSHandle)
+	e.CloseHandleOnce()
 
 	if e.RevokePush != nil {
 		go e.RevokePush(e.HandleID, e.RelPath, "revoked_by_administrator")
@@ -240,20 +337,20 @@ func (t *Table) ForceUnlock(id uint64) (*EntryView, bool) {
 
 // CloseSessionHandles closes and cleans up all handles belonging to an expired or disconnected session.
 func (t *Table) CloseSessionHandles(sessionID string) int {
-	var toClose []windows.Handle
+	var toClose []*Entry
 	for i := 0; i < numShards; i++ {
 		sh := &t.shards[i]
 		sh.mu.Lock()
 		for id, e := range sh.items {
 			if e.SessionID == sessionID {
-				toClose = append(toClose, e.OSHandle)
+				toClose = append(toClose, e)
 				delete(sh.items, id)
 			}
 		}
 		sh.mu.Unlock()
 	}
-	for _, h := range toClose {
-		_ = windows.CloseHandle(h)
+	for _, e := range toClose {
+		e.CloseHandleOnce()
 	}
 	return len(toClose)
 }
@@ -302,9 +399,14 @@ func (t *Table) FindSessionWriteHandle(shareID int64, relPath, sessionID string)
 				continue
 			}
 			if (e.AccessMode & 0x40000000) != 0 {
+				oh, hOK := e.AcquireHandle()
+				if !hOK {
+					continue
+				}
 				var dup windows.Handle
 				curProc := windows.CurrentProcess()
-				err := windows.DuplicateHandle(curProc, e.OSHandle, curProc, &dup, 0, false, windows.DUPLICATE_SAME_ACCESS)
+				err := windows.DuplicateHandle(curProc, oh, curProc, &dup, 0, false, windows.DUPLICATE_SAME_ACCESS)
+				e.ReleaseHandle()
 				sh.mu.RUnlock()
 				if err == nil {
 					return dup, true
@@ -367,7 +469,7 @@ func (t *Table) FindConflictingHandle(shareID int64, relPath, excludeSessionID s
 func (t *Table) ListByShareAndPath(shareID int64, relPath string) []EntryView {
 	normRel := normalizeRelForMatch(relPath)
 	all := t.List("")
-	if normRel == "" {
+	if shareID == 0 && normRel == "" {
 		return all
 	}
 	out := make([]EntryView, 0, len(all))
@@ -375,10 +477,13 @@ func (t *Table) ListByShareAndPath(shareID int64, relPath string) []EntryView {
 		if shareID != 0 && h.ShareID != shareID {
 			continue
 		}
-		hr := normalizeRelForMatch(h.RelPath)
-		if hr == normRel || strings.HasPrefix(hr, normRel+"/") {
-			out = append(out, h)
+		if normRel != "" {
+			hr := normalizeRelForMatch(h.RelPath)
+			if hr != normRel && !strings.HasPrefix(hr, normRel+"/") {
+				continue
+			}
 		}
+		out = append(out, h)
 	}
 	return out
 }
