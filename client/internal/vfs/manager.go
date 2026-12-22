@@ -47,6 +47,7 @@ type mountedEntry struct {
 	desiredConnected bool
 	watchdogWaiting  bool
 	watchdogPaused   bool
+	watchdogChecking bool
 	unhealthyCount   int
 	statusText       string
 	lastError        string
@@ -448,20 +449,27 @@ func (m *DriveManager) Connect(driveID string) error {
 	if err != nil {
 		permAuthErr := isPermanentAuthOrCertError(err)
 		m.mu.Lock()
-		entry.connecting = false
-		entry.connected = false
-		entry.lastError = err.Error()
-		if permAuthErr {
-			entry.watchdogPaused = true
-			entry.watchdogWaiting = false
-			entry.statusText = "认证或配置失败"
-		} else if watchdogEnabled && entry.desiredConnected {
-			entry.watchdogWaiting = true
-			entry.statusText = "连接失败，守护等待连通..."
-		} else {
-			entry.statusText = "连接失败"
+		cur, still := m.entries[driveID]
+		cancelled := !still || cur != entry || !cur.desiredConnected
+		if !cancelled {
+			entry.connecting = false
+			entry.connected = false
+			entry.lastError = err.Error()
+			if permAuthErr {
+				entry.watchdogPaused = true
+				entry.watchdogWaiting = false
+				entry.statusText = "认证或配置失败"
+			} else if watchdogEnabled && entry.desiredConnected {
+				entry.watchdogWaiting = true
+				entry.statusText = "连接失败，守护等待连通..."
+			} else {
+				entry.statusText = "连接失败"
+			}
 		}
 		m.mu.Unlock()
+		if cancelled {
+			return nil
+		}
 		if permAuthErr {
 			applog.Error(strings.ToUpper(drv.Protocol), driveID, "连接磁盘「%s」认证/证书校验失败，守护程序已暂停该盘自动重连: %v", drv.Name, err)
 		} else {
@@ -471,22 +479,39 @@ func (m *DriveManager) Connect(driveID string) error {
 		return err
 	}
 
+	// Abort cleanly if user clicked Disconnect while backend dial was in flight.
+	m.mu.Lock()
+	cur, still := m.entries[driveID]
+	dialCancelled := !still || cur != entry || !cur.desiredConnected
+	m.mu.Unlock()
+	if dialCancelled {
+		fsImpl.CloseBackend()
+		return nil
+	}
+
 	host, mErr := mountFuseHost(fsImpl, entry.driveLetter, volName, volumePrefix, fileInfoTimeoutMs, func() {
 		m.handleUnexpectedMountExit(driveID, entry)
 	})
 	if mErr != nil {
 		fsImpl.CloseBackend()
 		m.mu.Lock()
-		entry.connecting = false
-		entry.connected = false
-		entry.lastError = mErr.Error()
-		if watchdogEnabled && entry.desiredConnected {
-			entry.watchdogWaiting = true
-			entry.statusText = "挂载失败，守护等待重试..."
-		} else {
-			entry.statusText = "挂载失败"
+		cur, still := m.entries[driveID]
+		cancelled := !still || cur != entry || !cur.desiredConnected
+		if !cancelled {
+			entry.connecting = false
+			entry.connected = false
+			entry.lastError = mErr.Error()
+			if watchdogEnabled && entry.desiredConnected {
+				entry.watchdogWaiting = true
+				entry.statusText = "挂载失败，守护等待重试..."
+			} else {
+				entry.statusText = "挂载失败"
+			}
 		}
 		m.mu.Unlock()
+		if cancelled {
+			return nil
+		}
 		applog.Error("WINFSP", driveID, "挂载磁盘「%s」到 %s 失败: %v", drv.Name, entry.driveLetter, mErr)
 		m.emitChanged()
 		return mErr
@@ -495,6 +520,14 @@ func (m *DriveManager) Connect(driveID string) error {
 	space := fsImpl.GetSpaceInfo()
 
 	m.mu.Lock()
+	cur, still = m.entries[driveID]
+	if !still || cur != entry || !cur.desiredConnected {
+		m.mu.Unlock()
+		_ = host.Unmount()
+		NotifyExplorerDriveRemoved(entry.driveLetter)
+		fsImpl.CloseBackend()
+		return nil
+	}
 	entry.host = host
 	entry.fsImpl = fsImpl
 	entry.ldFS = ldFS
@@ -677,6 +710,21 @@ func (m *DriveManager) reconnectLanDriveLoop(driveID string) {
 			}
 			m.mu.Unlock()
 			applog.Info("LANDRIVE", driveID, "磁盘「%s」已自动恢复连接", drv.Name)
+			m.emitChanged()
+			return
+		}
+		if isPermanentAuthOrCertError(err) {
+			m.mu.Lock()
+			if cur, still := m.entries[driveID]; still && cur.reconnecting {
+				cur.reconnecting = false
+				cur.stopReconnCh = nil
+				cur.watchdogPaused = true
+				cur.watchdogWaiting = false
+				cur.statusText = "认证或配置失败"
+				cur.lastError = err.Error()
+			}
+			m.mu.Unlock()
+			applog.Error("LANDRIVE", driveID, "磁盘「%s」自动重连遇到认证/证书错误，已暂停自动重连: %v", drv.Name, err)
 			m.emitChanged()
 			return
 		}

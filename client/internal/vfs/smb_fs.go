@@ -183,6 +183,9 @@ func dialSMBShares(host string, port int, domain, username, password string, sha
 		return nil, nil, nil, nil, fmt.Errorf("连接 SMB 服务器 %s 失败: %w", addr, err)
 	}
 
+	// Bound SMB2 negotiation, NTLM auth, and share tree-connect so a dead/flaky network cannot hang Connect indefinitely.
+	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+
 	d := &smb2.Dialer{
 		Initiator: &smb2.NTLMInitiator{
 			User:     username,
@@ -193,6 +196,9 @@ func dialSMBShares(host string, port int, domain, username, password string, sha
 	sess, err := d.Dial(conn)
 	if err != nil {
 		_ = conn.Close()
+		if isSMBConnErr(err) {
+			return nil, nil, nil, nil, fmt.Errorf("SMB 握手连接中断: %w", err)
+		}
 		return nil, nil, nil, nil, fmt.Errorf("SMB 认证失败: %w", err)
 	}
 
@@ -226,6 +232,7 @@ func dialSMBShares(host string, port int, domain, username, password string, sha
 		_ = conn.Close()
 		return nil, nil, nil, nil, fmt.Errorf("未找到有效的 SMB 共享配置")
 	}
+	_ = conn.SetDeadline(time.Time{})
 	return conn, sess, mounted, byAlias, nil
 }
 
@@ -242,9 +249,12 @@ func isSMBConnErr(err error) bool {
 	}
 	msg := strings.ToLower(err.Error())
 	for _, kw := range []string{
-		"connection error", "broken pipe", "reset by peer", "forcibly closed",
-		"closed network connection", "session", "transport", "i/o timeout",
-		"eof", "aborted", "connection refused", "network name is no longer available",
+		"connection error", "read tcp", "write tcp", "dial tcp",
+		"wsarecv", "wsasend", "connectex", "broken pipe", "reset by peer",
+		"forcibly closed", "closed network connection", "session", "transport",
+		"i/o timeout", "timed out", "eof", "aborted", "connection refused",
+		"unreachable", "no route to host", "semaphore timeout",
+		"network name is no longer available",
 	} {
 		if strings.Contains(msg, kw) {
 			return true
@@ -425,8 +435,21 @@ func (fs *SMBUnionFS) HealthCheck() error {
 	if probe == nil {
 		return fmt.Errorf("SMB 共享未挂载")
 	}
-	if _, err := probe.share.Stat("."); err != nil {
-		if isSMBConnErr(err) {
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := probe.share.Stat(".")
+		errCh <- err
+	}()
+	var err error
+	select {
+	case err = <-errCh:
+	case <-time.After(5 * time.Second):
+		return fmt.Errorf("SMB 连接健康检查超时")
+	}
+	if err != nil {
+		// Only attempt seamless inline reconnect when the NAS port is actually reachable;
+		// if the network is down, return immediately so Watchdog can tear down and wait.
+		if isSMBConnErr(err) && probeTCPPort(fs.host, fs.port, 1500*time.Millisecond) {
 			if rErr := fs.reconnect(gen, err); rErr == nil {
 				return nil
 			}
@@ -479,14 +502,29 @@ func (fs *SMBUnionFS) CloseBackend() {
 	fs.conn = nil
 	fs.connMu.Unlock()
 
-	for _, m := range shares {
-		_ = m.share.Umount()
-	}
-	if sess != nil {
-		_ = sess.Logoff()
-	}
 	if conn != nil {
-		_ = conn.Close()
+		// Bound graceful SMB2 Umount/Logoff so teardown never hangs on a dead network.
+		_ = conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
+	}
+	done := make(chan struct{})
+	go func() {
+		for _, m := range shares {
+			_ = m.share.Umount()
+		}
+		if sess != nil {
+			_ = sess.Logoff()
+		}
+		if conn != nil {
+			_ = conn.Close()
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		if conn != nil {
+			_ = conn.Close()
+		}
 	}
 }
 

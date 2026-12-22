@@ -115,10 +115,19 @@ func NewSFTPFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cacheSiz
 	}
 
 	addr := net.JoinHostPort(strings.TrimSpace(cfg.Host), fmt.Sprintf("%d", port))
-	sshConn, err := ssh.Dial("tcp", addr, sshCfg)
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 15 * time.Second}
+	rawConn, err := dialer.Dial("tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("连接 SFTP 服务器 %s 失败: %w", addr, err)
 	}
+	_ = rawConn.SetDeadline(time.Now().Add(15 * time.Second))
+	c, chans, reqs, err := ssh.NewClientConn(rawConn, addr, sshCfg)
+	if err != nil {
+		_ = rawConn.Close()
+		return nil, fmt.Errorf("连接 SFTP 服务器 %s 失败: %w", addr, err)
+	}
+	_ = rawConn.SetDeadline(time.Time{})
+	sshConn := ssh.NewClient(c, chans, reqs)
 	sftpCli, err := sftp.NewClient(sshConn, sftp.MaxPacket(64*1024))
 	if err != nil {
 		_ = sshConn.Close()
@@ -204,11 +213,22 @@ func (fs *SFTPFS) CloseBackend() {
 		delete(fs.byFH, id)
 	}
 	fs.hMu.Unlock()
-	if fs.client != nil {
-		_ = fs.client.Close()
-	}
-	if fs.sshClient != nil {
-		_ = fs.sshClient.Close()
+	done := make(chan struct{})
+	go func() {
+		if fs.client != nil {
+			_ = fs.client.Close()
+		}
+		if fs.sshClient != nil {
+			_ = fs.sshClient.Close()
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		if fs.sshClient != nil {
+			_ = fs.sshClient.Close()
+		}
 	}
 }
 

@@ -3,8 +3,11 @@
 package vfs
 
 import (
+	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -16,6 +19,7 @@ import (
 	"golang.org/x/sys/windows"
 	"landrive/client/internal/applog"
 	"landrive/client/internal/config"
+	"landrive/client/internal/transport"
 )
 
 var (
@@ -108,11 +112,15 @@ func pingHostICMP(host string, timeout time.Duration) bool {
 	var ip4 net.IP
 	if parsed := net.ParseIP(host); parsed != nil {
 		ip4 = parsed.To4()
-	} else if addrs, err := net.LookupIP(host); err == nil {
-		for _, a := range addrs {
-			if v4 := a.To4(); v4 != nil {
-				ip4 = v4
-				break
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		if addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host); err == nil {
+			for _, a := range addrs {
+				if v4 := a.IP.To4(); v4 != nil {
+					ip4 = v4
+					break
+				}
 			}
 		}
 	}
@@ -192,23 +200,84 @@ func probeDriveReachable(drv *config.DriveConfig) (serviceReady bool, hostAlive 
 	return false, false, endpoint
 }
 
-// isPermanentAuthOrCertError identifies configuration/credential/certificate errors where blind auto-remount
-// should pause until the user fixes the drive settings or clicks Connect manually.
-func isPermanentAuthOrCertError(err error) bool {
+// isTransientNetworkError detects temporary network, socket, or timeout errors that can occur
+// during connection drops or WiFi/LAN recovery (including during SMB/SSH/TLS handshakes).
+func isTransientNetworkError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) {
+		return true
+	}
 	msg := strings.ToLower(err.Error())
 	for _, kw := range []string{
-		"untrusted", "fingerprint mismatch", "auth rejected", "认证失败",
-		"权限", "未找到有效的", "请至少选择", "请填写", "不支持的协议",
-		"certificate", "access denied", "unauthorized", "http 401", "http 403",
+		"connection error", "read tcp", "write tcp", "dial tcp",
+		"wsarecv", "wsasend", "connectex", "i/o timeout", "timed out",
+		"connection reset", "reset by peer", "forcibly closed", "broken pipe",
+		"closed network connection", "connection refused", "connection aborted",
+		"network is unreachable", "host is unreachable", "no route to host",
+		"unreachable network", "unreachable host", "eof",
+		"network name is no longer available", "semaphore timeout",
+		"握手连接中断",
 	} {
 		if strings.Contains(msg, kw) {
 			return true
 		}
 	}
 	return false
+}
+
+// isPermanentAuthOrCertError identifies genuine configuration/credential/certificate errors where blind auto-remount
+// should pause until the user fixes the drive settings or clicks Connect manually.
+// Transient network/socket errors (even if wrapped with a generic "认证失败" prefix during handshake) NEVER pause watchdog.
+func isPermanentAuthOrCertError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, transport.ErrUntrustedCert) || errors.Is(err, transport.ErrFingerprintMismatch) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "untrusted") || strings.Contains(msg, "fingerprint mismatch") {
+		return true
+	}
+	if isTransientNetworkError(err) {
+		return false
+	}
+	for _, kw := range []string{
+		"auth rejected", "logon failure", "attempted logon is invalid",
+		"wrong password", "bad username", "unable to authenticate",
+		"authentication failed", "认证失败", "permission denied",
+		"access denied", "access is denied", "status_access_denied",
+		"unauthorized", "http 401", "http 403",
+		"权限", "未找到有效的", "请至少选择", "请填写", "不支持的协议",
+		"地址格式无效", "读取私钥文件失败", "解析 ssh 私钥失败", "certificate",
+	} {
+		if strings.Contains(msg, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func checkBackendHealth(fsImpl MountableFS, timeout time.Duration) error {
+	if fsImpl == nil {
+		return nil
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- fsImpl.HealthCheck()
+	}()
+	select {
+	case err := <-errCh:
+		return err
+	case <-time.After(timeout):
+		return fmt.Errorf("连接健康检查超时 (%v)", timeout)
+	}
 }
 
 func checkDriveLetterAccessible(driveLetter string, timeout time.Duration) bool {
@@ -250,110 +319,140 @@ func (m *DriveManager) watchdogTick() {
 		dCopy := drv
 		m.mu.Lock()
 		e, exists := m.entries[dCopy.ID]
-		if !exists || !e.desiredConnected || e.watchdogPaused || e.connecting {
+		if !exists || !e.desiredConnected || e.watchdogPaused || e.connecting || e.watchdogChecking {
 			m.mu.Unlock()
 			continue
 		}
-		connected := e.connected
-		reconnecting := e.reconnecting
-		letter := e.driveLetter
-		fsImpl := e.fsImpl
-		unhealthy := e.unhealthyCount
+		e.watchdogChecking = true
+		entryPtr := e
 		m.mu.Unlock()
 
-		// Case 1: Drive should be mounted (desiredConnected), currently NOT mounted -> probe & auto-remount once reachable.
-		if !connected {
-			serviceReady, hostAlive, endpoint := probeDriveReachable(&dCopy)
-			if serviceReady {
-				applog.Info("WATCHDOG", dCopy.ID, "守护程序检测到目标 %s 已恢复连通，正在自动重新挂载「%s」(%s)...", endpoint, dCopy.Name, dCopy.DriveLetter)
-				go func(id string) {
-					_ = m.Connect(id)
-				}(dCopy.ID)
-				continue
-			}
-			newStatus := "网络断开，守护等待连通..."
-			if hostAlive {
-				newStatus = "目标已 ping 通，等待服务就绪..."
-			}
-			m.mu.Lock()
-			if cur, ok := m.entries[dCopy.ID]; ok && !cur.connected && !cur.connecting && cur.desiredConnected {
-				changed := cur.statusText != newStatus || !cur.watchdogWaiting
-				cur.statusText = newStatus
-				cur.watchdogWaiting = true
-				m.mu.Unlock()
-				if changed {
-					m.emitChanged()
-				}
-			} else {
-				m.mu.Unlock()
-			}
-			continue
-		}
-
-		// Case 2: Drive is marked connected -> verify both Windows drive letter & protocol backend health.
-		driveOK := checkDriveLetterAccessible(letter, 3*time.Second)
-		var backendErr error
-		if driveOK && fsImpl != nil {
-			backendErr = fsImpl.HealthCheck()
-		}
-
-		if driveOK && backendErr == nil {
-			if unhealthy > 0 {
-				m.mu.Lock()
-				if cur, ok := m.entries[dCopy.ID]; ok {
-					cur.unhealthyCount = 0
-				}
-				m.mu.Unlock()
-			}
-			continue
-		}
-
-		// If LanDrive's own reconnect loop is actively running and the drive letter is still mounted, give it 2 ticks first.
-		m.mu.Lock()
-		if cur, ok := m.entries[dCopy.ID]; ok && cur.connected {
-			cur.unhealthyCount++
-			unhealthy = cur.unhealthyCount
-		}
-		m.mu.Unlock()
-
-		threshold := 2
-		if !driveOK {
-			threshold = 1 // Drive letter vanished or completely inaccessible -> recover immediately
-		} else if reconnecting {
-			threshold = 3 // Give built-in session reconnect ~24s before forcing full remount
-		}
-		if unhealthy < threshold {
-			continue
-		}
-
-		reason := "盘符不可访问"
-		if driveOK && backendErr != nil {
-			reason = fmt.Sprintf("连接健康检查失败: %v", backendErr)
-		}
-		serviceReady, hostAlive, endpoint := probeDriveReachable(&dCopy)
-		if serviceReady {
-			applog.Warn("WATCHDOG", dCopy.ID, "守护程序检测到「%s」(%s) 挂载失效（%s），目标 %s 可连通，正在自动重新挂载...", dCopy.Name, letter, reason, endpoint)
-			m.teardownBrokenMount(dCopy.ID, "挂载失效，正在自动重连...")
-			go func(id string) {
-				time.Sleep(400 * time.Millisecond)
-				_ = m.Connect(id)
-			}(dCopy.ID)
-		} else {
-			waitText := "网络断开，守护等待连通..."
-			if hostAlive {
-				waitText = "目标已 ping 通，等待服务就绪..."
-			}
-			applog.Warn("WATCHDOG", dCopy.ID, "守护程序检测到「%s」(%s) 断网或挂载失效（%s），已清理失效盘符并等待 %s 恢复连通", dCopy.Name, letter, reason, endpoint)
-			m.teardownBrokenMount(dCopy.ID, waitText)
-		}
+		go m.watchdogCheckDrive(dCopy, entryPtr)
 	}
 }
 
+func (m *DriveManager) watchdogCheckDrive(dCopy config.DriveConfig, entryPtr *mountedEntry) {
+	defer func() {
+		m.mu.Lock()
+		entryPtr.watchdogChecking = false
+		m.mu.Unlock()
+	}()
+
+	m.mu.Lock()
+	cur, ok := m.entries[dCopy.ID]
+	if !ok || cur != entryPtr || !cur.desiredConnected || cur.watchdogPaused || cur.connecting {
+		m.mu.Unlock()
+		return
+	}
+	connected := cur.connected
+	reconnecting := cur.reconnecting
+	letter := cur.driveLetter
+	fsImpl := cur.fsImpl
+	unhealthy := cur.unhealthyCount
+	m.mu.Unlock()
+
+	// Case 1: Drive should be mounted (desiredConnected), currently NOT mounted -> probe & auto-remount once reachable.
+	if !connected {
+		serviceReady, hostAlive, endpoint := probeDriveReachable(&dCopy)
+		if serviceReady {
+			applog.Info("WATCHDOG", dCopy.ID, "守护程序检测到目标 %s 已恢复连通，正在自动重新挂载「%s」(%s)...", endpoint, dCopy.Name, dCopy.DriveLetter)
+			m.connectFromWatchdog(dCopy.ID, entryPtr)
+			return
+		}
+		newStatus := "网络断开，守护等待连通..."
+		if hostAlive {
+			newStatus = "目标已 ping 通，等待服务就绪..."
+		}
+		m.mu.Lock()
+		if cur, ok := m.entries[dCopy.ID]; ok && cur == entryPtr && !cur.connected && !cur.connecting && cur.desiredConnected {
+			changed := cur.statusText != newStatus || !cur.watchdogWaiting
+			cur.statusText = newStatus
+			cur.watchdogWaiting = true
+			m.mu.Unlock()
+			if changed {
+				m.emitChanged()
+			}
+		} else {
+			m.mu.Unlock()
+		}
+		return
+	}
+
+	// Case 2: Drive is marked connected -> verify both Windows drive letter & protocol backend health.
+	driveOK := checkDriveLetterAccessible(letter, 3*time.Second)
+	var backendErr error
+	if driveOK && fsImpl != nil {
+		backendErr = checkBackendHealth(fsImpl, 6*time.Second)
+	}
+
+	if driveOK && backendErr == nil {
+		if unhealthy > 0 {
+			m.mu.Lock()
+			if cur, ok := m.entries[dCopy.ID]; ok && cur == entryPtr {
+				cur.unhealthyCount = 0
+			}
+			m.mu.Unlock()
+		}
+		return
+	}
+
+	// If LanDrive's own reconnect loop is actively running and the drive letter is still mounted, give it 3 ticks first.
+	m.mu.Lock()
+	if cur, ok := m.entries[dCopy.ID]; ok && cur == entryPtr && cur.connected {
+		cur.unhealthyCount++
+		unhealthy = cur.unhealthyCount
+	} else {
+		m.mu.Unlock()
+		return
+	}
+	m.mu.Unlock()
+
+	threshold := 2
+	if !driveOK {
+		threshold = 1 // Drive letter vanished or completely inaccessible -> recover immediately
+	} else if reconnecting {
+		threshold = 3 // Give built-in session reconnect ~24s before forcing full remount
+	}
+	if unhealthy < threshold {
+		return
+	}
+
+	reason := "盘符不可访问"
+	if driveOK && backendErr != nil {
+		reason = fmt.Sprintf("连接健康检查失败: %v", backendErr)
+	}
+	serviceReady, hostAlive, endpoint := probeDriveReachable(&dCopy)
+	if serviceReady {
+		applog.Warn("WATCHDOG", dCopy.ID, "守护程序检测到「%s」(%s) 挂载失效（%s），目标 %s 可连通，正在自动重新挂载...", dCopy.Name, letter, reason, endpoint)
+		m.teardownBrokenMount(dCopy.ID, entryPtr, "挂载失效，正在自动重连...")
+		time.Sleep(300 * time.Millisecond)
+		m.connectFromWatchdog(dCopy.ID, entryPtr)
+	} else {
+		waitText := "网络断开，守护等待连通..."
+		if hostAlive {
+			waitText = "目标已 ping 通，等待服务就绪..."
+		}
+		applog.Warn("WATCHDOG", dCopy.ID, "守护程序检测到「%s」(%s) 断网或挂载失效（%s），已清理失效盘符并等待 %s 恢复连通", dCopy.Name, letter, reason, endpoint)
+		m.teardownBrokenMount(dCopy.ID, entryPtr, waitText)
+	}
+}
+
+func (m *DriveManager) connectFromWatchdog(driveID string, expectedEntry *mountedEntry) {
+	m.mu.Lock()
+	cur, ok := m.entries[driveID]
+	if !ok || cur != expectedEntry || !cur.desiredConnected || cur.watchdogPaused || cur.connected || cur.connecting {
+		m.mu.Unlock()
+		return
+	}
+	m.mu.Unlock()
+	_ = m.Connect(driveID)
+}
+
 // teardownBrokenMount unmounts a dead/unhealthy WinFsp mount while keeping desiredConnected=true so Watchdog will remount it.
-func (m *DriveManager) teardownBrokenMount(driveID, statusText string) {
+func (m *DriveManager) teardownBrokenMount(driveID string, expectedEntry *mountedEntry, statusText string) {
 	m.mu.Lock()
 	e, ok := m.entries[driveID]
-	if !ok || !e.desiredConnected {
+	if !ok || (expectedEntry != nil && e != expectedEntry) || !e.desiredConnected {
 		m.mu.Unlock()
 		return
 	}
@@ -387,6 +486,15 @@ func (m *DriveManager) teardownBrokenMount(driveID, statusText string) {
 	}
 	if fsImpl != nil {
 		fsImpl.CloseBackend()
+	}
+	if wasConnected && letter != "" {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if !IsDriveLetterInUse(letter) {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
 	}
 	m.emitChanged()
 }

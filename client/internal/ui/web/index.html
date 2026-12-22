@@ -769,7 +769,7 @@
             <div class="proto-badge proto-landrive" style="width:56px;height:56px;border-radius:14px;font-size:15px;">LD</div>
             <div>
               <h2 style="font-size:18px;margin-bottom:2px;">LanDrive 多协议安全网络磁盘客户端</h2>
-              <div style="color:#6b7280;font-size:13px;">版本 v2.0.11 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
+              <div style="color:#6b7280;font-size:13px;">版本 v2.0.12 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
             </div>
           </div>
           <div style="font-size:13px;line-height:1.85;color:#374151;">
@@ -1128,7 +1128,7 @@ function renderDrives() {
       rightHtml = `<div class="status-line"><span class="dot dot-busy"></span><span>${esc(d.status_text || '守护等待网络恢复...')}</span></div>`
         + (d.last_error ? `<div class="err-hint" title="${esc(d.last_error)}">${esc(d.last_error)}</div>` : '');
     } else if (d.last_error) {
-      rightHtml = `<div class="status-line"><span class="dot dot-err"></span><span>连接异常</span></div>
+      rightHtml = `<div class="status-line"><span class="dot dot-err"></span><span>${esc(d.status_text || '连接异常')}</span></div>
         <div class="err-hint" title="${esc(d.last_error)}">${esc(d.last_error)}</div>`;
     } else {
       rightHtml = `<div class="status-line"><span class="dot dot-off"></span><span style="color:#6b7280;">未连接</span></div>`;

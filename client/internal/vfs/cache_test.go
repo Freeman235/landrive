@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/billziss-gh/cgofuse/fuse"
 	"landrive/client/internal/config"
+	"landrive/client/internal/transport"
 	"landrive/client/internal/upload"
 )
 
@@ -459,13 +461,63 @@ func TestWatchdogEndpointAndAuthClassification(t *testing.T) {
 		}
 	}
 
-	if !isPermanentAuthOrCertError(errors.New("SMB 认证失败: logon failure")) {
-		t.Fatalf("expected auth failure to pause watchdog")
+	// Genuine permanent auth / cert / config errors MUST pause watchdog.
+	permanentCases := []error{
+		errors.New("SMB 认证失败: response error: The attempted logon is invalid. This is either due to a bad username or authentication information."),
+		errors.New("SMB 认证失败: logon failure"),
+		transport.ErrUntrustedCert,
+		transport.ErrFingerprintMismatch,
+		errors.New("auth rejected (code=2): 用户名或密码错误"),
+		errors.New("连接 SFTP 服务器 10.0.0.8:22 失败: ssh: handshake failed: ssh: unable to authenticate, attempted methods [none password], no supported methods remain"),
+		errors.New("WebDAV 连接测试失败: permission denied"),
+		errors.New("WebDAV 健康检查失败 HTTP 401"),
+		errors.New("请至少选择或添加一个 NAS SMB 共享目录"),
 	}
-	if isPermanentAuthOrCertError(errors.New("dial tcp 192.168.5.173:445: i/o timeout")) {
-		t.Fatalf("expected transient network timeout NOT to pause watchdog")
+	for _, tcErr := range permanentCases {
+		if !isPermanentAuthOrCertError(tcErr) {
+			t.Fatalf("expected permanent auth/cert/config error to pause watchdog: %v", tcErr)
+		}
+	}
+
+	// Transient network/socket/handshake errors MUST NOT pause watchdog (even when wrapped with an "认证失败" prefix).
+	transientCases := []error{
+		errors.New("dial tcp 192.168.5.173:445: i/o timeout"),
+		errors.New("SMB 认证失败: connection error: read tcp 192.168.5.20:54321->192.168.5.173:445: i/o timeout"),
+		errors.New("SMB 认证失败: connection error: read tcp 192.168.5.20:54321->192.168.5.173:445: wsarecv: A connection attempt failed"),
+		errors.New("SMB 握手连接中断: connection error: EOF"),
+		errors.New("挂载 SMB 共享「Data」失败: connection error: read tcp 192.168.5.20:54321->192.168.5.173:445: connection reset by peer"),
+		errors.New("连接 SFTP 服务器 10.0.0.8:22 失败: ssh: handshake failed: read tcp 10.0.0.2:55555->10.0.0.8:22: i/o timeout"),
+		errors.New("WebDAV 连接测试失败: Propfind \"http://192.168.5.173:5005/\": dial tcp 192.168.5.173:5005: connectex: no route to host"),
+	}
+	for _, tcErr := range transientCases {
+		if isPermanentAuthOrCertError(tcErr) {
+			t.Fatalf("expected transient network error NOT to pause watchdog: %v", tcErr)
+		}
 	}
 	if !pingHostICMP("127.0.0.1", time.Second) {
 		t.Fatalf("expected localhost ICMP ping to succeed")
 	}
+
+	start := time.Now()
+	if err := checkBackendHealth(&blockingHealthFS{delay: 2 * time.Second}, 120*time.Millisecond); err == nil {
+		t.Fatalf("expected checkBackendHealth to time out on hung backend")
+	}
+	if time.Since(start) > 800*time.Millisecond {
+		t.Fatalf("expected checkBackendHealth timeout to return promptly, took %v", time.Since(start))
+	}
+}
+
+type blockingHealthFS struct {
+	fuse.FileSystemBase
+	readySignal
+	delay time.Duration
+}
+
+func (b *blockingHealthFS) GetSpaceInfo() SpaceInfo  { return SpaceInfo{} }
+func (b *blockingHealthFS) GetCacheStats() CacheStats { return CacheStats{} }
+func (b *blockingHealthFS) ClearCache()              {}
+func (b *blockingHealthFS) CloseBackend()            {}
+func (b *blockingHealthFS) HealthCheck() error {
+	time.Sleep(b.delay)
+	return nil
 }
