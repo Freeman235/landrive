@@ -19,6 +19,7 @@ var (
 	modkernel32             = windows.NewLazySystemDLL("kernel32.dll")
 	procSetFilePointerEx    = modkernel32.NewProc("SetFilePointerEx")
 	procSetFileInfoByHandle = modkernel32.NewProc("SetFileInformationByHandle")
+	procFindFirstFileExW    = modkernel32.NewProc("FindFirstFileExW")
 
 	usageCacheMu sync.Mutex
 	usageCache   = make(map[string]*cachedDirUsage)
@@ -27,7 +28,12 @@ var (
 	realRootCache = make(map[string]string)
 )
 
-const fileEndOfFileInfoClass = 6 // FILE_INFO_BY_HANDLE_CLASS::FileEndOfFileInfo
+const (
+	fileEndOfFileInfoClass = 6 // FILE_INFO_BY_HANDLE_CLASS::FileEndOfFileInfo
+	findExInfoBasic        = 1 // FINDEX_INFO_LEVELS::FindExInfoBasic
+	findExSearchNameMatch  = 0 // FINDEX_SEARCH_OPS::FindExSearchNameMatch
+	findFirstExLargeFetch  = 2 // FIND_FIRST_EX_LARGE_FETCH
+)
 
 type fileEndOfFileInfo struct {
 	EndOfFile int64
@@ -246,7 +252,29 @@ func GetAttrByHandle(h windows.Handle, name string) (protocol.AttrEntry, protoco
 	}, protocol.ErrOK
 }
 
-// ReadDirPaged enumerates directory entries via FindFirstFileW/FindNextFileW with pagination support.
+// findFirstFileFast uses FindFirstFileExW with FindExInfoBasic + FIND_FIRST_EX_LARGE_FETCH
+// to skip 8.3 short-name queries and accelerate large NTFS directory enumeration.
+func findFirstFileFast(patPtr *uint16, fd *windows.Win32finddata) (windows.Handle, error) {
+	if procFindFirstFileExW.Find() == nil {
+		r1, _, e1 := procFindFirstFileExW.Call(
+			uintptr(unsafe.Pointer(patPtr)),
+			uintptr(findExInfoBasic),
+			uintptr(unsafe.Pointer(fd)),
+			uintptr(findExSearchNameMatch),
+			0,
+			uintptr(findFirstExLargeFetch),
+		)
+		if windows.Handle(r1) != windows.InvalidHandle {
+			return windows.Handle(r1), nil
+		}
+		if errors.Is(e1, windows.ERROR_FILE_NOT_FOUND) || errors.Is(e1, windows.ERROR_PATH_NOT_FOUND) || errors.Is(e1, windows.ERROR_ACCESS_DENIED) {
+			return windows.InvalidHandle, e1
+		}
+	}
+	return windows.FindFirstFile(patPtr, fd)
+}
+
+// ReadDirPaged enumerates directory entries via FindFirstFileExW/FindNextFileW with pagination support.
 func ReadDirPaged(fullPath string, offset, limit int) ([]protocol.AttrEntry, bool, int, protocol.ErrCode) {
 	if offset < 0 {
 		offset = 0
@@ -262,20 +290,7 @@ func ReadDirPaged(fullPath string, offset, limit int) ([]protocol.AttrEntry, boo
 	}
 
 	var fd windows.Win32finddata
-	findHandle, err := windows.FindFirstFileEx(
-		patPtr,
-		windows.FindExInfoBasic,
-		&fd,
-		windows.FindExSearchNameMatch,
-		nil,
-		windows.FIND_FIRST_EX_LARGE_FETCH,
-	)
-	if err != nil {
-		// Fallback to standard FindFirstFile if the underlying filesystem rejects LARGE_FETCH/Basic.
-		if !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) && !errors.Is(err, windows.ERROR_PATH_NOT_FOUND) && !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-			findHandle, err = windows.FindFirstFile(patPtr, &fd)
-		}
-	}
+	findHandle, err := findFirstFileFast(patPtr, &fd)
 	if err != nil {
 		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
 			return []protocol.AttrEntry{}, false, offset, protocol.ErrOK
