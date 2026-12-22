@@ -36,9 +36,12 @@ func IsSyncOnlyFileName(relPath string) bool {
 	if strings.HasSuffix(base, "~") {
 		return true
 	}
+	// Note: .rfpart (Files App) and .filepart (WinSCP) are intentionally NOT sync-only so large (>256 KB)
+	// copies still enjoy instant SSD staging + background upload progress via RenamePending, while small
+	// (<=256 KB) staged files are strictly serialized against Rename/Unlink by stageCommitTracker.
 	ext := strings.ToLower(filepath.Ext(base))
 	switch ext {
-	case ".tmp", ".temp", ".part", ".rfpart", ".filepart", ".crdownload", ".partial", ".downloading", ".!ut", ".lock", ".lck", ".bak", ".swp", ".swo":
+	case ".tmp", ".temp", ".part", ".crdownload", ".partial", ".downloading", ".!ut", ".lock", ".lck", ".bak", ".swp", ".swo":
 		return true
 	}
 	return false

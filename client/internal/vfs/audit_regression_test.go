@@ -13,9 +13,6 @@ import (
 
 func TestIsSyncOnlyFileNameRFPartAndTemp(t *testing.T) {
 	syncOnly := []string{
-		"/.LanDrive服务端使用说明书.docx.18588-1797915652790-17.rfpart",
-		"/sub/.LanDrive客户端使用说明书.docx.18588-1797915652790-17.rfpart",
-		"/dir/archive.zip.filepart",
 		"/dir/download.!ut",
 		"/dir/movie.mp4.downloading",
 		"/dir/~$report.docx",
@@ -30,8 +27,12 @@ func TestIsSyncOnlyFileNameRFPartAndTemp(t *testing.T) {
 		}
 	}
 
+	// Normal files and .rfpart/.filepart stay eligible for SSD staging (large files use RenamePending,
+	// while small <=256 KB files are serialized against Rename/Unlink by stageCommitTracker).
 	stageable := []string{
 		"/LanDrive服务端使用说明书.docx",
+		"/.LanDrive服务端使用说明书.docx.18588-1797915652790-17.rfpart",
+		"/dir/archive.zip.filepart",
 		"/LanDrive-Client-Setup.exe",
 		"/photos/IMG_0001.jpg",
 		"/report.pdf",

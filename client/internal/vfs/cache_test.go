@@ -386,6 +386,7 @@ func TestRenamePendingAtomicRfpartUpload(t *testing.T) {
 
 	uploadedTarget := make(chan string, 2)
 	doneTarget := make(chan string, 2)
+	releaseUpload := make(chan struct{})
 
 	rfpartRel := "/18-软件安装包/LanDrive/.LanDrive-Client-Setup.exe.33684-1797823329416-3.rfpart"
 	finalRel := "/18-软件安装包/LanDrive/LanDrive-Client-Setup.exe"
@@ -398,6 +399,11 @@ func TestRenamePendingAtomicRfpartUpload(t *testing.T) {
 		TotalBytes:  int64(len(payload)),
 		ModTime:     time.Now(),
 		UploadFn: func(ctx context.Context, relPath, stagePath string, onProgress func(int64)) error {
+			select {
+			case <-releaseUpload:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 			uploadedTarget <- relPath
 			onProgress(int64(len(payload)))
 			return nil
@@ -423,6 +429,7 @@ func TestRenamePendingAtomicRfpartUpload(t *testing.T) {
 	if pend, ok := mgr.LookupPending("drv-ld", finalRel); !ok || pend.Size != int64(len(payload)) || pend.Name != "LanDrive-Client-Setup.exe" {
 		t.Fatalf("expected final overlay to reflect renamed file, got ok=%v pend=%+v", ok, pend)
 	}
+	close(releaseUpload)
 
 	select {
 	case got := <-uploadedTarget:
