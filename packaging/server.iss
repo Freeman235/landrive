@@ -88,13 +88,16 @@ end;
 
 function GenerateRandomPassword(Len: Integer): String;
 var
-  I: Integer;
-  Chars: String;
+  Seed: String;
 begin
-  Chars := 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
-  Result := '';
-  for I := 1 to Len do
-    Result := Result + Chars[Random(Length(Chars)) + 1];
+  Seed := GetSHA256OfString(
+    GetDateTimeString('yyyymmddhhnnss', '-', ':') + ':' +
+    IntToStr(Random(2147483647)) + ':' +
+    IntToStr(Random(2147483647)) + ':' +
+    ExpandConstant('{tmp}') + ':' +
+    GetComputerNameString()
+  );
+  Result := Copy(Seed, 1, Len);
 end;
 
 procedure WriteServerConfig(CfgPath, DbUrl: String);
@@ -137,7 +140,6 @@ begin
     RandomPwd := '';
     if not FileExists(PgData + '\PG_VERSION') then
     begin
-      Randomize;
       RandomPwd := GenerateRandomPassword(24);
       PwFile := ExpandConstant('{tmp}\ld_pg_pw.txt');
       SaveStringToFile(PwFile, RandomPwd, False);
