@@ -94,8 +94,8 @@ func TestBuildElevatedAutoStartTaskXML(t *testing.T) {
 		"<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
 		"<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
 		"<Arguments>--minimized --no-deelevate</Arguments>",
-		"<Command>C:\Program Files\LanDrive\landrive-client.exe</Command>",
-		"<UserId>PC\Alice</UserId>",
+		`<Command>C:\Program Files\LanDrive\landrive-client.exe</Command>`,
+		`<UserId>PC\Alice</UserId>`,
 	}
 	for _, want := range checks {
 		if !strings.Contains(xml, want) {
