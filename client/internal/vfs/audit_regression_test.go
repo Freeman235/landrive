@@ -5,6 +5,8 @@ package vfs
 import (
 	"bytes"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -224,5 +226,37 @@ func TestMountPoints2SubKeyFormatting(t *testing.T) {
 	}
 	if got := mountPoints2SubKey(""); got != "" {
 		t.Fatalf("expected empty subkey for empty prefix, got %q", got)
+	}
+}
+
+func TestSyncDLLFileIdempotentAndReplace(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.dll")
+	dst := filepath.Join(dir, "dst.dll")
+
+	if err := os.WriteFile(src, []byte("winfsp-v1-payload"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncDLLFile(src, dst); err != nil {
+		t.Fatalf("initial syncDLLFile failed: %v", err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil || string(got) != "winfsp-v1-payload" {
+		t.Fatalf("unexpected dst content: %q err=%v", string(got), err)
+	}
+	// Second sync with identical content should be an idempotent no-op.
+	if err := syncDLLFile(src, dst); err != nil {
+		t.Fatalf("idempotent syncDLLFile failed: %v", err)
+	}
+	// Update src and verify dst is replaced cleanly.
+	if err := os.WriteFile(src, []byte("winfsp-v2-updated"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncDLLFile(src, dst); err != nil {
+		t.Fatalf("replace syncDLLFile failed: %v", err)
+	}
+	got2, err := os.ReadFile(dst)
+	if err != nil || string(got2) != "winfsp-v2-updated" {
+		t.Fatalf("unexpected updated dst content: %q err=%v", string(got2), err)
 	}
 }

@@ -3,6 +3,7 @@
 package vfs
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
@@ -25,6 +26,7 @@ var (
 	procGetLogicalDrives      = modKernel32VFS.NewProc("GetLogicalDrives")
 	procSHChangeNotify        = modShell32VFS.NewProc("SHChangeNotify")
 	procSHGetSpecialFolderLoc = modShell32VFS.NewProc("SHGetSpecialFolderLocation")
+	procShellExecuteExW       = modShell32VFS.NewProc("ShellExecuteExW")
 	procCoTaskMemFree         = modOle32VFS.NewProc("CoTaskMemFree")
 	procSendMessageTimeoutW   = modUser32VFS.NewProc("SendMessageTimeoutW")
 	procGetShellWindow        = modUser32VFS.NewProc("GetShellWindow")
@@ -60,13 +62,185 @@ type devBroadcastVolume struct {
 
 // WinFspStatus reports driver installation, service state, and elevation diagnostics.
 type WinFspStatus struct {
-	Installed     bool   `json:"installed"`
-	DLLPath       string `json:"dll_path"`
-	ServiceState  string `json:"service_state"`
-	DriverState   string `json:"driver_state"`
-	IsElevated    bool   `json:"is_elevated"`
-	Ready         bool   `json:"ready"`
-	DiagnosticMsg string `json:"diagnostic_msg"`
+	Installed          bool   `json:"installed"`
+	DLLPath            string `json:"dll_path"`
+	ServiceState       string `json:"service_state"`
+	DriverState        string `json:"driver_state"`
+	IsElevated         bool   `json:"is_elevated"`
+	WoW64ProviderReady bool   `json:"wow64_provider_ready"`
+	Ready              bool   `json:"ready"`
+	DiagnosticMsg      string `json:"diagnostic_msg"`
+}
+
+const (
+	winfspNPRegPath          = `SYSTEM\CurrentControlSet\Services\WinFsp.Np\NetworkProvider`
+	winfspWoW64ProviderValue = `%SystemRoot%\System32\winfsp-np.dll`
+)
+
+// FindWinFspActiveBinDir prefers the active WinFsp SxS bin folder (containing both winfsp-x64.dll and winfsp-x86.dll),
+// falling back to InstallDir\bin.
+func FindWinFspActiveBinDir() string {
+	regPaths := []string{`SOFTWARE\WOW6432Node\WinFsp`, `SOFTWARE\WinFsp`}
+	for _, rp := range regPaths {
+		if k, err := registry.OpenKey(registry.LOCAL_MACHINE, rp, registry.QUERY_VALUE); err == nil {
+			sxs, _, err2 := k.GetStringValue("SxsDir")
+			k.Close()
+			if err2 == nil && sxs != "" {
+				bin := filepath.Join(sxs, "bin")
+				if _, err3 := os.Stat(filepath.Join(bin, "winfsp-x64.dll")); err3 == nil {
+					if _, err4 := os.Stat(filepath.Join(bin, "winfsp-x86.dll")); err4 == nil {
+						return bin
+					}
+				}
+			}
+		}
+	}
+	return FindWinFspBinDir()
+}
+
+// IsWinFspWoW64ProviderReady reports whether WinFsp.Np\NetworkProvider\ProviderPath uses the WoW64-redirected
+// %SystemRoot%\System32\winfsp-np.dll with matching x64 & x86 DLLs in System32 and SysWOW64 so 32-bit apps
+// (e.g. WeCom, WPS, 32-bit Office) see mounted WinFsp network drives as connected instead of red-X disconnected.
+func IsWinFspWoW64ProviderReady() bool {
+	sysRoot := os.Getenv("SystemRoot")
+	if sysRoot == "" {
+		sysRoot = `C:\Windows`
+	}
+	if _, err := os.Stat(filepath.Join(sysRoot, "System32", "winfsp-np.dll")); err != nil {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(sysRoot, "SysWOW64", "winfsp-np.dll")); err != nil {
+		return false
+	}
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, winfspNPRegPath, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	defer k.Close()
+	val, _, err := k.GetStringValue("ProviderPath")
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(val), winfspWoW64ProviderValue)
+}
+
+func syncDLLFile(src, dst string) error {
+	srcBytes, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	if dstBytes, err := os.ReadFile(dst); err == nil && bytes.Equal(srcBytes, dstBytes) {
+		return nil
+	}
+	if err := os.WriteFile(dst, srcBytes, 0644); err == nil {
+		return nil
+	}
+	// If the existing DLL is loaded by explorer.exe or another process, Windows permits renaming it before replacing.
+	oldPath := dst + ".old"
+	_ = os.Remove(oldPath)
+	if err := os.Rename(dst, oldPath); err != nil {
+		return err
+	}
+	if err := os.WriteFile(dst, srcBytes, 0644); err != nil {
+		_ = os.Rename(oldPath, dst)
+		return err
+	}
+	return nil
+}
+
+// RepairWinFspWoW64Provider copies winfsp-x64.dll -> System32\winfsp-np.dll and winfsp-x86.dll -> SysWOW64\winfsp-np.dll,
+// then sets HKLM\...\WinFsp.Np\NetworkProvider\ProviderPath to %SystemRoot%\System32\winfsp-np.dll (REG_EXPAND_SZ).
+// Must be invoked with Administrator privileges.
+func RepairWinFspWoW64Provider() error {
+	binDir := FindWinFspActiveBinDir()
+	if binDir == "" {
+		return fmt.Errorf("未检测到 WinFsp 安装目录")
+	}
+	srcX64 := filepath.Join(binDir, "winfsp-x64.dll")
+	srcX86 := filepath.Join(binDir, "winfsp-x86.dll")
+	if _, err := os.Stat(srcX64); err != nil {
+		return fmt.Errorf("缺少 winfsp-x64.dll: %w", err)
+	}
+	if _, err := os.Stat(srcX86); err != nil {
+		return fmt.Errorf("缺少 winfsp-x86.dll: %w", err)
+	}
+	sysRoot := os.Getenv("SystemRoot")
+	if sysRoot == "" {
+		sysRoot = `C:\Windows`
+	}
+	dstX64 := filepath.Join(sysRoot, "System32", "winfsp-np.dll")
+	dstX86 := filepath.Join(sysRoot, "SysWOW64", "winfsp-np.dll")
+	if err := syncDLLFile(srcX64, dstX64); err != nil {
+		return fmt.Errorf("写入 System32\\winfsp-np.dll 失败: %w", err)
+	}
+	if err := syncDLLFile(srcX86, dstX86); err != nil {
+		return fmt.Errorf("写入 SysWOW64\\winfsp-np.dll 失败: %w", err)
+	}
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, winfspNPRegPath, registry.SET_VALUE)
+	if err != nil {
+		return fmt.Errorf("打开 WinFsp.Np 注册表项失败: %w", err)
+	}
+	defer k.Close()
+	if err := k.SetExpandStringValue("ProviderPath", winfspWoW64ProviderValue); err != nil {
+		return fmt.Errorf("写入 ProviderPath 失败: %w", err)
+	}
+	return nil
+}
+
+type shellExecuteInfoW struct {
+	cbSize         uint32
+	fMask          uint32
+	hwnd           uintptr
+	lpVerb         *uint16
+	lpFile         *uint16
+	lpParameters   *uint16
+	lpDirectory    *uint16
+	nShow          int32
+	hInstApp       uintptr
+	lpIDList       uintptr
+	lpClass        *uint16
+	hkeyClass      uintptr
+	dwHotKey       uint32
+	hIconOrMonitor uintptr
+	hProcess       windows.Handle
+}
+
+func runElevatedSelf(args string) error {
+	exePath, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	verbPtr, _ := windows.UTF16PtrFromString("runas")
+	filePtr, _ := windows.UTF16PtrFromString(exePath)
+	argsPtr, _ := windows.UTF16PtrFromString(args)
+	dirPtr, _ := windows.UTF16PtrFromString(filepath.Dir(exePath))
+
+	const seeMaskNoCloseProcess = 0x00000040
+	sei := shellExecuteInfoW{
+		cbSize:       uint32(unsafe.Sizeof(shellExecuteInfoW{})),
+		fMask:        seeMaskNoCloseProcess,
+		lpVerb:       verbPtr,
+		lpFile:       filePtr,
+		lpParameters: argsPtr,
+		lpDirectory:  dirPtr,
+		nShow:        0, // SW_HIDE
+	}
+	r, _, callErr := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&sei)))
+	if r == 0 {
+		if callErr == windows.ERROR_CANCELLED {
+			return fmt.Errorf("已取消管理员授权，无法修复 WinFsp 32位网络盘支持")
+		}
+		return fmt.Errorf("请求管理员权限失败: %v", callErr)
+	}
+	if sei.hProcess != 0 {
+		defer windows.CloseHandle(sei.hProcess)
+		_, _ = windows.WaitForSingleObject(sei.hProcess, 20000)
+		var exitCode uint32
+		if err := windows.GetExitCodeProcess(sei.hProcess, &exitCode); err == nil && exitCode != 0 {
+			return fmt.Errorf("提权修复进程返回错误码 %d", exitCode)
+		}
+	}
+	return nil
 }
 
 // FindWinFspBinDir locates the WinFsp bin folder from registry or standard Program Files paths.
@@ -143,13 +317,18 @@ func EnsureWinFspEnv() WinFspStatus {
 	if st.DriverState == "NOT_INSTALLED" && drvName != "WinFsp" {
 		st.DriverState = queryServiceState("WinFsp")
 	}
+	st.WoW64ProviderReady = IsWinFspWoW64ProviderReady()
 
 	if st.Installed {
 		st.Ready = true
 		if st.IsElevated {
 			st.DiagnosticMsg = "当前以管理员权限运行：若普通资源管理器看不到盘符，请以普通用户身份启动客户端"
 		} else if st.ServiceState == "RUNNING" || st.DriverState == "RUNNING" {
-			st.DiagnosticMsg = "WinFsp 驱动已就绪"
+			if st.WoW64ProviderReady {
+				st.DiagnosticMsg = "WinFsp 驱动已就绪（含 32 位软件网络盘支持）"
+			} else {
+				st.DiagnosticMsg = "WinFsp 驱动已就绪（可点击「修复 WinFsp 驱动」启用 32 位软件网络盘兼容）"
+			}
 		} else {
 			st.DiagnosticMsg = "WinFsp 已安装（挂载时将自动激活驱动）"
 		}
@@ -159,8 +338,9 @@ func EnsureWinFspEnv() WinFspStatus {
 	return st
 }
 
-// RepairWinFspService attempts to start WinFsp.Launcher and WinFsp kernel driver services without rebooting.
-func RepairWinFspService() (WinFspStatus, error) {
+// RepairWinFspElevated starts WinFsp driver services and configures the WoW64 dual-arch network provider.
+// Intended to be called in an elevated context (installer or --repair-winfsp helper).
+func RepairWinFspElevated() error {
 	scPath := filepath.Join(os.Getenv("SystemRoot"), "System32", "sc.exe")
 	drvName := findWinFspDriverServiceName()
 	for _, svcName := range []string{drvName, "WinFsp", "WinFsp.Launcher"} {
@@ -168,7 +348,29 @@ func RepairWinFspService() (WinFspStatus, error) {
 		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 		_ = cmd.Run()
 	}
+	return RepairWinFspWoW64Provider()
+}
+
+// RepairWinFspService starts WinFsp services and ensures 32-bit WoW64 network provider compatibility
+// (requesting UAC elevation via --repair-winfsp only when needed).
+func RepairWinFspService() (WinFspStatus, error) {
 	st := EnsureWinFspEnv()
+	if !st.Installed {
+		return st, fmt.Errorf("未检测到 WinFsp 驱动安装目录")
+	}
+	needElevatedFix := !st.WoW64ProviderReady || (st.ServiceState != "RUNNING" && st.DriverState != "RUNNING")
+	if needElevatedFix {
+		if IsProcessElevated() {
+			if err := RepairWinFspElevated(); err != nil {
+				return EnsureWinFspEnv(), err
+			}
+		} else {
+			if err := runElevatedSelf("--repair-winfsp"); err != nil {
+				return EnsureWinFspEnv(), err
+			}
+		}
+	}
+	st = EnsureWinFspEnv()
 	if !st.Installed {
 		return st, fmt.Errorf("未检测到 WinFsp 驱动安装目录")
 	}

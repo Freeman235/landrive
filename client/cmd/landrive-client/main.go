@@ -19,10 +19,17 @@ func main() {
 	minimized := flag.Bool("minimized", false, "start silently in system tray")
 	cliMode := flag.Bool("cli", false, "run headless CLI mode without GUI/tray")
 	unmountOnly := flag.Bool("unmount-exit", false, "helper flag for installer clean exit")
+	repairWinFsp := flag.Bool("repair-winfsp", false, "elevated helper to repair WinFsp service & WoW64 network provider")
 	noDeelevate := flag.Bool("no-deelevate", false, "do not automatically drop UAC elevation")
 	flag.Parse()
 
 	if *unmountOnly {
+		return
+	}
+	if *repairWinFsp {
+		if err := vfs.RepairWinFspElevated(); err != nil {
+			os.Exit(1)
+		}
 		return
 	}
 

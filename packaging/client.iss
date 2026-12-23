@@ -2,7 +2,7 @@
 ; Go 1.20 binary + signed winfsp.msi + immediate WinFsp service activation (mount without reboot)
 
 #define MyAppName "LanDrive Client"
-#define MyAppVersion "2.0.15"
+#define MyAppVersion "2.0.16"
 #define MyAppPublisher "LanDrive Project"
 #define MyAppExeName "landrive-client.exe"
 
@@ -72,6 +72,63 @@ begin
   Exec(ExpandConstant('{sys}\sc.exe'), 'start WinFsp.Launcher', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
 end;
 
+procedure SafeCopySystemDLL(SrcPath, DstPath: String);
+var
+  OldPath: String;
+begin
+  if not FileExists(SrcPath) then
+    Exit;
+  if FileCopy(SrcPath, DstPath, False) then
+    Exit;
+  OldPath := DstPath + '.old';
+  DeleteFile(OldPath);
+  if RenameFile(DstPath, OldPath) then
+  begin
+    if not FileCopy(SrcPath, DstPath, False) then
+      RenameFile(OldPath, DstPath);
+  end;
+end;
+
+procedure ConfigureWinFspWoW64Provider();
+var
+  RootDir, BinDir, SrcX64, SrcX86: String;
+begin
+  { Fix 32-bit (WoW64) apps showing WinFsp network drives as red-X "Disconnected Network Drive" }
+  BinDir := '';
+  if RegQueryStringValue(HKLM, 'SOFTWARE\WOW6432Node\WinFsp', 'SxsDir', RootDir) and (RootDir <> '') then
+    BinDir := RemoveBackslashUnlessRoot(RootDir) + '\bin'
+  else if RegQueryStringValue(HKLM, 'SOFTWARE\WinFsp', 'SxsDir', RootDir) and (RootDir <> '') then
+    BinDir := RemoveBackslashUnlessRoot(RootDir) + '\bin'
+  else if RegQueryStringValue(HKLM, 'SOFTWARE\WOW6432Node\WinFsp', 'InstallDir', RootDir) and (RootDir <> '') then
+    BinDir := RemoveBackslashUnlessRoot(RootDir) + '\bin'
+  else if RegQueryStringValue(HKLM, 'SOFTWARE\WinFsp', 'InstallDir', RootDir) and (RootDir <> '') then
+    BinDir := RemoveBackslashUnlessRoot(RootDir) + '\bin'
+  else if FileExists(ExpandConstant('{pf32}\WinFsp\bin\winfsp-x64.dll')) then
+    BinDir := ExpandConstant('{pf32}\WinFsp\bin')
+  else if FileExists(ExpandConstant('{pf64}\WinFsp\bin\winfsp-x64.dll')) then
+    BinDir := ExpandConstant('{pf64}\WinFsp\bin');
+
+  if BinDir = '' then
+    Exit;
+
+  SrcX64 := BinDir + '\winfsp-x64.dll';
+  SrcX86 := BinDir + '\winfsp-x86.dll';
+  if (not FileExists(SrcX64)) or (not FileExists(SrcX86)) then
+    Exit;
+
+  SafeCopySystemDLL(SrcX64, ExpandConstant('{sys}\winfsp-np.dll'));
+  SafeCopySystemDLL(SrcX86, ExpandConstant('{syswow64}\winfsp-np.dll'));
+  if FileExists(ExpandConstant('{sys}\winfsp-np.dll')) and FileExists(ExpandConstant('{syswow64}\winfsp-np.dll')) then
+  begin
+    RegWriteExpandStringValue(
+      HKLM,
+      'SYSTEM\CurrentControlSet\Services\WinFsp.Np\NetworkProvider',
+      'ProviderPath',
+      '%SystemRoot%\System32\winfsp-np.dll'
+    );
+  end;
+end;
+
 procedure StopRunningClient();
 var
   ResultCode: Integer;
@@ -104,6 +161,7 @@ begin
       Sleep(800);
     end;
     ActivateWinFspServices();
+    ConfigureWinFspWoW64Provider();
   end;
 end;
 
