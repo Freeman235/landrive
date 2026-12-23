@@ -2,7 +2,7 @@
 ; Go 1.20 binary + signed winfsp.msi + immediate WinFsp service activation (mount without reboot)
 
 #define MyAppName "LanDrive Client"
-#define MyAppVersion "2.1.0"
+#define MyAppVersion "2.1.1"
 #define MyAppPublisher "LanDrive Project"
 #define MyAppExeName "landrive-client.exe"
 
@@ -188,7 +188,7 @@ begin
     'failure LanDrive-Client reset= 86400 actions= restart/5000/restart/10000/restart/30000',
     '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\net.exe'), 'start LanDrive-Client', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
-  Sleep(500);
+  Sleep(1500);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

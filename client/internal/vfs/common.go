@@ -173,18 +173,26 @@ func mountFuseHostOnce(fsImpl MountableFS, driveLetter, mountTarget, safeVol, vo
 	host.SetCapCaseInsensitive(true)
 
 	mountErrCh := make(chan error, 1)
-	var initializedMu sync.Mutex
-	initialized := false
+	mountDoneCh := make(chan struct{})
+	var mountOKMu sync.Mutex
+	mountReturnedOK := false
+	var handoffMu sync.Mutex
+	handedOff := false
 	go func() {
 		ok := host.Mount(mountTarget, mountOpts)
-		initializedMu.Lock()
-		wasInit := initialized
-		initializedMu.Unlock()
-		if !wasInit {
+		mountOKMu.Lock()
+		mountReturnedOK = ok
+		mountOKMu.Unlock()
+		close(mountDoneCh)
+
+		handoffMu.Lock()
+		isHandedOff := handedOff
+		handoffMu.Unlock()
+		if !isHandedOff {
 			if !ok {
 				mountErrCh <- fmt.Errorf("WinFsp 挂载盘符 %s 失败（请检查 WinFsp 服务状态或盘符是否冲突）", driveLetter)
 			} else {
-				mountErrCh <- fmt.Errorf("WinFsp 挂载盘符 %s 提前退出", driveLetter)
+				mountErrCh <- fmt.Errorf("WinFsp 挂载盘符 %s 启动后提前退出", driveLetter)
 			}
 			return
 		}
@@ -197,18 +205,41 @@ func mountFuseHostOnce(fsImpl MountableFS, driveLetter, mountTarget, safeVol, vo
 	case mErr := <-mountErrCh:
 		return nil, true, mErr
 	case <-fsImpl.ReadyChan():
-		initializedMu.Lock()
-		initialized = true
-		initializedMu.Unlock()
-		// Wait until the kernel DosDevice symlink is genuinely reachable before broadcasting to Explorer.
+		// Wait until the kernel DosDevice symlink is genuinely reachable while watching for immediate WinFsp exit.
 		rootPath := driveLetter + `\`
-		deadline := time.Now().Add(3 * time.Second)
+		deadline := time.Now().Add(4 * time.Second)
+		statOK := false
 		for time.Now().Before(deadline) {
+			select {
+			case <-mountDoneCh:
+				mountOKMu.Lock()
+				ok := mountReturnedOK
+				mountOKMu.Unlock()
+				if !ok {
+					return nil, true, fmt.Errorf("WinFsp 挂载盘符 %s 启动后立即失败退出（请检查 WinFsp 服务与事件日志）", driveLetter)
+				}
+				return nil, true, fmt.Errorf("WinFsp 挂载盘符 %s 启动后提前退出", driveLetter)
+			default:
+			}
 			if _, err := os.Stat(rootPath); err == nil {
+				statOK = true
 				break
 			}
 			time.Sleep(80 * time.Millisecond)
 		}
+		select {
+		case <-mountDoneCh:
+			return nil, true, fmt.Errorf("WinFsp 挂载盘符 %s 启动后异常退出", driveLetter)
+		default:
+		}
+		if !statOK && !IsDriveLetterInUse(driveLetter) {
+			_ = host.Unmount()
+			return nil, true, fmt.Errorf("WinFsp 盘符 %s 未成功注册至系统卷表", driveLetter)
+		}
+		handoffMu.Lock()
+		handedOff = true
+		handoffMu.Unlock()
+
 		if strings.TrimSpace(volumePrefix) != "" {
 			SetNetworkDriveFriendlyLabel(volumePrefix, safeVol)
 		}

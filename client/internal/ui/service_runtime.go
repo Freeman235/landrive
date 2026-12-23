@@ -313,19 +313,115 @@ func (rt *clientServiceRuntime) stop() {
 	})
 }
 
-type clientWinService struct {
+// RunDaemonWorker runs the actual SYSTEM WinFsp mount daemon in a dedicated child process spawned by
+// RunServiceSupervisor. Running in a child process that NEVER calls StartServiceCtrlDispatcherW avoids
+// WinFsp-FUSE's FspServiceLoop conflict (Status=0xC000010E) while retaining the full NT AUTHORITY\SYSTEM
+// token so Mount Manager (\\.\X:) local drives and \GLOBAL?? network drives stay globally visible.
+func RunDaemonWorker(cfgPath string) error {
+	rt, err := startClientServiceRuntime(cfgPath)
+	if err != nil {
+		return err
+	}
+	stopCh := make(chan struct{})
+	var once sync.Once
+	triggerStop := func() {
+		once.Do(func() { close(stopCh) })
+	}
+	rt.console.SetExitHandler(triggerStop)
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	select {
+	case <-stopCh:
+	case <-sigCh:
+	}
+	rt.stop()
+	return nil
+}
+
+type clientSupervisorService struct {
 	cfgPath string
 }
 
-func (ws *clientWinService) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
+func (ws *clientSupervisorService) startChild() (*exec.Cmd, error) {
+	exePath, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	args := []string{"--daemon"}
+	if strings.TrimSpace(ws.cfgPath) != "" {
+		args = append(args, "-config", ws.cfgPath)
+	}
+	cmd := exec.Command(exePath, args...)
+	cmd.Dir = filepath.Dir(exePath)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: 0x08000000, // CREATE_NO_WINDOW
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return cmd, nil
+}
+
+func stopDaemonGracefully(cmd *exec.Cmd, waitDone <-chan error) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	if info, err := ReadServiceRuntime(); err == nil && info.Addr != "" && info.Token != "" {
+		_ = svcPostJSON(info, "/api/system/shutdown", nil)
+	}
+	select {
+	case <-waitDone:
+	case <-time.After(8 * time.Second):
+		_ = cmd.Process.Kill()
+		select {
+		case <-waitDone:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	removeServiceRuntimeFile()
+}
+
+func (ws *clientSupervisorService) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
 	const cmdsAccepted = svc.AcceptStop | svc.AcceptShutdown
 	changes <- svc.Status{State: svc.StartPending}
 
-	rt, err := startClientServiceRuntime(ws.cfgPath)
-	if err != nil {
-		log.Printf("[FATAL] LanDrive-Client service failed to start: %v", err)
-		return false, 1
-	}
+	stopSupervisorCh := make(chan struct{})
+	supervisorDoneCh := make(chan struct{})
+
+	go func() {
+		defer close(supervisorDoneCh)
+		for {
+			cmd, err := ws.startChild()
+			if err != nil {
+				select {
+				case <-stopSupervisorCh:
+					return
+				case <-time.After(3 * time.Second):
+					continue
+				}
+			}
+			waitDone := make(chan error, 1)
+			go func(c *exec.Cmd) {
+				waitDone <- c.Wait()
+			}(cmd)
+
+			select {
+			case <-stopSupervisorCh:
+				stopDaemonGracefully(cmd, waitDone)
+				return
+			case <-waitDone:
+				// Child daemon exited unexpectedly; respawn cleanly unless service is stopping.
+				select {
+				case <-stopSupervisorCh:
+					return
+				case <-time.After(3 * time.Second):
+				}
+			}
+		}
+	}()
+
 	changes <- svc.Status{State: svc.Running, Accepts: cmdsAccepted}
 
 	for c := range r {
@@ -334,29 +430,24 @@ func (ws *clientWinService) Execute(_ []string, r <-chan svc.ChangeRequest, chan
 			changes <- c.CurrentStatus
 		case svc.Stop, svc.Shutdown:
 			changes <- svc.Status{State: svc.StopPending}
-			rt.stop()
+			close(stopSupervisorCh)
+			<-supervisorDoneCh
 			return false, 0
 		}
 	}
-	rt.stop()
+	close(stopSupervisorCh)
+	<-supervisorDoneCh
 	return false, 0
 }
 
-// RunServiceDaemon runs the LanDrive-Client backend as a Windows SYSTEM service (or foreground if invoked interactively).
-func RunServiceDaemon(cfgPath string) error {
+// RunServiceSupervisor runs as the thin Windows SCM service host ("LanDrive-Client") under LocalSystem
+// and supervises the child --daemon worker so WinFsp-FUSE never collides with StartServiceCtrlDispatcherW.
+func RunServiceSupervisor(cfgPath string) error {
 	isSvc, err := svc.IsWindowsService()
 	if err == nil && isSvc {
-		return svc.Run(vfs.ClientServiceName, &clientWinService{cfgPath: cfgPath})
+		return svc.Run(vfs.ClientServiceName, &clientSupervisorService{cfgPath: cfgPath})
 	}
-	rt, err := startClientServiceRuntime(cfgPath)
-	if err != nil {
-		return err
-	}
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	<-sigCh
-	rt.stop()
-	return nil
+	return RunDaemonWorker(cfgPath)
 }
 
 // ---------- Desktop Tray Companion (Normal Non-Elevated User Session) ----------
@@ -463,7 +554,16 @@ func RunTrayCompanion(initialRT ServiceRuntimeInfo, startMinimized bool) {
 		rtMu.Unlock()
 	}
 
-	tryMigrateLegacyUserConfig(initialRT)
+	var migratedOnce sync.Once
+	runMigrationIfReady := func(rt ServiceRuntimeInfo) {
+		if rt.Addr == "" || rt.Token == "" {
+			return
+		}
+		migratedOnce.Do(func() {
+			tryMigrateLegacyUserConfig(rt)
+		})
+	}
+	runMigrationIfReady(initialRT)
 
 	applyHKCUFriendlyLabels := func(drives []vfs.DriveRuntimeView) {
 		labelMu.Lock()
@@ -503,22 +603,28 @@ func RunTrayCompanion(initialRT ServiceRuntimeInfo, startMinimized bool) {
 		}
 	}
 
-	if initDrives, autoStart, minTray, ok := svcGetBootstrap(initialRT); ok {
-		optsMu.Lock()
-		minTrayFlag = minTray
-		optsMu.Unlock()
-		_ = config.SyncTrayAutoStart(autoStart)
-		applyHKCUFriendlyLabels(initDrives)
-		conn := 0
-		for _, d := range initDrives {
-			if d.Connected {
-				conn++
+	initURL := ""
+	if initialRT.Addr != "" && initialRT.Token != "" {
+		initURL = initialRT.BaseURL()
+	}
+	if initialRT.Addr != "" {
+		if initDrives, autoStart, minTray, ok := svcGetBootstrap(initialRT); ok {
+			optsMu.Lock()
+			minTrayFlag = minTray
+			optsMu.Unlock()
+			_ = config.SyncTrayAutoStart(autoStart)
+			applyHKCUFriendlyLabels(initDrives)
+			conn := 0
+			for _, d := range initDrives {
+				if d.Connected {
+					conn++
+				}
 			}
+			updateTipFromCounts(conn, len(initDrives), 0)
 		}
-		updateTipFromCounts(conn, len(initDrives), 0)
 	}
 
-	win := NewAppWindow(initialRT.BaseURL())
+	win := NewAppWindow(initURL)
 
 	// Persistent WS event subscriber to relay Session-0 balloons, desktop shell opens, TOFU dialogs, and HKCU drive labels.
 	go func() {
@@ -534,16 +640,20 @@ func RunTrayCompanion(initialRT ServiceRuntimeInfo, startMinimized bool) {
 			if !CheckServiceHealth(rt) {
 				if fresh, err := ReadServiceRuntime(); err == nil && CheckServiceHealth(fresh) {
 					setRT(fresh)
+					win.SetURL(fresh.BaseURL())
+					runMigrationIfReady(fresh)
 					rt = fresh
 				} else {
 					select {
 					case <-stopWSCh:
 						return
-					case <-time.After(2 * time.Second):
+					case <-time.After(1500 * time.Millisecond):
 						continue
 					}
 				}
 			}
+			win.SetURL(rt.BaseURL())
+			runMigrationIfReady(rt)
 			wsURL := fmt.Sprintf("ws://%s/ws/events?token=%s", rt.Addr, rt.Token)
 			conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
 			if err != nil {
@@ -827,7 +937,11 @@ func RunTrayCompanion(initialRT ServiceRuntimeInfo, startMinimized bool) {
 			case cmdTrayDisconnectAll:
 				go func(rt ServiceRuntimeInfo) { _ = svcPostJSON(rt, "/api/drives/disconnect-all", nil) }(getRT())
 			case cmdTrayOpenBrowser:
-				OpenShellTarget(getRT().BaseURL())
+				if rt := getRT(); rt.Addr != "" && rt.Token != "" {
+					OpenShellTarget(rt.BaseURL())
+				} else {
+					ShowInfoBox("LanDrive 后台服务正在启动", "请数秒后重试打开控制台。", false)
+				}
 			case cmdTrayQuit:
 				go shutdownTray(hwnd)
 			}

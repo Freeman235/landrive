@@ -811,7 +811,7 @@
             <div class="proto-badge proto-landrive" style="width:56px;height:56px;border-radius:14px;font-size:15px;">LD</div>
             <div>
               <h2 style="font-size:18px;margin-bottom:2px;">LanDrive 多协议安全网络磁盘客户端</h2>
-              <div style="color:#6b7280;font-size:13px;">版本 v2.1.0 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
+              <div style="color:#6b7280;font-size:13px;">版本 v2.1.1 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
             </div>
           </div>
           <div style="font-size:13px;line-height:1.85;color:#374151;">
@@ -2112,7 +2112,7 @@ function renderUpdateSection() {
   badge.className = 'tag ' + b[1];
 
   const lines = [];
-  lines.push(`<div><strong>当前版本：</strong>v${esc(u.current_version || '2.1.0')} &nbsp;|&nbsp; <strong>GitHub 最新：</strong>${u.latest_version ? 'v' + esc(u.latest_version) : '-'} &nbsp;|&nbsp; <strong>上次检查：</strong>${esc(u.last_checked_at || '尚未检查')}</div>`);
+  lines.push(`<div><strong>当前版本：</strong>v${esc(u.current_version || '2.1.1')} &nbsp;|&nbsp; <strong>GitHub 最新：</strong>${u.latest_version ? 'v' + esc(u.latest_version) : '-'} &nbsp;|&nbsp; <strong>上次检查：</strong>${esc(u.last_checked_at || '尚未检查')}</div>`);
   if (u.has_update) {
     const verInfo = u.verified ? '<span class="tag tag-green">SHA-256 校验通过</span>' : '';
     lines.push(`<div><strong>更新包：</strong>${esc(u.asset_name || 'LanDrive-Client-Setup.exe')} (${u.asset_size ? fmtBytes(u.asset_size) : '-'}) ${verInfo}</div>`);

@@ -169,6 +169,7 @@ func NewWebConsole(cfg *config.ClientConfig, mgr *vfs.DriveManager, uploader *up
 	mux.HandleFunc("/api/app/restart-mode", wc.auth(wc.handleRestartMode))
 	mux.HandleFunc("/api/tofu/respond", wc.auth(wc.handleTOFURespond))
 	mux.HandleFunc("/api/system/migrate-legacy", wc.auth(wc.handleMigrateLegacy))
+	mux.HandleFunc("/api/system/shutdown", wc.auth(wc.handleSystemShutdown))
 	mux.HandleFunc("/api/update", wc.auth(wc.handleUpdate))
 	mux.HandleFunc("/api/update/check", wc.auth(wc.handleUpdateCheck))
 	mux.HandleFunc("/api/update/download", wc.auth(wc.handleUpdateDownload))
@@ -388,6 +389,23 @@ func (wc *WebConsole) handleTOFURespond(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true})
+}
+
+func (wc *WebConsole) handleSystemShutdown(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+		return
+	}
+	if !wc.serviceMode {
+		writeJSONResp(w, http.StatusForbidden, map[string]interface{}{"error": "shutdown endpoint only available in service daemon mode"})
+		return
+	}
+	applog.Info("SYSTEM", "", "收到系统服务停止指令，正在安全卸载全部虚拟磁盘并退出...")
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true})
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		wc.triggerExit()
+	}()
 }
 
 func (wc *WebConsole) handleMigrateLegacy(w http.ResponseWriter, r *http.Request) {

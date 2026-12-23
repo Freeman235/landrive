@@ -71,6 +71,13 @@ func NewAppWindow(url string) *AppWindow {
 	return &AppWindow{url: url}
 }
 
+// SetURL updates the target URL used when opening the window (for example after the background service restarts).
+func (aw *AppWindow) SetURL(u string) {
+	aw.mu.Lock()
+	aw.url = u
+	aw.mu.Unlock()
+}
+
 // Show brings an existing WebView2 window to foreground or creates a new one; falls back to default browser if WebView2 is absent (e.g. Win7).
 func (aw *AppWindow) Show() {
 	aw.mu.Lock()
@@ -90,8 +97,13 @@ func (aw *AppWindow) Show() {
 		aw.mu.Unlock()
 		return
 	}
-	aw.open = true
 	targetURL := aw.url
+	if targetURL == "" {
+		aw.mu.Unlock()
+		ShowInfoBox("LanDrive 后台服务正在启动", "LanDrive 后台挂载服务仍在初始化中，请数秒后再次双击托盘图标打开控制台。", false)
+		return
+	}
+	aw.open = true
 	aw.mu.Unlock()
 
 	go aw.runWebViewOrFallback(targetURL)
