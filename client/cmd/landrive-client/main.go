@@ -19,6 +19,8 @@ func main() {
 	cfgPath := flag.String("config", "", "path to client.yaml")
 	minimized := flag.Bool("minimized", false, "start silently in system tray")
 	cliMode := flag.Bool("cli", false, "run headless CLI mode without GUI/tray")
+	serviceMode := flag.Bool("service", false, "run as LanDrive-Client Windows SYSTEM background mount service")
+	startService := flag.Bool("start-service", false, "elevated helper to start LanDrive-Client Windows service")
 	unmountOnly := flag.Bool("unmount-exit", false, "helper flag for installer clean exit")
 	repairWinFsp := flag.Bool("repair-winfsp", false, "elevated helper to repair WinFsp service & WoW64 network provider")
 	noDeelevate := flag.Bool("no-deelevate", false, "do not automatically drop UAC elevation")
@@ -29,6 +31,18 @@ func main() {
 	flag.Parse()
 
 	if *unmountOnly {
+		return
+	}
+	if *serviceMode {
+		if err := ui.RunServiceDaemon(*cfgPath); err != nil {
+			log.Fatalf("[FATAL] service daemon failed: %v", err)
+		}
+		return
+	}
+	if *startService {
+		if err := vfs.StartClientServiceDirect(); err != nil {
+			os.Exit(1)
+		}
 		return
 	}
 	if *mirrorDrive != "" {
@@ -50,13 +64,16 @@ func main() {
 		return
 	}
 
-	// CRITICAL FIX for "mounted drive invisible in File Explorer until reboot":
-	// When launched elevated (e.g. right after an Admin installer), hand off to a non-elevated desktop shell token
-	// UNLESS the user explicitly opted into elevated Mount Manager mode (prefer_elevated=true) or passed --no-deelevate.
+	// When launched elevated (e.g. right after an Admin installer), hand off to a non-elevated desktop shell token.
+	// If LanDrive-Client SYSTEM service is installed, the desktop tray ALWAYS stays non-elevated.
+	svcState := vfs.ClientServiceState()
+	hasClientService := svcState != "NOT_INSTALLED" && svcState != "UNKNOWN"
 	if !*cliMode && !*noDeelevate && vfs.IsProcessElevated() {
 		preferElev := false
-		if preCfg, err := config.Load(*cfgPath); err == nil {
-			preferElev = preCfg.GetPreferElevated()
+		if !hasClientService {
+			if preCfg, err := config.Load(*cfgPath); err == nil {
+				preferElev = preCfg.GetPreferElevated()
+			}
 		}
 		if !preferElev && vfs.TryRelaunchNonElevated(os.Args[1:]...) {
 			return
@@ -76,6 +93,20 @@ func main() {
 			return
 		}
 		defer releaseSingle()
+	}
+
+	// Service Companion Mode: when LanDrive-Client Windows SYSTEM service is installed, attach our standard-user
+	// tray & WebView2 UI directly to the background service instead of mounting drives inside the desktop session.
+	if !*cliMode && hasClientService {
+		if svcState == "STOPPED" {
+			_ = vfs.StartClientServiceElevated()
+		}
+		if rt, ok := ui.WaitForServiceRuntime(12 * time.Second); ok {
+			ui.RunTrayCompanion(rt, *minimized)
+			return
+		}
+		ui.ShowInfoBox("LanDrive 后台服务未就绪", "检测到已安装 LanDrive-Client 系统服务，但未能在 12 秒内连接。\r\n请在 Windows 服务管理器中检查「LanDrive Virtual Drive Service」状态或重新运行安装包修复。", true)
+		return
 	}
 
 	cfg, err := config.Load(*cfgPath)

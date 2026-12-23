@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	CurrentVersion = "2.0.19"
+	CurrentVersion = "2.1.0"
 	DefaultRepo    = "Freeman235/landrive"
 
 	ModeAuto  = "auto"  // Automatically check and download new updates (SHA-256 verified)

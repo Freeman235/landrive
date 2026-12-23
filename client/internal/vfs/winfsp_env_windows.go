@@ -80,16 +80,71 @@ type WinFspStatus struct {
 	ServiceState       string `json:"service_state"`
 	DriverState        string `json:"driver_state"`
 	IsElevated         bool   `json:"is_elevated"`
+	IsSystemService    bool   `json:"is_system_service"`
+	ServiceMode        bool   `json:"service_mode"`
+	ClientServiceState string `json:"client_service_state"`
 	WoW64ProviderReady bool   `json:"wow64_provider_ready"`
 	Ready              bool   `json:"ready"`
 	DiagnosticMsg      string `json:"diagnostic_msg"`
 }
 
 const (
+	ClientServiceName        = "LanDrive-Client"
 	winfspNPRegPath          = `SYSTEM\CurrentControlSet\Services\WinFsp.Np\NetworkProvider`
 	winfspWoW64ProviderValue = `%SystemRoot%\System32\winfsp-np.dll`
 	uacSystemPolicyRegPath   = `SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`
 )
+
+// IsRunningAsSystem returns true if the current process runs under NT AUTHORITY\SYSTEM (S-1-5-18).
+func IsRunningAsSystem() bool {
+	var token windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &token); err != nil {
+		return false
+	}
+	defer token.Close()
+	tu, err := token.GetTokenUser()
+	if err != nil || tu == nil || tu.User.Sid == nil {
+		return false
+	}
+	sysSid, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+	if err != nil {
+		return false
+	}
+	return windows.EqualSid(tu.User.Sid, sysSid)
+}
+
+// ClientServiceState queries the Windows Service status of LanDrive-Client ("RUNNING", "STOPPED", "NOT_INSTALLED", ...).
+func ClientServiceState() string {
+	return queryServiceState(ClientServiceName)
+}
+
+// StartClientServiceDirect starts LanDrive-Client via sc.exe (requires Administrator privileges).
+func StartClientServiceDirect() error {
+	sysRoot := os.Getenv("SystemRoot")
+	if sysRoot == "" {
+		sysRoot = `C:\Windows`
+	}
+	scPath := filepath.Join(sysRoot, "System32", "sc.exe")
+	cmd := exec.Command(scPath, "start", ClientServiceName)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		st := ClientServiceState()
+		if st == "RUNNING" || st == "START_PENDING" {
+			return nil
+		}
+		return fmt.Errorf("启动服务 %s 失败: %v (%s)", ClientServiceName, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// StartClientServiceElevated requests UAC once to start LanDrive-Client if it is installed but stopped.
+func StartClientServiceElevated() error {
+	if IsProcessElevated() {
+		return StartClientServiceDirect()
+	}
+	return runElevatedSelf("--start-service")
+}
 
 // EnableLinkedConnections sets HKLM\...\Policies\System\EnableLinkedConnections=1 (idempotent)
 // so mapped network drives created in elevated or standard UAC tokens stay shared across tokens after logon.
@@ -320,8 +375,12 @@ func findWinFspDriverServiceName() string {
 
 // EnsureWinFspEnv prepares DLL search path and checks WinFsp driver/service readiness so mounting works immediately without reboot.
 func EnsureWinFspEnv() WinFspStatus {
+	isSys := IsRunningAsSystem()
 	st := WinFspStatus{
-		IsElevated: IsProcessElevated(),
+		IsElevated:         IsProcessElevated(),
+		IsSystemService:    isSys,
+		ServiceMode:        isSys,
+		ClientServiceState: ClientServiceState(),
 	}
 	binDir := FindWinFspBinDir()
 	if binDir != "" {
@@ -346,7 +405,13 @@ func EnsureWinFspEnv() WinFspStatus {
 
 	if st.Installed {
 		st.Ready = true
-		if st.IsElevated {
+		if st.IsSystemService {
+			if st.WoW64ProviderReady {
+				st.DiagnosticMsg = "系统服务模式 (SYSTEM) 已就绪：本地盘 Mount Manager (\\\\.\\X:) 与网络盘均原生全局可见（NTFS + 32 位软件兼容）"
+			} else {
+				st.DiagnosticMsg = "系统服务模式 (SYSTEM) 已就绪：本地盘与网络盘全局可见（可点击「修复 WinFsp 驱动」启用 32 位软件网络盘兼容）"
+			}
+		} else if st.IsElevated {
 			if st.WoW64ProviderReady {
 				st.DiagnosticMsg = "管理员权限已激活：本地磁盘自动通过 Mount Manager (\\\\.\\X:) 全局挂载（支持 NTFS 标识与 IDE/Git 路径解析，含 32 位软件网络盘支持）"
 			} else {

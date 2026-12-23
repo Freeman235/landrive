@@ -2,7 +2,7 @@
 ; Go 1.20 binary + signed winfsp.msi + immediate WinFsp service activation (mount without reboot)
 
 #define MyAppName "LanDrive Client"
-#define MyAppVersion "2.0.19"
+#define MyAppVersion "2.1.0"
 #define MyAppPublisher "LanDrive Project"
 #define MyAppExeName "landrive-client.exe"
 
@@ -133,9 +133,61 @@ procedure StopRunningClient();
 var
   ResultCode: Integer;
 begin
+  { Gracefully stop the LanDrive-Client SYSTEM service first (net stop waits synchronously for clean WinFsp unmount) }
+  Exec(ExpandConstant('{sys}\net.exe'), 'stop LanDrive-Client', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+  Sleep(600);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM landrive-client.exe', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
   Sleep(600);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM landrive-client.exe', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+  Sleep(600);
+end;
+
+procedure InstallAndStartClientService();
+var
+  ResultCode: Integer;
+  DataDir: String;
+  UpdatesDir: String;
+  BinPathArg: String;
+begin
+  DataDir := ExpandConstant('{commonappdata}\LanDriveClient');
+  UpdatesDir := DataDir + '\Updates';
+  ForceDirectories(DataDir);
+  ForceDirectories(UpdatesDir);
+
+  { Secure %ProgramData%\LanDriveClient: SYSTEM & Administrators full inherited control;
+    Authenticated Users get non-inherited Traverse/Read on root (so client.yaml stays locked to SYSTEM/Admins)
+    and inherited Read/Execute on Updates\ so desktop users can run verified update installers. }
+  Exec(ExpandConstant('{sys}\icacls.exe'),
+    '"' + DataDir + '" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-11:(RX)"',
+    '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\icacls.exe'),
+    '"' + UpdatesDir + '" /grant:r "*S-1-5-11:(OI)(CI)(RX)"',
+    '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+
+  { Clean up legacy v2.0.18/v2.0.19 elevated scheduled task now superseded by native SYSTEM service }
+  Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN "LanDriveClientElevated" /F', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+
+  BinPathArg := 'binPath= "\"' + ExpandConstant('{app}\landrive-client.exe') + '\" --service"';
+  Exec(ExpandConstant('{sys}\sc.exe'), 'query LanDrive-Client', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+  if ResultCode <> 0 then
+  begin
+    Exec(ExpandConstant('{sys}\sc.exe'),
+      'create LanDrive-Client ' + BinPathArg + ' start= auto DisplayName= "LanDrive Virtual Drive Service"',
+      '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+  end
+  else
+  begin
+    Exec(ExpandConstant('{sys}\sc.exe'),
+      'config LanDrive-Client ' + BinPathArg + ' start= auto DisplayName= "LanDrive Virtual Drive Service"',
+      '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+  end;
+  Exec(ExpandConstant('{sys}\sc.exe'),
+    'description LanDrive-Client "LanDrive 虚拟磁盘后台挂载服务（SYSTEM 全局挂载本地盘与网络盘，支持 Win7/Win10/Win11）"',
+    '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\sc.exe'),
+    'failure LanDrive-Client reset= 86400 actions= restart/5000/restart/10000/restart/30000',
+    '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\net.exe'), 'start LanDrive-Client', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
   Sleep(500);
 end;
 
@@ -164,6 +216,7 @@ begin
     ConfigureWinFspWoW64Provider();
     { Allow mapped network drives to stay shared between standard and elevated UAC sessions after next logon }
     RegWriteDWordValue(HKLM, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System', 'EnableLinkedConnections', 1);
+    InstallAndStartClientService();
   end;
 end;
 
@@ -174,19 +227,21 @@ begin
   if CurUninstallStep = usUninstall then
   begin
     StopRunningClient();
+    Exec(ExpandConstant('{sys}\sc.exe'), 'delete LanDrive-Client', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'LanDriveClient');
     Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN "LanDriveClientElevated" /F', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
     RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\*\shell\LanDriveInspectLock');
   end
   else if CurUninstallStep = usPostUninstall then
   begin
-    if DirExists(ExpandConstant('{userappdata}\LanDrive')) then
+    if DirExists(ExpandConstant('{userappdata}\LanDrive')) or DirExists(ExpandConstant('{commonappdata}\LanDriveClient')) then
     begin
       if not UninstallSilent() then
       begin
         if MsgBox('是否同时删除保存的磁盘连接配置与受信任服务器指纹？' + #13#10 + '（若计划重新安装或升级，建议选择“否”保留配置）', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
         begin
           DelTree(ExpandConstant('{userappdata}\LanDrive'), True, True, True);
+          DelTree(ExpandConstant('{commonappdata}\LanDriveClient'), True, True, True);
         end;
       end;
     end;

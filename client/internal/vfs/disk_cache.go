@@ -67,6 +67,9 @@ type DiskCache struct {
 }
 
 func DefaultDiskCacheDir() string {
+	if custom := os.Getenv("LANDRIVE_DATA_DIR"); custom != "" {
+		return filepath.Join(custom, "Cache")
+	}
 	base := os.Getenv("LOCALAPPDATA")
 	if base == "" {
 		base = os.TempDir()

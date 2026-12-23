@@ -50,6 +50,25 @@ type WebConsole struct {
 	unsubLog    func()
 	exitMu      sync.RWMutex
 	exitHandler func()
+
+	serviceMode bool
+	tofuMu      sync.Mutex
+	tofuWaiters map[string]chan bool
+}
+
+func (wc *WebConsole) SetServiceMode(enabled bool) {
+	wc.serviceMode = enabled
+}
+
+func (wc *WebConsole) Addr() string {
+	if wc.ln == nil {
+		return ""
+	}
+	return wc.ln.Addr().String()
+}
+
+func (wc *WebConsole) Token() string {
+	return wc.token
 }
 
 func (wc *WebConsole) SetExitHandler(fn func()) {
@@ -98,8 +117,9 @@ func NewWebConsole(cfg *config.ClientConfig, mgr *vfs.DriveManager, uploader *up
 		token:     token,
 		baseURL:   fmt.Sprintf("http://%s/?token=%s", ln.Addr().String(), token),
 		ln:        ln,
-		wsClients: make(map[*wsSub]struct{}),
-		stopCh:    make(chan struct{}),
+		wsClients:   make(map[*wsSub]struct{}),
+		tofuWaiters: make(map[string]chan bool),
+		stopCh:      make(chan struct{}),
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  1024,
 			WriteBufferSize: 8192,
@@ -120,10 +140,13 @@ func NewWebConsole(cfg *config.ClientConfig, mgr *vfs.DriveManager, uploader *up
 	}
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("/api/health", wc.auth(wc.handleHealth))
 	mux.HandleFunc("/api/bootstrap", wc.auth(wc.handleBootstrap))
 	mux.HandleFunc("/api/drives", wc.auth(wc.handleDrives))
 	mux.HandleFunc("/api/drives/connect", wc.auth(wc.handleDriveConnect))
 	mux.HandleFunc("/api/drives/disconnect", wc.auth(wc.handleDriveDisconnect))
+	mux.HandleFunc("/api/drives/connect-all", wc.auth(wc.handleDriveConnectAll))
+	mux.HandleFunc("/api/drives/disconnect-all", wc.auth(wc.handleDriveDisconnectAll))
 	mux.HandleFunc("/api/drives/letter", wc.auth(wc.handleDriveLetter))
 	mux.HandleFunc("/api/drives/rename", wc.auth(wc.handleDriveRename))
 	mux.HandleFunc("/api/drives/move", wc.auth(wc.handleDriveMove))
@@ -144,6 +167,8 @@ func NewWebConsole(cfg *config.ClientConfig, mgr *vfs.DriveManager, uploader *up
 	mux.HandleFunc("/api/cache/clear", wc.auth(wc.handleCacheClear))
 	mux.HandleFunc("/api/winfsp/repair", wc.auth(wc.handleWinFspRepair))
 	mux.HandleFunc("/api/app/restart-mode", wc.auth(wc.handleRestartMode))
+	mux.HandleFunc("/api/tofu/respond", wc.auth(wc.handleTOFURespond))
+	mux.HandleFunc("/api/system/migrate-legacy", wc.auth(wc.handleMigrateLegacy))
 	mux.HandleFunc("/api/update", wc.auth(wc.handleUpdate))
 	mux.HandleFunc("/api/update/check", wc.auth(wc.handleUpdateCheck))
 	mux.HandleFunc("/api/update/download", wc.auth(wc.handleUpdateDownload))
@@ -237,6 +262,161 @@ func (wc *WebConsole) BroadcastUpdate(st updater.Status) {
 	wc.broadcast("update", st)
 }
 
+func (wc *WebConsole) BroadcastBalloon(title, body string) {
+	wc.broadcast("balloon", map[string]string{
+		"title": title,
+		"body":  body,
+	})
+}
+
+func (wc *WebConsole) BroadcastDesktopOpen(targetPath string) {
+	wc.broadcast("desktop_open", map[string]string{
+		"path": targetPath,
+	})
+}
+
+func (wc *WebConsole) BroadcastOptionsChanged(autoStart, minTray bool) {
+	wc.broadcast("options", map[string]interface{}{
+		"auto_start":       autoStart,
+		"minimize_to_tray": minTray,
+	})
+}
+
+func (wc *WebConsole) BroadcastTOFUMismatch(serverAddr, expectedPretty, actualPretty string) {
+	wc.broadcast("tofu_mismatch", map[string]string{
+		"server_addr":     serverAddr,
+		"expected_pretty": expectedPretty,
+		"actual_pretty":   actualPretty,
+	})
+}
+
+// RequestTOFUFromDesktop delegates TOFU fingerprint confirmation to the connected desktop tray companion
+// when running headless in Windows Session 0 (SYSTEM service mode).
+func (wc *WebConsole) RequestTOFUFromDesktop(serverAddr, prettyFP, _ string) bool {
+	var raw [8]byte
+	_, _ = rand.Read(raw[:])
+	reqID := hex.EncodeToString(raw[:])
+	ch := make(chan bool, 1)
+
+	wc.tofuMu.Lock()
+	wc.tofuWaiters[reqID] = ch
+	wc.tofuMu.Unlock()
+	defer func() {
+		wc.tofuMu.Lock()
+		delete(wc.tofuWaiters, reqID)
+		wc.tofuMu.Unlock()
+	}()
+
+	wc.broadcast("tofu_prompt", map[string]string{
+		"id":                 reqID,
+		"server_addr":        serverAddr,
+		"fingerprint_pretty": prettyFP,
+	})
+
+	select {
+	case ok := <-ch:
+		return ok
+	case <-wc.stopCh:
+		return false
+	case <-time.After(60 * time.Second):
+		return false
+	}
+}
+
+func (wc *WebConsole) openDesktopTarget(targetPath string) {
+	if wc.serviceMode {
+		wc.BroadcastDesktopOpen(targetPath)
+		return
+	}
+	OpenShellTarget(targetPath)
+}
+
+func (wc *WebConsole) autoStartModeLabel() string {
+	if wc.serviceMode {
+		return "service"
+	}
+	return config.GetAutoStartMode()
+}
+
+func (wc *WebConsole) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{
+		"ok":           true,
+		"version":      updater.CurrentVersion,
+		"service_mode": wc.serviceMode,
+		"pid":          os.Getpid(),
+	})
+}
+
+func (wc *WebConsole) handleDriveConnectAll(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+		return
+	}
+	go wc.mgr.ConnectAll()
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true})
+}
+
+func (wc *WebConsole) handleDriveDisconnectAll(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+		return
+	}
+	go wc.mgr.DisconnectAll()
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true})
+}
+
+func (wc *WebConsole) handleTOFURespond(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+		return
+	}
+	var body struct {
+		ID       string `json:"id"`
+		Accepted bool   `json:"accepted"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ID == "" {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "invalid body"})
+		return
+	}
+	wc.tofuMu.Lock()
+	ch, ok := wc.tofuWaiters[body.ID]
+	wc.tofuMu.Unlock()
+	if ok {
+		select {
+		case ch <- body.Accepted:
+		default:
+		}
+	}
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true})
+}
+
+func (wc *WebConsole) handleMigrateLegacy(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+		return
+	}
+	var payload config.MigrationPayload
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "invalid migration payload"})
+		return
+	}
+	n, err := wc.cfg.ImportMigrationPayload(&payload)
+	if err != nil {
+		writeJSONResp(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	if n > 0 {
+		wc.mgr.UpdateDiskCacheMB(payload.DiskCacheMB)
+		if wc.upd != nil {
+			wc.upd.SetSettings(payload.UpdateMode, payload.UpdateRepo, "", false, true)
+		}
+		applog.Info("SYSTEM", "", "已自动从旧版用户配置迁移 %d 个磁盘至系统服务配置（机器级 DPAPI 加密）", n)
+		wc.BroadcastDrives()
+		go wc.mgr.ConnectAutoMounts()
+	}
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "imported": n})
+}
+
 func (wc *WebConsole) broadcast(eventType string, data interface{}) {
 	raw, err := json.Marshal(map[string]interface{}{
 		"type": eventType,
@@ -299,7 +479,7 @@ func (wc *WebConsole) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 			"mount_as_network_drive": mountNet,
 			"async_upload_enabled":   asyncUp,
 			"auto_remount_watchdog":  watchdogOn,
-			"auto_start_mode":        config.GetAutoStartMode(),
+			"auto_start_mode":        wc.autoStartModeLabel(),
 		},
 	})
 }
@@ -515,7 +695,7 @@ func (wc *WebConsole) handleDriveOpen(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d := config.NormalizeDriveLetter(body.DriveLetter)
-	OpenShellTarget(d + `\`)
+	wc.openDesktopTarget(d + `\`)
 	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true})
 }
 
@@ -733,7 +913,7 @@ func (wc *WebConsole) handleOptions(w http.ResponseWriter, r *http.Request) {
 			"mount_as_network_drive": mountNet,
 			"async_upload_enabled":   asyncUp,
 			"auto_remount_watchdog":  watchdogOn,
-			"auto_start_mode":        config.GetAutoStartMode(),
+			"auto_start_mode":        wc.autoStartModeLabel(),
 			"cache_stats":            wc.mgr.GetTotalCacheStats(),
 			"disk_cache_stats":       wc.mgr.GetDiskCacheStats(),
 			"winfsp":                 vfs.EnsureWinFspEnv(),
@@ -764,6 +944,7 @@ func (wc *WebConsole) handleOptions(w http.ResponseWriter, r *http.Request) {
 		}
 		wc.mgr.UpdateDiskCacheMB(body.DiskCacheMB)
 		wc.BroadcastDrives()
+		wc.BroadcastOptionsChanged(body.AutoStart, body.MinimizeToTray)
 		modeStr := "网络磁盘"
 		if !body.MountAsNetworkDrive {
 			modeStr = "本地磁盘"
@@ -773,7 +954,7 @@ func (wc *WebConsole) handleOptions(w http.ResponseWriter, r *http.Request) {
 		writeJSONResp(w, http.StatusOK, map[string]interface{}{
 			"ok":               true,
 			"disk_cache_stats": wc.mgr.GetDiskCacheStats(),
-			"auto_start_mode":  config.GetAutoStartMode(),
+			"auto_start_mode":  wc.autoStartModeLabel(),
 		})
 	default:
 		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
@@ -878,7 +1059,7 @@ func (wc *WebConsole) handleUpdateInstall(w http.ResponseWriter, r *http.Request
 		return
 	}
 	applog.Info("UPDATE", "", "正在启动已验证的客户端更新安装程序：%s", p)
-	OpenShellTarget(p)
+	wc.openDesktopTarget(p)
 	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "path": p})
 }
 
@@ -896,7 +1077,7 @@ func (wc *WebConsole) handleUpdateOpenDir(w http.ResponseWriter, r *http.Request
 		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "尚未下载更新包"})
 		return
 	}
-	OpenShellTarget(filepath.Dir(st.DownloadPath))
+	wc.openDesktopTarget(filepath.Dir(st.DownloadPath))
 	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true})
 }
 

@@ -101,6 +101,9 @@ type Manager struct {
 }
 
 func StageDir() string {
+	if custom := os.Getenv("LANDRIVE_DATA_DIR"); custom != "" {
+		return filepath.Join(custom, "UploadStage")
+	}
 	base := os.Getenv("LOCALAPPDATA")
 	if base == "" {
 		base = os.TempDir()

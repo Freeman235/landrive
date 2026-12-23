@@ -27,6 +27,7 @@ type DriveRuntimeView struct {
 	AccessLevel        string    `json:"access_level,omitempty"`
 	FingerprintPretty  string    `json:"fingerprint_pretty,omitempty"`
 	EffectiveMountMode string    `json:"effective_mount_mode"` // "network" | "local"
+	VolumePrefix       string    `json:"volume_prefix,omitempty"`
 	MountMgr           bool      `json:"mount_mgr,omitempty"`
 	WatchdogWaiting    bool      `json:"watchdog_waiting,omitempty"`
 	Space              SpaceInfo `json:"space"`
@@ -187,6 +188,7 @@ func (m *DriveManager) ListViews() []DriveRuntimeView {
 			if e.connected || e.connecting {
 				if e.volumePrefix != "" {
 					v.EffectiveMountMode = "network"
+					v.VolumePrefix = e.volumePrefix
 				} else {
 					v.EffectiveMountMode = "local"
 					v.MountMgr = e.mountMgr
@@ -511,7 +513,9 @@ func (m *DriveManager) Connect(driveID string) error {
 	}
 
 	var mirroredTarget string
-	if volumePrefix != "" && IsProcessElevated() {
+	// Under NT AUTHORITY\SYSTEM, WinFsp network drives land natively in \GLOBAL?? and are visible to all sessions.
+	// Only mirror across UAC tokens when running as an interactive elevated Administrator (non-SYSTEM).
+	if volumePrefix != "" && IsProcessElevated() && !IsRunningAsSystem() {
 		if mt, ok := MirrorDriveToLinkedUserSession(entry.driveLetter, volumePrefix); ok {
 			mirroredTarget = mt
 		}

@@ -25,10 +25,12 @@ import (
 )
 
 const (
-	cryptprotectUIForbidden = 0x1
-	autoRunRegPath          = `Software\Microsoft\Windows\CurrentVersion\Run`
-	autoRunValueName        = "LanDriveClient"
-	autoRunElevatedTaskName = "LanDriveClientElevated"
+	cryptprotectUIForbidden  = 0x1
+	cryptprotectLocalMachine = 0x4
+	machineSecretPrefix      = "m:"
+	autoRunRegPath           = `Software\Microsoft\Windows\CurrentVersion\Run`
+	autoRunValueName         = "LanDriveClient"
+	autoRunElevatedTaskName  = "LanDriveClientElevated"
 
 	ProtoLanDrive = "landrive"
 	ProtoSMB      = "smb"
@@ -96,6 +98,7 @@ type DriveConfig struct {
 type ClientConfig struct {
 	mu                  sync.RWMutex      `yaml:"-"`
 	Path                string            `yaml:"-"`
+	UseMachineDPAPI     bool              `yaml:"-"`
 	Version             int               `yaml:"version,omitempty"`
 	AutoStart           bool              `yaml:"auto_start"`
 	MinimizeToTray      bool              `yaml:"minimize_to_tray"`
@@ -129,6 +132,25 @@ func DefaultConfigPath() string {
 		appData = filepath.Dir(exe)
 	}
 	return filepath.Join(appData, "LanDrive", "client.yaml")
+}
+
+// ServiceDataDir returns the machine-wide data directory used by the LanDrive-Client SYSTEM service.
+func ServiceDataDir() string {
+	pd := strings.TrimSpace(os.Getenv("ProgramData"))
+	if pd == "" {
+		pd = `C:\ProgramData`
+	}
+	return filepath.Join(pd, "LanDriveClient")
+}
+
+// ServiceConfigPath returns %ProgramData%\LanDriveClient\client.yaml.
+func ServiceConfigPath() string {
+	return filepath.Join(ServiceDataDir(), "client.yaml")
+}
+
+// ServiceRuntimePath returns %ProgramData%\LanDriveClient\runtime.json.
+func ServiceRuntimePath() string {
+	return filepath.Join(ServiceDataDir(), "runtime.json")
 }
 
 func NewID() string {
@@ -393,7 +415,7 @@ func (c *ClientConfig) UpsertDrive(in DriveConfig, newPassword string, clearPass
 	if clearPassword {
 		in.EncryptedPassword = ""
 	} else if newPassword != "" {
-		enc, err := EncryptSecret(newPassword)
+		enc, err := c.encryptSecret(newPassword)
 		if err != nil {
 			return nil, err
 		}
@@ -403,7 +425,7 @@ func (c *ClientConfig) UpsertDrive(in DriveConfig, newPassword string, clearPass
 	if clearPassphrase {
 		in.EncryptedPassphrase = ""
 	} else if newPassphrase != "" {
-		enc, err := EncryptSecret(newPassphrase)
+		enc, err := c.encryptSecret(newPassphrase)
 		if err != nil {
 			return nil, err
 		}
@@ -523,8 +545,11 @@ func (c *ClientConfig) UpdateOptions(autoStart, minimizeToTray bool, fileInfoTim
 	c.AsyncUploadEnabled = asyncUpload
 	c.AutoRemountWatchdog = autoRemountWatchdog
 	err := c.saveLocked()
+	useMachine := c.UseMachineDPAPI
 	c.mu.Unlock()
-	_ = SyncAutoStartRegistry(autoStart)
+	if !useMachine {
+		_ = SyncAutoStartRegistry(autoStart)
+	}
 	return err
 }
 
@@ -561,7 +586,7 @@ func (c *ClientConfig) SetUpdateConfig(mode, repo, newToken string, clearToken b
 	if clearToken {
 		c.EncryptedGitHubToken = ""
 	} else if strings.TrimSpace(newToken) != "" {
-		enc, err := EncryptSecret(strings.TrimSpace(newToken))
+		enc, err := c.encryptSecret(strings.TrimSpace(newToken))
 		if err != nil {
 			return err
 		}
@@ -586,22 +611,43 @@ func (c *ClientConfig) SaveTrustedFingerprint(serverAddr, fpHex string) error {
 	return c.saveLocked()
 }
 
+func (c *ClientConfig) encryptSecret(plain string) (string, error) {
+	if c.UseMachineDPAPI {
+		return EncryptSecretMachine(plain)
+	}
+	return EncryptSecret(plain)
+}
+
 func EncryptSecret(plain string) (string, error) {
 	if plain == "" {
 		return "", nil
 	}
-	enc, err := dpapiEncrypt([]byte(plain))
+	enc, err := dpapiEncryptWithFlags([]byte(plain), cryptprotectUIForbidden)
 	if err != nil {
 		return "", err
 	}
 	return base64.StdEncoding.EncodeToString(enc), nil
 }
 
+// EncryptSecretMachine protects a secret with Machine-scope DPAPI (CRYPTPROTECT_LOCAL_MACHINE) so
+// the LanDrive-Client SYSTEM service can decrypt credentials stored in ACL-protected ProgramData.
+func EncryptSecretMachine(plain string) (string, error) {
+	if plain == "" {
+		return "", nil
+	}
+	enc, err := dpapiEncryptWithFlags([]byte(plain), cryptprotectUIForbidden|cryptprotectLocalMachine)
+	if err != nil {
+		return "", err
+	}
+	return machineSecretPrefix + base64.StdEncoding.EncodeToString(enc), nil
+}
+
 func DecryptSecret(encStr string) string {
 	if encStr == "" {
 		return ""
 	}
-	raw, err := base64.StdEncoding.DecodeString(encStr)
+	s := strings.TrimPrefix(encStr, machineSecretPrefix)
+	raw, err := base64.StdEncoding.DecodeString(s)
 	if err != nil {
 		return ""
 	}
@@ -610,6 +656,165 @@ func DecryptSecret(encStr string) string {
 		return ""
 	}
 	return string(dec)
+}
+
+// MigrationDrive holds a drive definition plus plaintext credentials decrypted in the user's desktop session
+// strictly for one-time migration into the local SYSTEM service's machine-DPAPI configuration.
+type MigrationDrive struct {
+	Drive      DriveConfig `json:"drive"`
+	Password   string      `json:"password,omitempty"`
+	Passphrase string      `json:"passphrase,omitempty"`
+}
+
+// MigrationPayload transfers legacy %APPDATA%\LanDrive\client.yaml settings to the SYSTEM service once.
+type MigrationPayload struct {
+	AutoStart           bool              `json:"auto_start"`
+	MinimizeToTray      bool              `json:"minimize_to_tray"`
+	FileInfoTimeoutMs   int               `json:"file_info_timeout_ms"`
+	ReadAheadKB         int               `json:"read_ahead_kb"`
+	CacheSizeMB         int               `json:"cache_size_mb"`
+	DiskCacheMB         int               `json:"disk_cache_mb"`
+	MountAsNetworkDrive bool              `json:"mount_as_network_drive"`
+	AsyncUploadEnabled  bool              `json:"async_upload_enabled"`
+	AutoRemountWatchdog bool              `json:"auto_remount_watchdog"`
+	UpdateMode          string            `json:"update_mode,omitempty"`
+	UpdateRepo          string            `json:"update_repo,omitempty"`
+	TrustedFingerprints map[string]string `json:"trusted_fingerprints,omitempty"`
+	Drives              []MigrationDrive  `json:"drives"`
+}
+
+// ExportMigrationPayload decrypts user-DPAPI credentials from this config for local one-time service migration.
+func (c *ClientConfig) ExportMigrationPayload() *MigrationPayload {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	fps := make(map[string]string, len(c.TrustedFingerprints))
+	for k, v := range c.TrustedFingerprints {
+		fps[k] = v
+	}
+	drives := make([]MigrationDrive, 0, len(c.Drives))
+	for _, d := range c.Drives {
+		cp := *d
+		if len(d.SMBShares) > 0 {
+			cp.SMBShares = append([]SMBShareMount(nil), d.SMBShares...)
+		}
+		pwd := d.GetPassword()
+		pass := d.GetPassphrase()
+		cp.EncryptedPassword = ""
+		cp.EncryptedPassphrase = ""
+		drives = append(drives, MigrationDrive{
+			Drive:      cp,
+			Password:   pwd,
+			Passphrase: pass,
+		})
+	}
+	return &MigrationPayload{
+		AutoStart:           c.AutoStart,
+		MinimizeToTray:      c.MinimizeToTray,
+		FileInfoTimeoutMs:   c.FileInfoTimeoutMs,
+		ReadAheadKB:         c.ReadAheadKB,
+		CacheSizeMB:         c.CacheSizeMB,
+		DiskCacheMB:         c.DiskCacheMB,
+		MountAsNetworkDrive: c.MountAsNetworkDrive,
+		AsyncUploadEnabled:  c.AsyncUploadEnabled,
+		AutoRemountWatchdog: c.AutoRemountWatchdog,
+		UpdateMode:          updater.NormalizeMode(c.UpdateMode),
+		UpdateRepo:          updater.NormalizeRepo(c.UpdateRepo),
+		TrustedFingerprints: fps,
+		Drives:              drives,
+	}
+}
+
+// ImportMigrationPayload imports legacy drives and options if this config currently has no drives.
+func (c *ClientConfig) ImportMigrationPayload(p *MigrationPayload) (int, error) {
+	if p == nil {
+		return 0, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.Drives) > 0 {
+		return 0, nil
+	}
+	c.AutoStart = p.AutoStart
+	c.MinimizeToTray = p.MinimizeToTray
+	if p.FileInfoTimeoutMs >= 0 && p.FileInfoTimeoutMs <= 10000 {
+		c.FileInfoTimeoutMs = p.FileInfoTimeoutMs
+	}
+	if p.ReadAheadKB >= 0 && p.ReadAheadKB <= 2048 {
+		c.ReadAheadKB = p.ReadAheadKB
+	}
+	if p.CacheSizeMB >= 0 && p.CacheSizeMB <= 2048 {
+		c.CacheSizeMB = p.CacheSizeMB
+	}
+	if p.DiskCacheMB >= 0 && p.DiskCacheMB <= 20480 {
+		c.DiskCacheMB = p.DiskCacheMB
+	}
+	c.MountAsNetworkDrive = p.MountAsNetworkDrive
+	c.AsyncUploadEnabled = p.AsyncUploadEnabled
+	c.AutoRemountWatchdog = p.AutoRemountWatchdog
+	c.UpdateMode = updater.NormalizeMode(p.UpdateMode)
+	c.UpdateRepo = updater.NormalizeRepo(p.UpdateRepo)
+	if c.TrustedFingerprints == nil {
+		c.TrustedFingerprints = make(map[string]string)
+	}
+	for k, v := range p.TrustedFingerprints {
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			c.TrustedFingerprints[strings.ToLower(strings.TrimSpace(k))] = NormalizeFingerprintHex(v)
+		}
+	}
+	imported := 0
+	for i, md := range p.Drives {
+		d := md.Drive
+		if d.ID == "" {
+			d.ID = NewID()
+		}
+		d.DriveLetter = NormalizeDriveLetter(d.DriveLetter)
+		d.MountMode = NormalizeMountMode(d.MountMode)
+		d.Order = i
+		if md.Password != "" {
+			enc, err := c.encryptSecret(md.Password)
+			if err != nil {
+				return 0, err
+			}
+			d.EncryptedPassword = enc
+		}
+		if md.Passphrase != "" {
+			enc, err := c.encryptSecret(md.Passphrase)
+			if err != nil {
+				return 0, err
+			}
+			d.EncryptedPassphrase = enc
+		}
+		d.HasPassword = d.EncryptedPassword != ""
+		d.HasPassphrase = d.EncryptedPassphrase != ""
+		dCopy := d
+		c.Drives = append(c.Drives, &dCopy)
+		imported++
+	}
+	if err := c.saveLocked(); err != nil {
+		return 0, err
+	}
+	return imported, nil
+}
+
+// SyncTrayAutoStart updates HKCU\...\Run\LanDriveClient for the standard desktop tray in Service Mode.
+func SyncTrayAutoStart(enable bool) error {
+	k, _, err := registry.CreateKey(registry.CURRENT_USER, autoRunRegPath, registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+	if !enable {
+		err = k.DeleteValue(autoRunValueName)
+		if err == registry.ErrNotExist {
+			return nil
+		}
+		return err
+	}
+	exePath, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	return k.SetStringValue(autoRunValueName, `"`+exePath+`" --minimized`)
 }
 
 func (d *DriveConfig) GetPassword() string {
@@ -880,7 +1085,7 @@ func NormalizeFingerprintHex(fp string) string {
 	return fp
 }
 
-func dpapiEncrypt(plain []byte) ([]byte, error) {
+func dpapiEncryptWithFlags(plain []byte, flags uintptr) ([]byte, error) {
 	if len(plain) == 0 {
 		return nil, nil
 	}
@@ -892,7 +1097,7 @@ func dpapiEncrypt(plain []byte) ([]byte, error) {
 	r, _, err := procCryptProtectData.Call(
 		uintptr(unsafe.Pointer(&inBlob)),
 		0, 0, 0, 0,
-		cryptprotectUIForbidden,
+		flags,
 		uintptr(unsafe.Pointer(&outBlob)),
 	)
 	if r == 0 {

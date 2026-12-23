@@ -811,7 +811,7 @@
             <div class="proto-badge proto-landrive" style="width:56px;height:56px;border-radius:14px;font-size:15px;">LD</div>
             <div>
               <h2 style="font-size:18px;margin-bottom:2px;">LanDrive 多协议安全网络磁盘客户端</h2>
-              <div style="color:#6b7280;font-size:13px;">版本 v2.0.19 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
+              <div style="color:#6b7280;font-size:13px;">版本 v2.1.0 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
             </div>
           </div>
           <div style="font-size:13px;line-height:1.85;color:#374151;">
@@ -1155,7 +1155,12 @@ function renderStatusBar() {
   const w = state.winfsp || {};
   const right = document.getElementById('statusRight');
   if (w.installed) {
-    const label = w.is_elevated ? '管理员模式 · 本地盘已启用 Mount Manager (NTFS)' : (w.diagnostic_msg || 'WinFsp 驱动已就绪');
+    let label = w.diagnostic_msg || 'WinFsp 驱动已就绪';
+    if (w.service_mode) {
+      label = '系统服务模式 (SYSTEM) · 本地盘与网络盘全局可见 (NTFS)';
+    } else if (w.is_elevated) {
+      label = '管理员模式 · 本地盘已启用 Mount Manager (NTFS)';
+    }
     right.innerHTML = `<span class="status-drv-ok" style="cursor:pointer;" onclick="switchView('options')">● ${esc(label)}</span>`;
   } else {
     right.innerHTML = `<span class="status-drv-warn" onclick="switchView('options')">▲ ${esc(w.diagnostic_msg || 'WinFsp 驱动需要检查')}</span>`;
@@ -1966,7 +1971,9 @@ function renderOptions() {
   const w = state.winfsp || {};
   const asHint = document.getElementById('autoStartModeHint');
   if (asHint) {
-    if (o.auto_start_mode === 'task_elevated') {
+    if (w.service_mode || o.auto_start_mode === 'service') {
+      asHint.innerHTML = '<span class="tag tag-green">Windows 系统服务（LanDrive-Client 开机自动全局挂载，零 UAC 弹窗；勾选后同步自启托盘图标）</span>';
+    } else if (o.auto_start_mode === 'task_elevated') {
       asHint.innerHTML = '<span class="tag tag-green">管理员计划任务（开机免 UAC 自动提权）</span>';
     } else if (o.auto_start_mode === 'registry') {
       asHint.textContent = w.is_elevated
@@ -1981,18 +1988,25 @@ function renderOptions() {
   const hasLocalDrive = (state.drives || []).some(d => d.effective_mount_mode === 'local') || o.mount_as_network_drive === false;
   const localHint = document.getElementById('localMountHintBox');
   if (localHint) {
-    localHint.classList.toggle('hidden', !(!w.is_elevated && hasLocalDrive));
+    localHint.classList.toggle('hidden', !(!w.service_mode && !w.is_elevated && hasLocalDrive));
   }
   const btnElev = document.getElementById('btnToggleElevation');
   if (btnElev) {
+    btnElev.classList.toggle('hidden', !!w.service_mode);
     btnElev.textContent = w.is_elevated
       ? '切回标准桌面用户权限重启'
       : '以管理员身份重启（启用本地盘 Mount Manager）';
   }
+  let sessionBadge = '<span class="tag tag-blue">标准桌面用户会话（网络磁盘推荐；本地磁盘如需 Mount Manager 请点击下方提权重启）</span>';
+  if (w.service_mode) {
+    sessionBadge = '<span class="tag tag-green">Windows 系统服务模式（LanDrive-Client / SYSTEM · 本地盘 MountMgr 与网络盘原生全局可见，前端托盘保持普通权限）</span>';
+  } else if (w.is_elevated) {
+    sessionBadge = '<span class="tag tag-green">管理员提权会话（本地磁盘已自动启用 Mount Manager 全局挂载 · NTFS）</span>';
+  }
   document.getElementById('winfspDiagBox').innerHTML = `
     <div><strong>安装状态：</strong>${w.installed ? '<span class="tag tag-green">已安装</span>' : '<span class="tag tag-red">未安装</span>'} &nbsp; <span style="color:#6b7280;font-size:12px;">${esc(w.dll_path || '')}</span></div>
-    <div><strong>WinFsp.Launcher 服务：</strong>${esc(w.service_state || '-')} &nbsp;|&nbsp; <strong>内核驱动：</strong>${esc(w.driver_state || '-')}</div>
-    <div><strong>运行权限会话：</strong>${w.is_elevated ? '<span class="tag tag-green">管理员提权会话（本地磁盘已自动启用 Mount Manager 全局挂载 · NTFS）</span>' : '<span class="tag tag-blue">标准桌面用户会话（网络磁盘推荐；本地磁盘如需 Mount Manager 请点击下方提权重启）</span>'}</div>
+    <div><strong>WinFsp.Launcher 服务：</strong>${esc(w.service_state || '-')} &nbsp;|&nbsp; <strong>内核驱动：</strong>${esc(w.driver_state || '-')} &nbsp;|&nbsp; <strong>LanDrive 后台服务：</strong>${esc(w.client_service_state || '-')}</div>
+    <div><strong>运行架构会话：</strong>${sessionBadge}</div>
     <div><strong>诊断结论：</strong>${esc(w.diagnostic_msg || '-')}</div>
   `;
 }
@@ -2098,7 +2112,7 @@ function renderUpdateSection() {
   badge.className = 'tag ' + b[1];
 
   const lines = [];
-  lines.push(`<div><strong>当前版本：</strong>v${esc(u.current_version || '2.0.19')} &nbsp;|&nbsp; <strong>GitHub 最新：</strong>${u.latest_version ? 'v' + esc(u.latest_version) : '-'} &nbsp;|&nbsp; <strong>上次检查：</strong>${esc(u.last_checked_at || '尚未检查')}</div>`);
+  lines.push(`<div><strong>当前版本：</strong>v${esc(u.current_version || '2.1.0')} &nbsp;|&nbsp; <strong>GitHub 最新：</strong>${u.latest_version ? 'v' + esc(u.latest_version) : '-'} &nbsp;|&nbsp; <strong>上次检查：</strong>${esc(u.last_checked_at || '尚未检查')}</div>`);
   if (u.has_update) {
     const verInfo = u.verified ? '<span class="tag tag-green">SHA-256 校验通过</span>' : '';
     lines.push(`<div><strong>更新包：</strong>${esc(u.asset_name || 'LanDrive-Client-Setup.exe')} (${u.asset_size ? fmtBytes(u.asset_size) : '-'}) ${verInfo}</div>`);

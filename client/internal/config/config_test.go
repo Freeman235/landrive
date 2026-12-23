@@ -103,3 +103,52 @@ func TestBuildElevatedAutoStartTaskXML(t *testing.T) {
 		}
 	}
 }
+
+func TestMachineDPAPIAndLegacyMigrationPayload(t *testing.T) {
+	tmp := t.TempDir()
+	legacyCfg, err := Load(filepath.Join(tmp, "legacy.yaml"))
+	if err != nil {
+		t.Fatalf("load legacy: %v", err)
+	}
+	_, err = legacyCfg.UpsertDrive(DriveConfig{
+		Name:        "NAS",
+		Protocol:    ProtoSMB,
+		DriveLetter: "Z:",
+		Host:        "192.168.5.173",
+		Username:    "loffee",
+		MountMode:   "local",
+	}, "s3cr3t-pass", false, "", false)
+	if err != nil {
+		t.Fatalf("upsert legacy drive: %v", err)
+	}
+
+	payload := legacyCfg.ExportMigrationPayload()
+	if len(payload.Drives) != 1 || payload.Drives[0].Password != "s3cr3t-pass" {
+		t.Fatalf("expected decrypted migration password, got %+v", payload.Drives)
+	}
+
+	svcCfg, err := Load(filepath.Join(tmp, "service.yaml"))
+	if err != nil {
+		t.Fatalf("load service cfg: %v", err)
+	}
+	svcCfg.UseMachineDPAPI = true
+	n, err := svcCfg.ImportMigrationPayload(payload)
+	if err != nil || n != 1 {
+		t.Fatalf("import migration failed: n=%d err=%v", n, err)
+	}
+
+	reloaded, err := Load(filepath.Join(tmp, "service.yaml"))
+	if err != nil {
+		t.Fatalf("reload service cfg: %v", err)
+	}
+	drives := reloaded.ListDrives()
+	if len(drives) != 1 {
+		t.Fatalf("expected 1 migrated drive, got %d", len(drives))
+	}
+	if !strings.HasPrefix(drives[0].EncryptedPassword, machineSecretPrefix) {
+		t.Fatalf("expected machine DPAPI prefix %q, got %q", machineSecretPrefix, drives[0].EncryptedPassword)
+	}
+	if got := drives[0].GetPassword(); got != "s3cr3t-pass" {
+		t.Fatalf("expected decrypted machine password 's3cr3t-pass', got %q", got)
+	}
+}
