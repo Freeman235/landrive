@@ -77,14 +77,13 @@ func NewServer(cfg *config.Config, bundle *cert.Bundle, store *db.Store, aclCach
 	if dataDir == "" {
 		dataDir = os.TempDir()
 	}
-	uMode, uRepo, uToken, _ := cfg.GetUpdateConfig()
+	uMode, uRepo, _, _ := cfg.GetUpdateConfig()
 	upd := updater.NewManager(updater.Options{
 		CurrentVersion: updater.CurrentVersion,
 		AssetName:      "LanDrive-Server-Setup.exe",
 		DownloadDir:    filepath.Join(dataDir, "updates"),
 		Mode:           uMode,
 		Repo:           uRepo,
-		Token:          uToken,
 		OnLog: func(level, msg string) {
 			log.Printf("[%s][UPDATE] %s", level, msg)
 		},
@@ -499,12 +498,12 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "invalid json"})
 			return
 		}
-		if err := s.cfg.SetUpdateConfig(body.Mode, body.Repo, body.Token, body.ClearToken); err != nil {
+		if err := s.cfg.SetUpdateConfig(body.Mode, body.Repo, "", true); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
 			return
 		}
 		if s.upd != nil {
-			s.upd.SetSettings(body.Mode, body.Repo, body.Token, strings.TrimSpace(body.Token) != "", body.ClearToken)
+			s.upd.SetSettings(body.Mode, body.Repo, "", false, true)
 		}
 		log.Printf("[INFO][UPDATE] admin updated settings: mode=%s repo=%s", updater.NormalizeMode(body.Mode), updater.NormalizeRepo(body.Repo))
 		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "update": s.getUpdateStatus()})

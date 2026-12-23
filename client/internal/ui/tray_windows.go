@@ -100,7 +100,7 @@ func RunApp(cfg *config.ClientConfig, mgr *vfs.DriveManager, startMinimized bool
 	uploader := upload.NewManager()
 	mgr.SetUploadManager(uploader)
 
-	updMode, updRepo, updToken, _ := cfg.GetUpdateConfig()
+	updMode, updRepo, _, _ := cfg.GetUpdateConfig()
 	updBase := os.Getenv("LOCALAPPDATA")
 	if updBase == "" {
 		updBase = os.TempDir()
@@ -116,7 +116,6 @@ func RunApp(cfg *config.ClientConfig, mgr *vfs.DriveManager, startMinimized bool
 		DownloadDir:    filepath.Join(updBase, "LanDrive", "Updates"),
 		Mode:           updMode,
 		Repo:           updRepo,
-		Token:          updToken,
 		OnLog: func(level, msg string) {
 			if level == "WARN" || level == "ERROR" {
 				applog.Warn("UPDATE", "", "%s", msg)
@@ -136,10 +135,10 @@ func RunApp(cfg *config.ClientConfig, mgr *vfs.DriveManager, startMinimized bool
 			if st.State == updater.StateDownloaded && st.Verified && lastNotifiedDownloadedVer != st.LatestVersion {
 				lastNotifiedDownloadedVer = st.LatestVersion
 				lastNotifiedUpdateVer = st.LatestVersion
-				ShowBalloonNotification("LanDrive 新版本已下载就绪", fmt.Sprintf("v%s 安装包已下载并通过 SHA-256 校验，请在「选项」中点击一键安装。", st.LatestVersion))
+				ShowBalloonNotification("LanDrive 新版本已下载就绪", fmt.Sprintf("v%s 安装包已下载并通过 SHA-256 校验，请在「关于」中点击一键安装。", st.LatestVersion))
 			} else if st.State == updater.StateAvailable && st.Mode == updater.ModeCheck && lastNotifiedUpdateVer != st.LatestVersion {
 				lastNotifiedUpdateVer = st.LatestVersion
-				ShowBalloonNotification("发现 LanDrive 新版本", fmt.Sprintf("GitHub 已发布 v%s（当前 v%s），可打开客户端「选项」下载更新。", st.LatestVersion, st.CurrentVersion))
+				ShowBalloonNotification("发现 LanDrive 新版本", fmt.Sprintf("GitHub 已发布 v%s（当前 v%s），可打开客户端「关于」下载更新。", st.LatestVersion, st.CurrentVersion))
 			}
 		},
 	})
@@ -194,6 +193,15 @@ func RunApp(cfg *config.ClientConfig, mgr *vfs.DriveManager, startMinimized bool
 
 	st := vfs.EnsureWinFspEnv()
 	applog.Info("SYSTEM", "", "LanDrive v%s 已启动，%s", updater.CurrentVersion, st.DiagnosticMsg)
+	// Keep Windows autostart mechanism aligned with current privilege session automatically:
+	// when running elevated with auto_start enabled, automatically upgrade HKCU\Run to a silent HighestAvailable logon task.
+	if autoStart, _, _, _, _, _, _, _, _ := cfg.GetOptions(); autoStart {
+		if syncErr := config.SyncAutoStartRegistry(true); syncErr != nil {
+			applog.Warn("SYSTEM", "", "同步开机自启配置失败: %v", syncErr)
+		} else {
+			applog.Info("SYSTEM", "", "开机自启已就绪（模式=%s）", config.GetAutoStartMode())
+		}
+	}
 	upd.Start()
 
 	// Lock the Win32 tray message loop onto a dedicated OS thread.

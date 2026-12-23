@@ -815,12 +815,12 @@ func (wc *WebConsole) handleUpdate(w http.ResponseWriter, r *http.Request) {
 			writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "invalid json"})
 			return
 		}
-		if err := wc.cfg.SetUpdateConfig(body.Mode, body.Repo, body.Token, body.ClearToken); err != nil {
+		if err := wc.cfg.SetUpdateConfig(body.Mode, body.Repo, "", true); err != nil {
 			writeJSONResp(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
 			return
 		}
 		if wc.upd != nil {
-			wc.upd.SetSettings(body.Mode, body.Repo, body.Token, strings.TrimSpace(body.Token) != "", body.ClearToken)
+			wc.upd.SetSettings(body.Mode, body.Repo, "", false, true)
 		}
 		applog.Info("UPDATE", "", "已保存自动更新策略：模式=%s，仓库=%s", updater.NormalizeMode(body.Mode), updater.NormalizeRepo(body.Repo))
 		writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "update": wc.getUpdateStatus()})
@@ -918,13 +918,21 @@ func (wc *WebConsole) handleRestartMode(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	waitArg := fmt.Sprintf("--wait-exit-pid=%d", os.Getpid())
+	autoStart, _, _, _, _, _, _, _, _ := wc.cfg.GetOptions()
 	if body.Elevated {
+		if err := wc.cfg.SetPreferElevated(true); err != nil {
+			applog.Warn("SYSTEM", "", "保存管理员偏好失败: %v", err)
+		}
 		if err := vfs.LaunchElevatedSelf("--no-deelevate", waitArg); err != nil {
+			_ = wc.cfg.SetPreferElevated(false)
 			writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
 			return
 		}
-		applog.Info("SYSTEM", "", "正在切换至管理员权限会话以启用本地磁盘 Mount Manager 全局挂载...")
+		applog.Info("SYSTEM", "", "正在切换至管理员权限会话以启用本地磁盘 Mount Manager 全局挂载（将自动配置开机免 UAC 自启）...")
 	} else {
+		_ = wc.cfg.SetPreferElevated(false)
+		// Delete elevated Scheduled Task while we still hold Admin privileges, and restore HKCU\Run if auto_start is enabled.
+		_ = config.SyncAutoStartForStandardMode(autoStart)
 		if !vfs.TryRelaunchNonElevated(waitArg) {
 			writeJSONResp(w, http.StatusInternalServerError, map[string]interface{}{"error": "无法获取标准桌面用户令牌，请手动退出后以普通用户身份启动"})
 			return

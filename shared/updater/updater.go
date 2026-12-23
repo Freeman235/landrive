@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	CurrentVersion = "2.0.18"
+	CurrentVersion = "2.0.19"
 	DefaultRepo    = "Freeman235/landrive"
 
 	ModeAuto  = "auto"  // Automatically check and download new updates (SHA-256 verified)
@@ -208,7 +208,7 @@ func NewManager(opts Options) *Manager {
 	}
 	interval := opts.CheckInterval
 	if interval <= 0 {
-		interval = 6 * time.Hour
+		interval = 30 * time.Minute
 	}
 	metaClient := opts.HTTPClient
 	dlClient := opts.HTTPClient

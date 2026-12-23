@@ -23,9 +23,24 @@ func main() {
 	repairWinFsp := flag.Bool("repair-winfsp", false, "elevated helper to repair WinFsp service & WoW64 network provider")
 	noDeelevate := flag.Bool("no-deelevate", false, "do not automatically drop UAC elevation")
 	waitExitPID := flag.Int("wait-exit-pid", 0, "wait for previous instance PID to exit before acquiring single-instance lock")
+	mirrorDrive := flag.String("mirror-drive", "", "internal helper to mirror a network drive letter into standard desktop user session")
+	unmirrorDrive := flag.String("unmirror-drive", "", "internal helper to remove a mirrored network drive letter from standard desktop user session")
+	mirrorTarget := flag.String("mirror-target", "", "raw NT device target path for --mirror-drive/--unmirror-drive")
 	flag.Parse()
 
 	if *unmountOnly {
+		return
+	}
+	if *mirrorDrive != "" {
+		if err := vfs.DefineDosDeviceRaw(*mirrorDrive, *mirrorTarget, false); err != nil {
+			os.Exit(1)
+		}
+		vfs.NotifyExplorerDriveAdded(*mirrorDrive)
+		return
+	}
+	if *unmirrorDrive != "" {
+		_ = vfs.DefineDosDeviceRaw(*unmirrorDrive, *mirrorTarget, true)
+		vfs.NotifyExplorerDriveRemoved(*unmirrorDrive)
 		return
 	}
 	if *repairWinFsp {
@@ -36,10 +51,14 @@ func main() {
 	}
 
 	// CRITICAL FIX for "mounted drive invisible in File Explorer until reboot":
-	// When launched elevated (e.g. right after an Admin installer), WinFsp mounts drives in the Admin LUID
-	// which standard File Explorer cannot see. Automatically hand off to a non-elevated desktop shell token.
+	// When launched elevated (e.g. right after an Admin installer), hand off to a non-elevated desktop shell token
+	// UNLESS the user explicitly opted into elevated Mount Manager mode (prefer_elevated=true) or passed --no-deelevate.
 	if !*cliMode && !*noDeelevate && vfs.IsProcessElevated() {
-		if vfs.TryRelaunchNonElevated(os.Args[1:]...) {
+		preferElev := false
+		if preCfg, err := config.Load(*cfgPath); err == nil {
+			preferElev = preCfg.GetPreferElevated()
+		}
+		if !preferElev && vfs.TryRelaunchNonElevated(os.Args[1:]...) {
 			return
 		}
 	}

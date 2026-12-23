@@ -208,7 +208,7 @@
 
 <div id="appView" class="layout hidden">
   <aside class="sidebar">
-    <div class="brand">LanDrive <span class="badge" id="srvVersionBadge">v2.0.18</span></div>
+    <div class="brand">LanDrive <span class="badge" id="srvVersionBadge">v2.0.19</span></div>
     <button class="nav-btn active" data-tab="dashboard" onclick="switchTab('dashboard')">总览仪表盘</button>
     <button class="nav-btn" data-tab="handles" onclick="switchTab('handles')">文件占用与强制解锁</button>
     <button class="nav-btn" data-tab="shares" onclick="switchTab('shares')">共享目录与权限</button>
@@ -261,25 +261,18 @@
           <strong>服务端自动更新（GitHub Releases）</strong>
           <span id="srvUpdBadge" class="tag tag-amber">待检查</span>
         </div>
-        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-bottom:12px;">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px;">
           <div class="field">
             <label>自动检查策略</label>
             <select id="srvUpdMode">
-              <option value="auto">自动检查并自动下载更新（校验 SHA-256）</option>
-              <option value="check">仅检查更新（默认 · 每 6 小时）</option>
+              <option value="auto">自动检查并自动下载更新（每 30 分钟 · 校验 SHA-256）</option>
+              <option value="check">仅检查更新（默认 · 每 30 分钟）</option>
               <option value="off">不检查更新（仅手动检查）</option>
             </select>
           </div>
           <div class="field">
-            <label>GitHub 仓库（owner/repo）</label>
+            <label>GitHub 公开仓库（owner/repo）</label>
             <input id="srvUpdRepo" placeholder="Freeman235/landrive" />
-          </div>
-          <div class="field">
-            <label>GitHub Token（可选 · 私有仓库必填）</label>
-            <div style="display:flex;gap:6px;">
-              <input id="srvUpdToken" type="password" placeholder="留空保持不变" style="flex:1;" />
-              <button id="srvUpdClearTok" class="btn btn-ghost btn-sm hidden" onclick="saveServerUpdate(true)">清除</button>
-            </div>
           </div>
         </div>
         <div id="srvUpdStatusBox" style="font-size:13px;line-height:1.8;color:var(--text);background:rgba(15,23,42,0.55);border:1px solid var(--border);border-radius:8px;padding:10px 12px;">加载中...</div>
@@ -288,7 +281,7 @@
           <div id="srvUpdProgText" style="font-size:12px;color:var(--muted);margin-top:4px;"></div>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">
-          <button class="btn btn-sm" onclick="saveServerUpdate(false)">保存更新设置</button>
+          <button class="btn btn-sm" onclick="saveServerUpdate()">保存更新设置</button>
           <button class="btn btn-ghost btn-sm" onclick="checkServerUpdate()">立即检查更新</button>
           <button id="btnSrvUpdDownload" class="btn btn-ghost btn-sm hidden" onclick="downloadServerUpdate()">立即下载更新</button>
           <button id="btnSrvUpdInstall" class="btn btn-sm hidden" style="background:#059669;" onclick="installServerUpdate()">静默一键升级服务端</button>
@@ -644,13 +637,9 @@ function renderServerUpdate(u) {
   lastServerUpdate = u || {};
   const modeSel = document.getElementById('srvUpdMode');
   const repoInp = document.getElementById('srvUpdRepo');
-  const tokInp = document.getElementById('srvUpdToken');
-  const clrBtn = document.getElementById('srvUpdClearTok');
   if (!modeSel) return;
   if (document.activeElement !== modeSel) modeSel.value = u.mode || 'check';
   if (document.activeElement !== repoInp) repoInp.value = u.repo || 'Freeman235/landrive';
-  tokInp.placeholder = u.has_token ? '已保存 Token（留空保持不变）' : '公开仓库留空；私有仓库填 PAT';
-  clrBtn.classList.toggle('hidden', !u.has_token);
 
   const badge = document.getElementById('srvUpdBadge');
   const mapB = {
@@ -667,7 +656,7 @@ function renderServerUpdate(u) {
   badge.className = 'tag ' + b[1];
 
   const lines = [];
-  lines.push(`<div>当前版本：<strong>v${esc(u.current_version || '2.0.17')}</strong> &nbsp;|&nbsp; GitHub 最新：<strong>${u.latest_version ? 'v' + esc(u.latest_version) : '-'}</strong> &nbsp;|&nbsp; 上次检查：${esc(u.last_checked_at || '尚未检查')}</div>`);
+  lines.push(`<div>当前版本：<strong>v${esc(u.current_version || '2.0.19')}</strong> &nbsp;|&nbsp; GitHub 最新：<strong>${u.latest_version ? 'v' + esc(u.latest_version) : '-'}</strong> &nbsp;|&nbsp; 上次检查：${esc(u.last_checked_at || '尚未检查')}</div>`);
   if (u.has_update) {
     const okTag = u.verified ? '<span class="tag tag-green">SHA-256 已校验</span>' : '';
     lines.push(`<div>安装包：<strong>${esc(u.asset_name || 'LanDrive-Server-Setup.exe')}</strong> (${u.asset_size ? fmtBytes(u.asset_size) : '-'}) ${okTag}</div>`);
@@ -700,19 +689,15 @@ function renderServerUpdate(u) {
   if (u.release_url) { rel.href = u.release_url; rel.classList.remove('hidden'); } else { rel.classList.add('hidden'); }
 }
 
-async function saveServerUpdate(clearTok) {
+async function saveServerUpdate() {
   try {
-    const tokInp = document.getElementById('srvUpdToken');
     const r = await api('/api/update', {
       method: 'POST',
       body: JSON.stringify({
         mode: document.getElementById('srvUpdMode').value,
         repo: document.getElementById('srvUpdRepo').value.trim(),
-        token: clearTok ? '' : tokInp.value.trim(),
-        clear_token: !!clearTok,
       }),
     });
-    tokInp.value = '';
     if (r.update) renderServerUpdate(r.update);
     toast('服务端自动更新设置已保存');
   } catch (e) { toast('保存失败: ' + e.message); }

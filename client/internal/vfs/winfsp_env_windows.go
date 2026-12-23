@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -25,6 +26,8 @@ var (
 	modOle32VFS               = windows.NewLazySystemDLL("ole32.dll")
 	procSetDllDirW            = modKernel32VFS.NewProc("SetDllDirectoryW")
 	procGetLogicalDrives      = modKernel32VFS.NewProc("GetLogicalDrives")
+	procQueryDosDeviceW       = modKernel32VFS.NewProc("QueryDosDeviceW")
+	procDefineDosDeviceW      = modKernel32VFS.NewProc("DefineDosDeviceW")
 	procSHChangeNotify        = modShell32VFS.NewProc("SHChangeNotify")
 	procSHGetSpecialFolderLoc = modShell32VFS.NewProc("SHGetSpecialFolderLocation")
 	procShellExecuteExW       = modShell32VFS.NewProc("ShellExecuteExW")
@@ -33,6 +36,8 @@ var (
 	procGetShellWindow        = modUser32VFS.NewProc("GetShellWindow")
 	procGetWindowThreadPID    = modUser32VFS.NewProc("GetWindowThreadProcessId")
 	procCreateProcessWithTokW = modAdvapi32VFS.NewProc("CreateProcessWithTokenW")
+	procImpersonateLoggedOn   = modAdvapi32VFS.NewProc("ImpersonateLoggedOnUser")
+	procRevertToSelf          = modAdvapi32VFS.NewProc("RevertToSelf")
 )
 
 const (
@@ -51,6 +56,13 @@ const (
 	dbtDeviceRemove  = 0x8004
 	dbtDevTypVolume  = 0x00000002
 	smtoAbortIfHung  = 0x0002
+
+	dddRawTargetPath       = 0x00000001
+	dddRemoveDefinition    = 0x00000002
+	dddExactMatchOnRemove  = 0x00000004
+	dddNoBroadcastSystem   = 0x00000008
+	createNoWindowFlag     = 0x08000000
+	tokenLinkedTokenClass  = 19
 )
 
 type devBroadcastVolume struct {
@@ -495,78 +507,251 @@ func IsProcessElevated() bool {
 	return token.IsElevated()
 }
 
-// TryRelaunchNonElevated drops UAC elevation by duplicating the desktop shell (explorer.exe) primary token
-// via documented Win32 CreateProcessWithTokenW so mounted WinFsp drives immediately appear in File Explorer without rebooting.
-func TryRelaunchNonElevated(extraArgs ...string) bool {
-	exePath, err := os.Executable()
-	if err != nil {
-		return false
+// openLinkedStandardUserToken returns a non-elevated desktop user token corresponding to the current
+// elevated UAC Administrator session. It prefers TokenLinkedToken (works at logon even before explorer.exe
+// creates its shell window) and falls back to explorer.exe's process token.
+func openLinkedStandardUserToken() (windows.Token, bool) {
+	var curTok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &curTok); err == nil {
+		defer curTok.Close()
+		var linked windows.Token
+		var retLen uint32
+		if err := windows.GetTokenInformation(
+			curTok,
+			tokenLinkedTokenClass,
+			(*byte)(unsafe.Pointer(&linked)),
+			uint32(unsafe.Sizeof(linked)),
+			&retLen,
+		); err == nil && linked != 0 {
+			if !linked.IsElevated() {
+				return linked, true
+			}
+			_ = linked.Close()
+		}
 	}
 
-	// Only de-elevate when the desktop Explorer shell exists and is running in a non-elevated session.
 	shellHwnd, _, _ := procGetShellWindow.Call()
 	if shellHwnd != 0 {
 		var shellPID uint32
 		procGetWindowThreadPID.Call(shellHwnd, uintptr(unsafe.Pointer(&shellPID)))
 		if shellPID != 0 {
-			hShellProc, err := windows.OpenProcess(windows.PROCESS_QUERY_INFORMATION, false, shellPID)
-			if err == nil {
+			if hShellProc, err := windows.OpenProcess(windows.PROCESS_QUERY_INFORMATION, false, shellPID); err == nil {
 				defer windows.CloseHandle(hShellProc)
 				var hShellTok windows.Token
 				if err := windows.OpenProcessToken(hShellProc, windows.TOKEN_DUPLICATE|windows.TOKEN_QUERY, &hShellTok); err == nil {
-					defer hShellTok.Close()
-					// If Explorer itself is elevated (e.g. built-in Administrator with UAC disabled), no handoff is needed.
-					if hShellTok.IsElevated() {
-						return false
+					if !hShellTok.IsElevated() {
+						return hShellTok, true
 					}
-					var hPrimary windows.Token
-					const access = 0x0001 | 0x0002 | 0x0008 | 0x0080 | 0x0100 // ASSIGN_PRIMARY|DUPLICATE|QUERY|ADJUST_DEFAULT|ADJUST_SESSIONID
-					if err := windows.DuplicateTokenEx(hShellTok, access, nil, windows.SecurityImpersonation, windows.TokenPrimary, &hPrimary); err == nil {
-						defer hPrimary.Close()
-
-						parts := make([]string, 0, len(extraArgs)+2)
-						parts = append(parts, `"`+exePath+`"`, "--no-deelevate")
-						for _, a := range extraArgs {
-							if a == "--no-deelevate" {
-								continue
-							}
-							if strings.ContainsAny(a, " \t\"") {
-								parts = append(parts, `"`+strings.ReplaceAll(a, `"`, `\"`)+`"`)
-							} else {
-								parts = append(parts, a)
-							}
-						}
-						cmdLine := strings.Join(parts, " ")
-						appPtr, _ := windows.UTF16PtrFromString(exePath)
-						cmdPtr, _ := windows.UTF16PtrFromString(cmdLine)
-						dirPtr, _ := windows.UTF16PtrFromString(filepath.Dir(exePath))
-
-						var si windows.StartupInfo
-						si.Cb = uint32(unsafe.Sizeof(si))
-						var pi windows.ProcessInformation
-
-						r, _, _ := procCreateProcessWithTokW.Call(
-							uintptr(hPrimary),
-							0,
-							uintptr(unsafe.Pointer(appPtr)),
-							uintptr(unsafe.Pointer(cmdPtr)),
-							0,
-							0,
-							uintptr(unsafe.Pointer(dirPtr)),
-							uintptr(unsafe.Pointer(&si)),
-							uintptr(unsafe.Pointer(&pi)),
-						)
-						if r != 0 {
-							_ = windows.CloseHandle(pi.Thread)
-							_ = windows.CloseHandle(pi.Process)
-							return true
-						}
-					}
+					_ = hShellTok.Close()
 				}
 			}
 		}
 	}
-	return false
+	return 0, false
+}
+
+func launchSelfInStandardUserSession(hideWindow, wait bool, extraArgs ...string) bool {
+	exePath, err := os.Executable()
+	if err != nil {
+		return false
+	}
+	userTok, ok := openLinkedStandardUserToken()
+	if !ok {
+		return false
+	}
+	defer userTok.Close()
+
+	var hPrimary windows.Token
+	const access = 0x0001 | 0x0002 | 0x0008 | 0x0080 | 0x0100 // ASSIGN_PRIMARY|DUPLICATE|QUERY|ADJUST_DEFAULT|ADJUST_SESSIONID
+	if err := windows.DuplicateTokenEx(userTok, access, nil, windows.SecurityImpersonation, windows.TokenPrimary, &hPrimary); err != nil {
+		return false
+	}
+	defer hPrimary.Close()
+
+	parts := make([]string, 0, len(extraArgs)+1)
+	parts = append(parts, `"`+exePath+`"`)
+	for _, a := range extraArgs {
+		if strings.ContainsAny(a, " \t\"") {
+			parts = append(parts, `"`+strings.ReplaceAll(a, `"`, `\"`)+`"`)
+		} else {
+			parts = append(parts, a)
+		}
+	}
+	cmdLine := strings.Join(parts, " ")
+	appPtr, _ := windows.UTF16PtrFromString(exePath)
+	cmdPtr, _ := windows.UTF16PtrFromString(cmdLine)
+	dirPtr, _ := windows.UTF16PtrFromString(filepath.Dir(exePath))
+
+	var si windows.StartupInfo
+	si.Cb = uint32(unsafe.Sizeof(si))
+	var pi windows.ProcessInformation
+	var createFlags uintptr
+	if hideWindow {
+		createFlags = createNoWindowFlag
+	}
+
+	r, _, _ := procCreateProcessWithTokW.Call(
+		uintptr(hPrimary),
+		0,
+		uintptr(unsafe.Pointer(appPtr)),
+		uintptr(unsafe.Pointer(cmdPtr)),
+		createFlags,
+		0,
+		uintptr(unsafe.Pointer(dirPtr)),
+		uintptr(unsafe.Pointer(&si)),
+		uintptr(unsafe.Pointer(&pi)),
+	)
+	if r == 0 {
+		return false
+	}
+	if wait && pi.Process != 0 {
+		_, _ = windows.WaitForSingleObject(pi.Process, 5000)
+	}
+	_ = windows.CloseHandle(pi.Thread)
+	_ = windows.CloseHandle(pi.Process)
+	return true
+}
+
+// QueryDosDeviceTarget returns the first NT device target path currently bound to driveLetter (e.g. "Z:").
+func QueryDosDeviceTarget(driveLetter string) string {
+	dl := strings.TrimRight(strings.TrimSpace(driveLetter), `\`)
+	if dl == "" {
+		return ""
+	}
+	devPtr, err := windows.UTF16PtrFromString(dl)
+	if err != nil {
+		return ""
+	}
+	buf := make([]uint16, 1024)
+	r, _, _ := procQueryDosDeviceW.Call(uintptr(unsafe.Pointer(devPtr)), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if r == 0 {
+		return ""
+	}
+	return windows.UTF16ToString(buf)
+}
+
+// DefineDosDeviceRaw creates or removes a raw NT DosDevice symbolic link in the current logon session.
+func DefineDosDeviceRaw(driveLetter, ntTarget string, remove bool) error {
+	dl := strings.TrimRight(strings.TrimSpace(driveLetter), `\`)
+	if len(dl) != 2 || dl[1] != ':' {
+		return fmt.Errorf("invalid drive letter: %q", driveLetter)
+	}
+	devPtr, err := windows.UTF16PtrFromString(dl)
+	if err != nil {
+		return err
+	}
+	var targetPtr *uint16
+	if ntTarget != "" {
+		targetPtr, err = windows.UTF16PtrFromString(ntTarget)
+		if err != nil {
+			return err
+		}
+	}
+	var flags uintptr = dddRawTargetPath | dddNoBroadcastSystem
+	if remove {
+		flags |= dddRemoveDefinition
+		if ntTarget != "" {
+			flags |= dddExactMatchOnRemove
+		}
+	}
+	r, _, callErr := procDefineDosDeviceW.Call(flags, uintptr(unsafe.Pointer(devPtr)), uintptr(unsafe.Pointer(targetPtr)))
+	if r == 0 {
+		return callErr
+	}
+	return nil
+}
+
+// MirrorDriveToLinkedUserSession mirrors a WinFsp network drive DosDevice symlink from an elevated Admin LUID
+// into the linked standard desktop user LUID so Explorer, RustyFiles, 32-bit apps, and non-elevated IDEs can
+// access the network drive immediately without rebooting.
+func MirrorDriveToLinkedUserSession(driveLetter, volumePrefix string) (string, bool) {
+	if !IsProcessElevated() {
+		return "", false
+	}
+	dl := strings.TrimRight(strings.TrimSpace(driveLetter), `\`)
+	if len(dl) != 2 || dl[1] != ':' {
+		return "", false
+	}
+	target := QueryDosDeviceTarget(dl)
+	if target == "" && strings.TrimSpace(volumePrefix) != "" {
+		vp := strings.TrimLeft(strings.ReplaceAll(strings.TrimSpace(volumePrefix), "/", `\`), `\`)
+		if vp != "" {
+			target = `\Device\Mup\` + vp
+		}
+	}
+	if target == "" {
+		return "", false
+	}
+	// Primary path: spawn a tiny hidden self-helper inside the standard user's exact token/LUID.
+	if launchSelfInStandardUserSession(true, true, "--mirror-drive="+dl, "--mirror-target="+target) {
+		return target, true
+	}
+	// Fallback path: impersonate linked token directly and call DefineDosDeviceW.
+	userTok, ok := openLinkedStandardUserToken()
+	if !ok {
+		return "", false
+	}
+	defer userTok.Close()
+	var impTok windows.Token
+	if err := windows.DuplicateTokenEx(userTok, windows.TOKEN_IMPERSONATE|windows.TOKEN_QUERY, nil, windows.SecurityImpersonation, windows.TokenImpersonation, &impTok); err != nil {
+		return "", false
+	}
+	defer impTok.Close()
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if r, _, _ := procImpersonateLoggedOn.Call(uintptr(impTok)); r == 0 {
+		return "", false
+	}
+	defer procRevertToSelf.Call()
+	if err := DefineDosDeviceRaw(dl, target, false); err != nil {
+		return "", false
+	}
+	return target, true
+}
+
+// RemoveMirroredUserDrive cleans up a previously mirrored DosDevice symlink from the linked standard user LUID.
+func RemoveMirroredUserDrive(driveLetter, mirroredTarget string) {
+	if !IsProcessElevated() || strings.TrimSpace(mirroredTarget) == "" {
+		return
+	}
+	dl := strings.TrimRight(strings.TrimSpace(driveLetter), `\`)
+	if len(dl) != 2 || dl[1] != ':' {
+		return
+	}
+	if launchSelfInStandardUserSession(true, true, "--unmirror-drive="+dl, "--mirror-target="+mirroredTarget) {
+		return
+	}
+	userTok, ok := openLinkedStandardUserToken()
+	if !ok {
+		return
+	}
+	defer userTok.Close()
+	var impTok windows.Token
+	if err := windows.DuplicateTokenEx(userTok, windows.TOKEN_IMPERSONATE|windows.TOKEN_QUERY, nil, windows.SecurityImpersonation, windows.TokenImpersonation, &impTok); err != nil {
+		return
+	}
+	defer impTok.Close()
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if r, _, _ := procImpersonateLoggedOn.Call(uintptr(impTok)); r == 0 {
+		return
+	}
+	defer procRevertToSelf.Call()
+	_ = DefineDosDeviceRaw(dl, mirroredTarget, true)
+}
+
+// TryRelaunchNonElevated drops UAC elevation by duplicating the desktop shell (explorer.exe) primary token
+// via documented Win32 CreateProcessWithTokenW so mounted WinFsp drives immediately appear in File Explorer without rebooting.
+func TryRelaunchNonElevated(extraArgs ...string) bool {
+	args := make([]string, 0, len(extraArgs)+1)
+	args = append(args, "--no-deelevate")
+	for _, a := range extraArgs {
+		if a == "--no-deelevate" {
+			continue
+		}
+		args = append(args, a)
+	}
+	return launchSelfInStandardUserSession(false, false, args...)
 }
 
 func mountPoints2SubKey(volumePrefix string) string {

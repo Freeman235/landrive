@@ -38,6 +38,7 @@ type mountedEntry struct {
 	driveLetter      string
 	volumePrefix     string
 	mountMgr         bool
+	mirroredTarget   string
 	host             *fuse.FileSystemHost
 	fsImpl           MountableFS
 	ldFS             *LanDriveFS
@@ -509,6 +510,13 @@ func (m *DriveManager) Connect(driveID string) error {
 		return mErr
 	}
 
+	var mirroredTarget string
+	if volumePrefix != "" && IsProcessElevated() {
+		if mt, ok := MirrorDriveToLinkedUserSession(entry.driveLetter, volumePrefix); ok {
+			mirroredTarget = mt
+		}
+	}
+
 	space := fsImpl.GetSpaceInfo()
 
 	m.mu.Lock()
@@ -516,12 +524,14 @@ func (m *DriveManager) Connect(driveID string) error {
 	if !still || cur != entry || !cur.desiredConnected {
 		m.mu.Unlock()
 		_ = host.Unmount()
+		RemoveMirroredUserDrive(entry.driveLetter, mirroredTarget)
 		NotifyExplorerDriveRemoved(entry.driveLetter)
 		fsImpl.CloseBackend()
 		return nil
 	}
 	entry.host = host
 	entry.mountMgr = usedMountMgr
+	entry.mirroredTarget = mirroredTarget
 	entry.fsImpl = fsImpl
 	entry.ldFS = ldFS
 	entry.ldSess = ldSess
@@ -536,7 +546,11 @@ func (m *DriveManager) Connect(driveID string) error {
 	m.mu.Unlock()
 
 	if volumePrefix != "" {
-		applog.Info(strings.ToUpper(drv.Protocol), driveID, "成功挂载网络磁盘「%s」至 %s (%s, NTFS)", drv.Name, entry.driveLetter, volumePrefix)
+		if mirroredTarget != "" {
+			applog.Info(strings.ToUpper(drv.Protocol), driveID, "成功挂载网络磁盘「%s」至 %s (%s, NTFS, 已同步映射至桌面用户会话)", drv.Name, entry.driveLetter, volumePrefix)
+		} else {
+			applog.Info(strings.ToUpper(drv.Protocol), driveID, "成功挂载网络磁盘「%s」至 %s (%s, NTFS)", drv.Name, entry.driveLetter, volumePrefix)
+		}
 	} else if usedMountMgr {
 		applog.Info(strings.ToUpper(drv.Protocol), driveID, "成功挂载本地磁盘「%s」至 %s (Windows Mount Manager 全局卷, NTFS)", drv.Name, entry.driveLetter)
 	} else {
@@ -561,8 +575,10 @@ func (m *DriveManager) Disconnect(driveID string) {
 	host := e.host
 	fsImpl := e.fsImpl
 	letter := e.driveLetter
+	mirroredTarget := e.mirroredTarget
 	wasConnected := e.connected
 	e.host = nil
+	e.mirroredTarget = ""
 	e.fsImpl = nil
 	e.ldFS = nil
 	e.ldSess = nil
@@ -582,7 +598,10 @@ func (m *DriveManager) Disconnect(driveID string) {
 	}
 	if host != nil && wasConnected {
 		_ = host.Unmount()
+		RemoveMirroredUserDrive(letter, mirroredTarget)
 		NotifyExplorerDriveRemoved(letter)
+	} else if mirroredTarget != "" {
+		RemoveMirroredUserDrive(letter, mirroredTarget)
 	}
 	if fsImpl != nil {
 		fsImpl.CloseBackend()

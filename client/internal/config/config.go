@@ -106,6 +106,7 @@ type ClientConfig struct {
 	MountAsNetworkDrive bool              `yaml:"mount_as_network_drive"`
 	AsyncUploadEnabled  bool              `yaml:"async_upload_enabled"`
 	AutoRemountWatchdog  bool              `yaml:"auto_remount_watchdog"`
+	PreferElevated       bool              `yaml:"prefer_elevated,omitempty"`
 	UpdateMode           string            `yaml:"update_mode,omitempty"` // "auto" | "check" | "off"
 	UpdateRepo           string            `yaml:"update_repo,omitempty"`
 	EncryptedGitHubToken string            `yaml:"encrypted_github_token,omitempty"`
@@ -527,6 +528,19 @@ func (c *ClientConfig) UpdateOptions(autoStart, minimizeToTray bool, fileInfoTim
 	return err
 }
 
+func (c *ClientConfig) GetPreferElevated() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.PreferElevated
+}
+
+func (c *ClientConfig) SetPreferElevated(prefer bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.PreferElevated = prefer
+	return c.saveLocked()
+}
+
 func (c *ClientConfig) GetUpdateConfig() (mode, repo, token string, hasToken bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -766,6 +780,29 @@ func GetAutoStartMode() string {
 		return "registry"
 	}
 	return "off"
+}
+
+// SyncAutoStartForStandardMode removes any elevated Scheduled Task (must be called while still elevated
+// if one exists) and configures standard HKCU\Run autostart according to enable.
+func SyncAutoStartForStandardMode(enable bool) error {
+	deleteElevatedAutoStartTask()
+	k, _, err := registry.CreateKey(registry.CURRENT_USER, autoRunRegPath, registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+	if !enable {
+		err = k.DeleteValue(autoRunValueName)
+		if err == registry.ErrNotExist {
+			return nil
+		}
+		return err
+	}
+	exePath, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	return k.SetStringValue(autoRunValueName, `"`+exePath+`" --minimized`)
 }
 
 // SyncAutoStartRegistry updates Windows autostart cleanly without PowerShell.

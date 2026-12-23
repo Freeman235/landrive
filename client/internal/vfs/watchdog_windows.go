@@ -498,8 +498,10 @@ func (m *DriveManager) teardownBrokenMount(driveID string, expectedEntry *mounte
 	host := e.host
 	fsImpl := e.fsImpl
 	letter := e.driveLetter
+	mirroredTarget := e.mirroredTarget
 	wasConnected := e.connected
 	e.host = nil
+	e.mirroredTarget = ""
 	e.fsImpl = nil
 	e.ldFS = nil
 	e.ldSess = nil
@@ -516,7 +518,10 @@ func (m *DriveManager) teardownBrokenMount(driveID string, expectedEntry *mounte
 	}
 	if host != nil && wasConnected {
 		_ = host.Unmount()
+		RemoveMirroredUserDrive(letter, mirroredTarget)
 		NotifyExplorerDriveRemoved(letter)
+	} else if mirroredTarget != "" {
+		RemoveMirroredUserDrive(letter, mirroredTarget)
 	}
 	if fsImpl != nil {
 		fsImpl.CloseBackend()
@@ -547,7 +552,9 @@ func (m *DriveManager) handleUnexpectedMountExit(driveID string, expectedEntry *
 	}
 	fsImpl := e.fsImpl
 	letter := e.driveLetter
+	mirroredTarget := e.mirroredTarget
 	e.host = nil
+	e.mirroredTarget = ""
 	e.fsImpl = nil
 	e.ldFS = nil
 	e.ldSess = nil
@@ -566,6 +573,7 @@ func (m *DriveManager) handleUnexpectedMountExit(driveID string, expectedEntry *
 	if uploader != nil {
 		uploader.CancelAllForDrive(driveID)
 	}
+	RemoveMirroredUserDrive(letter, mirroredTarget)
 	NotifyExplorerDriveRemoved(letter)
 	if fsImpl != nil {
 		fsImpl.CloseBackend()
