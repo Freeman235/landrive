@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -75,7 +76,19 @@ type WinFspStatus struct {
 const (
 	winfspNPRegPath          = `SYSTEM\CurrentControlSet\Services\WinFsp.Np\NetworkProvider`
 	winfspWoW64ProviderValue = `%SystemRoot%\System32\winfsp-np.dll`
+	uacSystemPolicyRegPath   = `SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`
 )
+
+// EnableLinkedConnections sets HKLM\...\Policies\System\EnableLinkedConnections=1 (idempotent)
+// so mapped network drives created in elevated or standard UAC tokens stay shared across tokens after logon.
+func EnableLinkedConnections() {
+	k, _, err := registry.CreateKey(registry.LOCAL_MACHINE, uacSystemPolicyRegPath, registry.SET_VALUE)
+	if err != nil {
+		return
+	}
+	defer k.Close()
+	_ = k.SetDWordValue("EnableLinkedConnections", 1)
+}
 
 // FindWinFspActiveBinDir prefers the active WinFsp SxS bin folder (containing both winfsp-x64.dll and winfsp-x86.dll),
 // falling back to InstallDir\bin.
@@ -322,7 +335,11 @@ func EnsureWinFspEnv() WinFspStatus {
 	if st.Installed {
 		st.Ready = true
 		if st.IsElevated {
-			st.DiagnosticMsg = "当前以管理员权限运行：若普通资源管理器看不到盘符，请以普通用户身份启动客户端"
+			if st.WoW64ProviderReady {
+				st.DiagnosticMsg = "管理员权限已激活：本地磁盘自动通过 Mount Manager (\\\\.\\X:) 全局挂载（支持 NTFS 标识与 IDE/Git 路径解析，含 32 位软件网络盘支持）"
+			} else {
+				st.DiagnosticMsg = "管理员权限已激活：本地磁盘自动通过 Mount Manager (\\\\.\\X:) 全局挂载（可点击「修复 WinFsp 驱动」启用 32 位软件网络盘兼容）"
+			}
 		} else if st.ServiceState == "RUNNING" || st.DriverState == "RUNNING" {
 			if st.WoW64ProviderReady {
 				st.DiagnosticMsg = "WinFsp 驱动已就绪（含 32 位软件网络盘支持）"
@@ -348,7 +365,64 @@ func RepairWinFspElevated() error {
 		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 		_ = cmd.Run()
 	}
+	EnableLinkedConnections()
 	return RepairWinFspWoW64Provider()
+}
+
+// LaunchElevatedSelf starts a fresh elevated instance of the current executable via UAC ("runas") without blocking.
+// Returns an error immediately if the user cancels UAC so the current instance can remain running safely.
+func LaunchElevatedSelf(extraArgs ...string) error {
+	exePath, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	parts := make([]string, 0, len(extraArgs))
+	for _, a := range extraArgs {
+		if strings.ContainsAny(a, " \t\"") {
+			parts = append(parts, `"`+strings.ReplaceAll(a, `"`, `\"`)+`"`)
+		} else {
+			parts = append(parts, a)
+		}
+	}
+	verbPtr, _ := windows.UTF16PtrFromString("runas")
+	filePtr, _ := windows.UTF16PtrFromString(exePath)
+	argsPtr, _ := windows.UTF16PtrFromString(strings.Join(parts, " "))
+	dirPtr, _ := windows.UTF16PtrFromString(filepath.Dir(exePath))
+
+	sei := shellExecuteInfoW{
+		cbSize:       uint32(unsafe.Sizeof(shellExecuteInfoW{})),
+		lpVerb:       verbPtr,
+		lpFile:       filePtr,
+		lpParameters: argsPtr,
+		lpDirectory:  dirPtr,
+		nShow:        1, // SW_SHOWNORMAL
+	}
+	r, _, callErr := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&sei)))
+	if r == 0 {
+		if callErr == windows.ERROR_CANCELLED {
+			return fmt.Errorf("已取消管理员授权")
+		}
+		return fmt.Errorf("请求管理员权限失败: %v", callErr)
+	}
+	return nil
+}
+
+// WaitForPIDExit waits up to timeout for an exiting previous instance PID to terminate cleanly
+// before the restarted instance acquires the single-instance mutex and mounts drives.
+func WaitForPIDExit(pid int, timeout time.Duration) {
+	if pid <= 0 || pid == os.Getpid() {
+		return
+	}
+	h, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
+	if err != nil {
+		return
+	}
+	defer windows.CloseHandle(h)
+	ms := uint32(timeout / time.Millisecond)
+	if ms == 0 {
+		ms = 10000
+	}
+	_, _ = windows.WaitForSingleObject(h, ms)
 }
 
 // RepairWinFspService starts WinFsp services and ensures 32-bit WoW64 network provider compatibility

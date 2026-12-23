@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"landrive/client/internal/config"
 	"landrive/client/internal/ui"
@@ -21,6 +22,7 @@ func main() {
 	unmountOnly := flag.Bool("unmount-exit", false, "helper flag for installer clean exit")
 	repairWinFsp := flag.Bool("repair-winfsp", false, "elevated helper to repair WinFsp service & WoW64 network provider")
 	noDeelevate := flag.Bool("no-deelevate", false, "do not automatically drop UAC elevation")
+	waitExitPID := flag.Int("wait-exit-pid", 0, "wait for previous instance PID to exit before acquiring single-instance lock")
 	flag.Parse()
 
 	if *unmountOnly {
@@ -40,6 +42,10 @@ func main() {
 		if vfs.TryRelaunchNonElevated(os.Args[1:]...) {
 			return
 		}
+	}
+
+	if *waitExitPID > 0 {
+		vfs.WaitForPIDExit(*waitExitPID, 15*time.Second)
 	}
 
 	// Ensure WinFsp DLL search directory is registered immediately so mounting works right after installation without reboot.

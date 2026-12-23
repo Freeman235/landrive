@@ -260,3 +260,34 @@ func TestSyncDLLFileIdempotentAndReplace(t *testing.T) {
 		t.Fatalf("unexpected updated dst content: %q err=%v", string(got2), err)
 	}
 }
+func TestBuildMountTargetMountManagerSelection(t *testing.T) {
+	if target, mm := buildMountTarget("D:", "", true); target != `\\.\D:` || !mm {
+		t.Fatalf("expected elevated local mount to use \\\\.\\D: (mm=true), got %q mm=%v", target, mm)
+	}
+	if target, mm := buildMountTarget("D:", "", false); target != "D:" || mm {
+		t.Fatalf("expected non-elevated local mount to use D: (mm=false), got %q mm=%v", target, mm)
+	}
+	if target, mm := buildMountTarget("Z:", `\landrive\NAS`, true); target != "Z:" || mm {
+		t.Fatalf("expected elevated network mount to stay Z: (mm=false), got %q mm=%v", target, mm)
+	}
+	if target, mm := buildMountTarget("Z:", `\landrive\NAS`, false); target != "Z:" || mm {
+		t.Fatalf("expected non-elevated network mount to stay Z: (mm=false), got %q mm=%v", target, mm)
+	}
+}
+
+func TestBuildWinFspMountOptsUsesExactNTFS(t *testing.T) {
+	opts, safeVol := buildWinFspMountOpts("loffee,Laptop", `\landrive\NAS`, 1500)
+	if safeVol != "loffee Laptop" {
+		t.Fatalf("expected sanitized volname 'loffee Laptop', got %q", safeVol)
+	}
+	joined := strings.Join(opts, " ")
+	if !strings.Contains(joined, "--ExactFileSystemName=NTFS") {
+		t.Fatalf("expected --ExactFileSystemName=NTFS in mountOpts, got: %s", joined)
+	}
+	if strings.Contains(joined, "fsname=LanDrive") {
+		t.Fatalf("legacy fsname=LanDrive should be removed, got: %s", joined)
+	}
+	if !strings.Contains(joined, `--VolumePrefix=\landrive\NAS`) {
+		t.Fatalf("expected --VolumePrefix preserved, got: %s", joined)
+	}
+}

@@ -4,6 +4,7 @@ package config
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -83,5 +84,22 @@ func TestUpdateConfigPersistenceAndTokenDPAPI(t *testing.T) {
 	mode, _, tok, hasTok = reloaded.GetUpdateConfig()
 	if mode != "off" || tok != "" || hasTok {
 		t.Fatalf("expected cleared token and off mode, got mode=%q tok=%q hasTok=%v", mode, tok, hasTok)
+	}
+}
+func TestBuildElevatedAutoStartTaskXML(t *testing.T) {
+	xml := BuildElevatedAutoStartTaskXML(`C:\Program Files\LanDrive\landrive-client.exe`, `PC\Alice`)
+	checks := []string{
+		"<RunLevel>HighestAvailable</RunLevel>",
+		"<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+		"<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+		"<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
+		"<Arguments>--minimized --no-deelevate</Arguments>",
+		"<Command>C:\Program Files\LanDrive\landrive-client.exe</Command>",
+		"<UserId>PC\Alice</UserId>",
+	}
+	for _, want := range checks {
+		if !strings.Contains(xml, want) {
+			t.Fatalf("expected task XML to contain %q, got:\n%s", want, xml)
+		}
 	}
 }

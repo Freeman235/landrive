@@ -2,7 +2,7 @@
 ; Go 1.20 binary + signed winfsp.msi + immediate WinFsp service activation (mount without reboot)
 
 #define MyAppName "LanDrive Client"
-#define MyAppVersion "2.0.17"
+#define MyAppVersion "2.0.18"
 #define MyAppPublisher "LanDrive Project"
 #define MyAppExeName "landrive-client.exe"
 
@@ -162,15 +162,20 @@ begin
     end;
     ActivateWinFspServices();
     ConfigureWinFspWoW64Provider();
+    { Allow mapped network drives to stay shared between standard and elevated UAC sessions after next logon }
+    RegWriteDWordValue(HKLM, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System', 'EnableLinkedConnections', 1);
   end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ResultCode: Integer;
 begin
   if CurUninstallStep = usUninstall then
   begin
     StopRunningClient();
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'LanDriveClient');
+    Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN "LanDriveClientElevated" /F', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
     RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\*\shell\LanDriveInspectLock');
   end
   else if CurUninstallStep = usPostUninstall then

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/billziss-gh/cgofuse/fuse"
+	"landrive/client/internal/applog"
 )
 
 // SpaceInfo represents live capacity metrics rendered on each drive card.
@@ -124,28 +125,27 @@ func (r *ReadAheadBuf) Read(dst []byte, offset int64, fetchFn func(buf []byte, o
 	return copy(dst, r.data)
 }
 
-// mountFuseHost mounts any MountableFS on driveLetter and waits for the real WinFsp Init() signal before returning.
-// When volumePrefix is non-empty (e.g. `\192.168.1.10\NAS`), WinFsp registers the mount as a Windows Network Drive
-// (\Device\WinFsp.Net / DRIVE_REMOTE) so Windows Search Indexer, Defender, and Explorer stop background-scanning it.
-// If onUnexpectedExit is provided, it is invoked when host.Mount returns after successful initialization.
-func mountFuseHost(fsImpl MountableFS, driveLetter, volName, volumePrefix string, fileInfoTimeoutMs int, onUnexpectedExit func()) (*fuse.FileSystemHost, error) {
-	st := EnsureWinFspEnv()
-	if !st.Installed {
-		return nil, fmt.Errorf("未检测到 WinFsp 驱动，请先安装或修复 WinFsp")
+// buildMountTarget resolves the WinFsp mountpoint string.
+// For local disk mounts (volumePrefix == "") running with Administrator privileges, using \\.\X:
+// registers the volume with Windows Mount Manager (\GLOBAL??) so GetFinalPathNameByHandleW /
+// GetVolumeNameForVolumeMountPointW succeed (preventing Error 1005 in IDEs, Git, Go/Rust/Node tools)
+// and the drive is visible across both standard and elevated processes.
+func buildMountTarget(driveLetter, volumePrefix string, elevated bool) (mountTarget string, useMountMgr bool) {
+	dl := strings.TrimSpace(driveLetter)
+	if strings.TrimSpace(volumePrefix) == "" && elevated && len(dl) == 2 && dl[1] == ':' {
+		return `\\.\` + dl, true
 	}
-	if IsDriveLetterInUse(driveLetter) {
-		return nil, fmt.Errorf("盘符 %s 已被系统占用，请选择其他空闲盘符", driveLetter)
-	}
+	return dl, false
+}
 
+// buildWinFspMountOpts constructs the WinFsp-FUSE mount options.
+// ExactFileSystemName=NTFS (supported since WinFsp 1.5) reports "NTFS" without the "FUSE-" prefix
+// so Windows tools, IDEs, and third-party apps recognize the mounted volume cleanly.
+func buildWinFspMountOpts(volName, volumePrefix string, fileInfoTimeoutMs int) ([]string, string) {
 	if fileInfoTimeoutMs < 0 {
 		fileInfoTimeoutMs = 0
 	}
 	dirTimeoutMs := fileInfoTimeoutMs
-
-	host := fuse.NewFileSystemHost(fsImpl)
-	host.SetCapReaddirPlus(true)
-	host.SetCapCaseInsensitive(true)
-
 	safeVol := strings.ReplaceAll(volName, ",", " ")
 	if len([]rune(safeVol)) > 32 {
 		safeVol = string([]rune(safeVol)[:32])
@@ -158,20 +158,25 @@ func mountFuseHost(fsImpl MountableFS, driveLetter, volName, volumePrefix string
 		"-o", "VolumeInfoTimeout=2000",
 		"-o", "ThreadCount=16",
 		"-o", fmt.Sprintf("volname=%s", safeVol),
-		"-o", "fsname=LanDrive",
+		"--ExactFileSystemName=NTFS",
 	}
 	if strings.TrimSpace(volumePrefix) != "" {
-		// Pre-register clean _LabelFromReg so Explorer/Files App hide "(\\landrive)" from the very first refresh.
-		SetNetworkDriveFriendlyLabel(volumePrefix, safeVol)
 		// Pass as standalone --VolumePrefix=\Server\Share so spaces/commas/Chinese names are preserved verbatim in WinFsp FUSE.
 		mountOpts = append(mountOpts, "--VolumePrefix="+volumePrefix)
 	}
+	return mountOpts, safeVol
+}
+
+func mountFuseHostOnce(fsImpl MountableFS, driveLetter, mountTarget, safeVol, volumePrefix string, mountOpts []string, onUnexpectedExit func()) (*fuse.FileSystemHost, bool, error) {
+	host := fuse.NewFileSystemHost(fsImpl)
+	host.SetCapReaddirPlus(true)
+	host.SetCapCaseInsensitive(true)
 
 	mountErrCh := make(chan error, 1)
 	var initializedMu sync.Mutex
 	initialized := false
 	go func() {
-		ok := host.Mount(driveLetter, mountOpts)
+		ok := host.Mount(mountTarget, mountOpts)
 		initializedMu.Lock()
 		wasInit := initialized
 		initializedMu.Unlock()
@@ -190,7 +195,7 @@ func mountFuseHost(fsImpl MountableFS, driveLetter, volName, volumePrefix string
 
 	select {
 	case mErr := <-mountErrCh:
-		return nil, mErr
+		return nil, true, mErr
 	case <-fsImpl.ReadyChan():
 		initializedMu.Lock()
 		initialized = true
@@ -215,11 +220,46 @@ func mountFuseHost(fsImpl MountableFS, driveLetter, volName, volumePrefix string
 			}
 			NotifyExplorerDriveAdded(dl)
 		}(driveLetter, volumePrefix, safeVol)
-		return host, nil
+		return host, false, nil
 	case <-time.After(12 * time.Second):
 		_ = host.Unmount()
-		return nil, fmt.Errorf("WinFsp 挂载盘符 %s 超时（12秒），请尝试点击选项中的「修复 WinFsp 驱动」", driveLetter)
+		return nil, false, fmt.Errorf("WinFsp 挂载盘符 %s 超时（12秒），请尝试点击选项中的「修复 WinFsp 驱动」", driveLetter)
 	}
+}
+
+// mountFuseHost mounts any MountableFS on driveLetter and waits for the real WinFsp Init() signal before returning.
+// When volumePrefix is non-empty (e.g. `\landrive\NAS`), WinFsp registers the mount as a Windows Network Drive
+// (\Device\WinFsp.Net / DRIVE_REMOTE). When volumePrefix is empty and the process is elevated, WinFsp registers
+// the local disk via Windows Mount Manager (\\.\X:) with automatic fallback to standard X: if Mount Manager rejects it.
+func mountFuseHost(fsImpl MountableFS, driveLetter, volName, volumePrefix string, fileInfoTimeoutMs int, onUnexpectedExit func()) (*fuse.FileSystemHost, bool, error) {
+	st := EnsureWinFspEnv()
+	if !st.Installed {
+		return nil, false, fmt.Errorf("未检测到 WinFsp 驱动，请先安装或修复 WinFsp")
+	}
+	if IsDriveLetterInUse(driveLetter) {
+		return nil, false, fmt.Errorf("盘符 %s 已被系统占用，请选择其他空闲盘符", driveLetter)
+	}
+
+	mountOpts, safeVol := buildWinFspMountOpts(volName, volumePrefix, fileInfoTimeoutMs)
+	if strings.TrimSpace(volumePrefix) != "" {
+		// Pre-register clean _LabelFromReg so Explorer/Files App hide "(\\landrive)" from the very first refresh.
+		SetNetworkDriveFriendlyLabel(volumePrefix, safeVol)
+	}
+
+	mountTarget, useMountMgr := buildMountTarget(driveLetter, volumePrefix, st.IsElevated)
+	host, earlyFail, err := mountFuseHostOnce(fsImpl, driveLetter, mountTarget, safeVol, volumePrefix, mountOpts, onUnexpectedExit)
+	if err == nil {
+		return host, useMountMgr, nil
+	}
+	if useMountMgr && earlyFail {
+		applog.Warn("WINFSP", "", "通过 Windows Mount Manager (%s) 挂载本地盘失败，自动回退普通盘符 %s：%v", mountTarget, driveLetter, err)
+		host2, _, err2 := mountFuseHostOnce(fsImpl, driveLetter, driveLetter, safeVol, volumePrefix, mountOpts, onUnexpectedExit)
+		if err2 == nil {
+			return host2, false, nil
+		}
+		return nil, false, err2
+	}
+	return nil, false, err
 }
 
 func fillPosixStat(st *fuse.Stat_t, isDir bool, size int64, modTime time.Time, readOnly bool) {

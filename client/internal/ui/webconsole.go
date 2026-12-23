@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -44,9 +45,26 @@ type WebConsole struct {
 	wsClients map[*wsSub]struct{}
 	upgrader  websocket.Upgrader
 
-	stopCh    chan struct{}
-	closeOnce sync.Once
-	unsubLog  func()
+	stopCh      chan struct{}
+	closeOnce   sync.Once
+	unsubLog    func()
+	exitMu      sync.RWMutex
+	exitHandler func()
+}
+
+func (wc *WebConsole) SetExitHandler(fn func()) {
+	wc.exitMu.Lock()
+	wc.exitHandler = fn
+	wc.exitMu.Unlock()
+}
+
+func (wc *WebConsole) triggerExit() {
+	wc.exitMu.RLock()
+	fn := wc.exitHandler
+	wc.exitMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 type wsSub struct {
@@ -125,6 +143,7 @@ func NewWebConsole(cfg *config.ClientConfig, mgr *vfs.DriveManager, uploader *up
 	mux.HandleFunc("/api/options", wc.auth(wc.handleOptions))
 	mux.HandleFunc("/api/cache/clear", wc.auth(wc.handleCacheClear))
 	mux.HandleFunc("/api/winfsp/repair", wc.auth(wc.handleWinFspRepair))
+	mux.HandleFunc("/api/app/restart-mode", wc.auth(wc.handleRestartMode))
 	mux.HandleFunc("/api/update", wc.auth(wc.handleUpdate))
 	mux.HandleFunc("/api/update/check", wc.auth(wc.handleUpdateCheck))
 	mux.HandleFunc("/api/update/download", wc.auth(wc.handleUpdateDownload))
@@ -280,6 +299,7 @@ func (wc *WebConsole) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 			"mount_as_network_drive": mountNet,
 			"async_upload_enabled":   asyncUp,
 			"auto_remount_watchdog":  watchdogOn,
+			"auto_start_mode":        config.GetAutoStartMode(),
 		},
 	})
 }
@@ -713,6 +733,7 @@ func (wc *WebConsole) handleOptions(w http.ResponseWriter, r *http.Request) {
 			"mount_as_network_drive": mountNet,
 			"async_upload_enabled":   asyncUp,
 			"auto_remount_watchdog":  watchdogOn,
+			"auto_start_mode":        config.GetAutoStartMode(),
 			"cache_stats":            wc.mgr.GetTotalCacheStats(),
 			"disk_cache_stats":       wc.mgr.GetDiskCacheStats(),
 			"winfsp":                 vfs.EnsureWinFspEnv(),
@@ -749,7 +770,11 @@ func (wc *WebConsole) handleOptions(w http.ResponseWriter, r *http.Request) {
 		}
 		applog.Info("OPTIONS", "", "全局选项已保存（默认挂载模式=%s，断网挂载守护=%v，异步后台上传=%v，元数据缓存=%dms，内存读缓存=%dMB，本地SSD缓存=%dMB）",
 			modeStr, watchdogOn, body.AsyncUploadEnabled, body.FileInfoTimeoutMs, body.CacheSizeMB, body.DiskCacheMB)
-		writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "disk_cache_stats": wc.mgr.GetDiskCacheStats()})
+		writeJSONResp(w, http.StatusOK, map[string]interface{}{
+			"ok":               true,
+			"disk_cache_stats": wc.mgr.GetDiskCacheStats(),
+			"auto_start_mode":  config.GetAutoStartMode(),
+		})
 	default:
 		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
 	}
@@ -873,6 +898,44 @@ func (wc *WebConsole) handleUpdateOpenDir(w http.ResponseWriter, r *http.Request
 	}
 	OpenShellTarget(filepath.Dir(st.DownloadPath))
 	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true})
+}
+
+func (wc *WebConsole) handleRestartMode(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+		return
+	}
+	var body struct {
+		Elevated bool `json:"elevated"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "invalid json"})
+		return
+	}
+	curElev := vfs.IsProcessElevated()
+	if body.Elevated == curElev {
+		writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "already": true, "is_elevated": curElev})
+		return
+	}
+	waitArg := fmt.Sprintf("--wait-exit-pid=%d", os.Getpid())
+	if body.Elevated {
+		if err := vfs.LaunchElevatedSelf("--no-deelevate", waitArg); err != nil {
+			writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+			return
+		}
+		applog.Info("SYSTEM", "", "正在切换至管理员权限会话以启用本地磁盘 Mount Manager 全局挂载...")
+	} else {
+		if !vfs.TryRelaunchNonElevated(waitArg) {
+			writeJSONResp(w, http.StatusInternalServerError, map[string]interface{}{"error": "无法获取标准桌面用户令牌，请手动退出后以普通用户身份启动"})
+			return
+		}
+		applog.Info("SYSTEM", "", "正在切换回标准桌面用户权限会话...")
+	}
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "restarting": true, "target_elevated": body.Elevated})
+	go func() {
+		time.Sleep(180 * time.Millisecond)
+		wc.triggerExit()
+	}()
 }
 
 func (wc *WebConsole) handleWinFspRepair(w http.ResponseWriter, r *http.Request) {

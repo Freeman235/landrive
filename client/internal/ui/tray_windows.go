@@ -285,6 +285,15 @@ func RunApp(cfg *config.ClientConfig, mgr *vfs.DriveManager, startMinimized bool
 		})
 	}
 
+	console.SetExitHandler(func() {
+		tipMu.Lock()
+		h := trayHwnd
+		tipMu.Unlock()
+		if h != 0 {
+			go shutdownAll(h)
+		}
+	})
+
 	win.OnClosed = func() {
 		_, minTray, _, _, _, _, _, _, _ := cfg.GetOptions()
 		if !minTray {

@@ -7,11 +7,15 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"encoding/binary"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
+	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -24,6 +28,7 @@ const (
 	cryptprotectUIForbidden = 0x1
 	autoRunRegPath          = `Software\Microsoft\Windows\CurrentVersion\Run`
 	autoRunValueName        = "LanDriveClient"
+	autoRunElevatedTaskName = "LanDriveClientElevated"
 
 	ProtoLanDrive = "landrive"
 	ProtoSMB      = "smb"
@@ -601,25 +606,211 @@ func (d *DriveConfig) GetPassphrase() string {
 	return DecryptSecret(d.EncryptedPassphrase)
 }
 
-// SyncAutoStartRegistry updates HKCU\Software\Microsoft\Windows\CurrentVersion\Run cleanly without PowerShell.
-func SyncAutoStartRegistry(enable bool) error {
-	k, _, err := registry.CreateKey(registry.CURRENT_USER, autoRunRegPath, registry.SET_VALUE)
+func isCurrentProcessElevated() bool {
+	var token windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &token); err != nil {
+		return false
+	}
+	defer token.Close()
+	return token.IsElevated()
+}
+
+func currentWindowsUserID() string {
+	user := strings.TrimSpace(os.Getenv("USERNAME"))
+	domain := strings.TrimSpace(os.Getenv("USERDOMAIN"))
+	if user == "" {
+		return ""
+	}
+	if domain != "" {
+		return domain + `\` + user
+	}
+	return user
+}
+
+func xmlEscape(s string) string {
+	r := strings.NewReplacer(
+		"&", "&amp;",
+		"<", "&lt;",
+		">", "&gt;",
+		`"`, "&quot;",
+		"'", "&apos;",
+	)
+	return r.Replace(s)
+}
+
+// BuildElevatedAutoStartTaskXML generates a Windows Task Scheduler 1.2 XML definition that runs LanDrive
+// silently elevated (--minimized --no-deelevate) on user logon without UAC prompts, on AC or battery,
+// and with no 72-hour auto-termination timeout.
+func BuildElevatedAutoStartTaskXML(exePath, userID string) string {
+	userTag := ""
+	if strings.TrimSpace(userID) != "" {
+		userTag = "      <UserId>" + xmlEscape(strings.TrimSpace(userID)) + "</UserId>\r\n"
+	}
+	workDir := filepath.Dir(exePath)
+	return "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
+		"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n" +
+		"  <RegistrationInfo>\r\n" +
+		"    <Description>LanDrive Client Silent Elevated AutoStart (Mount Manager)</Description>\r\n" +
+		"  </RegistrationInfo>\r\n" +
+		"  <Triggers>\r\n" +
+		"    <LogonTrigger>\r\n" +
+		"      <Enabled>true</Enabled>\r\n" +
+		userTag +
+		"    </LogonTrigger>\r\n" +
+		"  </Triggers>\r\n" +
+		"  <Principals>\r\n" +
+		"    <Principal id=\"Author\">\r\n" +
+		userTag +
+		"      <LogonType>InteractiveToken</LogonType>\r\n" +
+		"      <RunLevel>HighestAvailable</RunLevel>\r\n" +
+		"    </Principal>\r\n" +
+		"  </Principals>\r\n" +
+		"  <Settings>\r\n" +
+		"    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n" +
+		"    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n" +
+		"    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n" +
+		"    <AllowHardTerminate>false</AllowHardTerminate>\r\n" +
+		"    <StartWhenAvailable>true</StartWhenAvailable>\r\n" +
+		"    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n" +
+		"    <IdleSettings>\r\n" +
+		"      <StopOnIdleEnd>false</StopOnIdleEnd>\r\n" +
+		"      <RestartOnIdle>false</RestartOnIdle>\r\n" +
+		"    </IdleSettings>\r\n" +
+		"    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n" +
+		"    <Enabled>true</Enabled>\r\n" +
+		"    <Hidden>false</Hidden>\r\n" +
+		"    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n" +
+		"    <WakeToRun>false</WakeToRun>\r\n" +
+		"    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n" +
+		"    <Priority>7</Priority>\r\n" +
+		"  </Settings>\r\n" +
+		"  <Actions Context=\"Author\">\r\n" +
+		"    <Exec>\r\n" +
+		"      <Command>" + xmlEscape(exePath) + "</Command>\r\n" +
+		"      <Arguments>--minimized --no-deelevate</Arguments>\r\n" +
+		"      <WorkingDirectory>" + xmlEscape(workDir) + "</WorkingDirectory>\r\n" +
+		"    </Exec>\r\n" +
+		"  </Actions>\r\n" +
+		"</Task>\r\n"
+}
+
+func encodeUTF16LEBOM(s string) []byte {
+	u16 := utf16.Encode([]rune(s))
+	buf := make([]byte, 2+len(u16)*2)
+	buf[0] = 0xFF
+	buf[1] = 0xFE
+	for i, v := range u16 {
+		binary.LittleEndian.PutUint16(buf[2+i*2:], v)
+	}
+	return buf
+}
+
+func schtasksExePath() string {
+	sysRoot := os.Getenv("SystemRoot")
+	if sysRoot == "" {
+		sysRoot = `C:\Windows`
+	}
+	return filepath.Join(sysRoot, "System32", "schtasks.exe")
+}
+
+func createElevatedAutoStartTask(exePath string) error {
+	xmlStr := BuildElevatedAutoStartTaskXML(exePath, currentWindowsUserID())
+	tmpFile, err := os.CreateTemp("", "landrive-task-*.xml")
 	if err != nil {
 		return err
 	}
-	defer k.Close()
+	tmpPath := tmpFile.Name()
+	defer os.Remove(tmpPath)
+	if _, err := tmpFile.Write(encodeUTF16LEBOM(xmlStr)); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	_ = tmpFile.Close()
 
-	if !enable {
+	cmd := exec.Command(schtasksExePath(), "/Create", "/TN", autoRunElevatedTaskName, "/XML", tmpPath, "/F")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("schtasks create failed: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func deleteElevatedAutoStartTask() {
+	cmd := exec.Command(schtasksExePath(), "/Delete", "/TN", autoRunElevatedTaskName, "/F")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	_ = cmd.Run()
+}
+
+func hasElevatedAutoStartTask() bool {
+	cmd := exec.Command(schtasksExePath(), "/Query", "/TN", autoRunElevatedTaskName)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	return cmd.Run() == nil
+}
+
+func hasRegistryAutoStart() bool {
+	k, err := registry.OpenKey(registry.CURRENT_USER, autoRunRegPath, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	defer k.Close()
+	val, _, err := k.GetStringValue(autoRunValueName)
+	return err == nil && strings.TrimSpace(val) != ""
+}
+
+// GetAutoStartMode reports the active Windows autostart mechanism: "task_elevated", "registry", or "off".
+func GetAutoStartMode() string {
+	if hasElevatedAutoStartTask() {
+		return "task_elevated"
+	}
+	if hasRegistryAutoStart() {
+		return "registry"
+	}
+	return "off"
+}
+
+// SyncAutoStartRegistry updates Windows autostart cleanly without PowerShell.
+// When elevated, it registers a logon Scheduled Task (RunLevel=HighestAvailable) so LanDrive starts silently
+// elevated on boot with zero UAC prompt (enabling Mount Manager \\.\X: local drives automatically).
+// When non-elevated, it uses HKCU\Software\Microsoft\Windows\CurrentVersion\Run.
+func SyncAutoStartRegistry(enable bool) error {
+	deleteRegValue := func() error {
+		k, _, err := registry.CreateKey(registry.CURRENT_USER, autoRunRegPath, registry.SET_VALUE)
+		if err != nil {
+			return err
+		}
+		defer k.Close()
 		err = k.DeleteValue(autoRunValueName)
 		if err == registry.ErrNotExist {
 			return nil
 		}
 		return err
 	}
+
+	if !enable {
+		deleteElevatedAutoStartTask()
+		return deleteRegValue()
+	}
+
 	exePath, err := os.Executable()
 	if err != nil {
 		return err
 	}
+
+	if isCurrentProcessElevated() {
+		if err := createElevatedAutoStartTask(exePath); err == nil {
+			_ = deleteRegValue()
+			return nil
+		}
+		// Fallback to standard HKCU Run if Task Scheduler is unavailable/restricted.
+	} else {
+		deleteElevatedAutoStartTask()
+	}
+
+	k, _, err := registry.CreateKey(registry.CURRENT_USER, autoRunRegPath, registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
 	return k.SetStringValue(autoRunValueName, `"`+exePath+`" --minimized`)
 }
 

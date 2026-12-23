@@ -27,6 +27,7 @@ type DriveRuntimeView struct {
 	AccessLevel        string    `json:"access_level,omitempty"`
 	FingerprintPretty  string    `json:"fingerprint_pretty,omitempty"`
 	EffectiveMountMode string    `json:"effective_mount_mode"` // "network" | "local"
+	MountMgr           bool      `json:"mount_mgr,omitempty"`
 	WatchdogWaiting    bool      `json:"watchdog_waiting,omitempty"`
 	Space              SpaceInfo `json:"space"`
 }
@@ -36,6 +37,7 @@ type mountedEntry struct {
 	protocol         string
 	driveLetter      string
 	volumePrefix     string
+	mountMgr         bool
 	host             *fuse.FileSystemHost
 	fsImpl           MountableFS
 	ldFS             *LanDriveFS
@@ -186,6 +188,7 @@ func (m *DriveManager) ListViews() []DriveRuntimeView {
 					v.EffectiveMountMode = "network"
 				} else {
 					v.EffectiveMountMode = "local"
+					v.MountMgr = e.mountMgr
 				}
 			}
 			if e.ldSess != nil {
@@ -478,7 +481,7 @@ func (m *DriveManager) Connect(driveID string) error {
 		return nil
 	}
 
-	host, mErr := mountFuseHost(fsImpl, entry.driveLetter, volName, volumePrefix, fileInfoTimeoutMs, func() {
+	host, usedMountMgr, mErr := mountFuseHost(fsImpl, entry.driveLetter, volName, volumePrefix, fileInfoTimeoutMs, func() {
 		m.handleUnexpectedMountExit(driveID, entry)
 	})
 	if mErr != nil {
@@ -518,6 +521,7 @@ func (m *DriveManager) Connect(driveID string) error {
 		return nil
 	}
 	entry.host = host
+	entry.mountMgr = usedMountMgr
 	entry.fsImpl = fsImpl
 	entry.ldFS = ldFS
 	entry.ldSess = ldSess
@@ -532,9 +536,11 @@ func (m *DriveManager) Connect(driveID string) error {
 	m.mu.Unlock()
 
 	if volumePrefix != "" {
-		applog.Info(strings.ToUpper(drv.Protocol), driveID, "成功挂载网络磁盘「%s」至 %s (%s)", drv.Name, entry.driveLetter, volumePrefix)
+		applog.Info(strings.ToUpper(drv.Protocol), driveID, "成功挂载网络磁盘「%s」至 %s (%s, NTFS)", drv.Name, entry.driveLetter, volumePrefix)
+	} else if usedMountMgr {
+		applog.Info(strings.ToUpper(drv.Protocol), driveID, "成功挂载本地磁盘「%s」至 %s (Windows Mount Manager 全局卷, NTFS)", drv.Name, entry.driveLetter)
 	} else {
-		applog.Info(strings.ToUpper(drv.Protocol), driveID, "成功挂载本地磁盘「%s」至 %s", drv.Name, entry.driveLetter)
+		applog.Info(strings.ToUpper(drv.Protocol), driveID, "成功挂载本地磁盘「%s」至 %s (会话级本地卷, NTFS；如需完整 Mount Manager 路径解析请以管理员身份运行)", drv.Name, entry.driveLetter)
 	}
 	m.emitChanged()
 	return nil

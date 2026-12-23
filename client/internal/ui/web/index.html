@@ -739,6 +739,7 @@
           <div class="form-grid" style="max-width:680px;">
             <div class="form-full">
               <label class="check-line"><input type="checkbox" id="optAutoStart" /> 开机自动启动 LanDrive 客户端（静默最小化至系统托盘）</label>
+              <div id="autoStartModeHint" style="font-size:11.5px;color:#6b7280;margin-left:22px;margin-top:2px;"></div>
             </div>
             <div class="form-full">
               <label class="check-line"><input type="checkbox" id="optMinTray" /> 关闭主窗口时保持后台挂载与托盘驻留（双击托盘图标可重新打开主界面）</label>
@@ -755,7 +756,11 @@
                 <option value="network">网络磁盘（默认 · 显示在「网络位置」，避免 Windows 搜索索引/杀毒后台频繁扫描）</option>
                 <option value="local">本地磁盘（显示在「设备和驱动器」，兼容部分仅支持本地盘符的软件）</option>
               </select>
-              <div style="font-size:11.5px;color:#6b7280;margin-top:3px;">默认挂载为网络磁盘；如需改为本地磁盘，切换保存后重新连接对应磁盘即可生效。</div>
+              <div style="font-size:11.5px;color:#6b7280;margin-top:3px;">默认挂载为网络磁盘（免提权且原生支持 IDE / Git 路径解析）；如需使用本地磁盘并支持完整 Windows Mount Manager（消除 Error 1005），建议以管理员身份运行客户端。</div>
+              <div id="localMountHintBox" class="hidden" style="margin-top:8px;padding:10px 12px;border-radius:8px;background:#fffbeb;border:1px solid #fde68a;color:#92400e;font-size:12px;line-height:1.65;">
+                <strong>提示：</strong>当前为标准用户权限，本地磁盘无法注册进 Windows Mount Manager（<code>\\.\X:</code>），部分 IDE / Git / Go / Rust / Node 工具可能报 <code>Error 1005</code>。
+                可改用「网络磁盘」，或点击 <a href="#" onclick="restartPrivilegeMode(true);return false;" style="color:#b45309;font-weight:700;text-decoration:underline;">以管理员身份重启客户端</a>（在管理员模式下勾选“开机自启”将自动注册免 UAC 计划任务）。
+              </div>
             </div>
             <div class="field">
               <label>元数据与目录缓存时间 FileInfoTimeout（毫秒，推荐 1500）</label>
@@ -833,8 +838,9 @@
         <div class="card">
           <div class="card-title">WinFsp 虚拟盘驱动状态与免重启诊断</div>
           <div id="winfspDiagBox" style="font-size:13px;color:#374151;line-height:1.9;"></div>
-          <div style="margin-top:12px;">
+          <div style="margin-top:12px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
             <button class="btn btn-outline" onclick="repairWinFsp()">一键检测并启动 WinFsp 服务</button>
+            <button id="btnToggleElevation" class="btn btn-outline" onclick="toggleElevationMode()">以管理员身份重启（启用本地盘 Mount Manager）</button>
           </div>
         </div>
       </section>
@@ -846,7 +852,7 @@
             <div class="proto-badge proto-landrive" style="width:56px;height:56px;border-radius:14px;font-size:15px;">LD</div>
             <div>
               <h2 style="font-size:18px;margin-bottom:2px;">LanDrive 多协议安全网络磁盘客户端</h2>
-              <div style="color:#6b7280;font-size:13px;">版本 v2.0.17 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
+              <div style="color:#6b7280;font-size:13px;">版本 v2.0.18 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
             </div>
           </div>
           <div style="font-size:13px;line-height:1.85;color:#374151;">
@@ -1142,8 +1148,9 @@ function renderStatusBar() {
 
   const w = state.winfsp || {};
   const right = document.getElementById('statusRight');
-  if (w.installed && !w.is_elevated) {
-    right.innerHTML = `<span class="status-drv-ok">● ${esc(w.diagnostic_msg || 'WinFsp 驱动已就绪')}</span>`;
+  if (w.installed) {
+    const label = w.is_elevated ? '管理员模式 · 本地盘已启用 Mount Manager (NTFS)' : (w.diagnostic_msg || 'WinFsp 驱动已就绪');
+    right.innerHTML = `<span class="status-drv-ok" style="cursor:pointer;" onclick="switchView('options')">● ${esc(label)}</span>`;
   } else {
     right.innerHTML = `<span class="status-drv-warn" onclick="switchView('options')">▲ ${esc(w.diagnostic_msg || 'WinFsp 驱动需要检查')}</span>`;
   }
@@ -1204,9 +1211,16 @@ function renderDrives() {
       const detail = d.smb_shares.map(s => (s.sub_path ? `${s.share_name}/${s.sub_path}` : s.share_name) + (s.alias ? ` → ${s.alias}` : '')).join('\n');
       smbPill = `<span class="smb-pill" title="${esc(detail)}">已合并 ${d.smb_shares.length} 项: ${esc(names.length > 26 ? names.slice(0, 26) + '…' : names)}</span>`;
     }
-    const modePill = d.effective_mount_mode === 'local'
-      ? '<span class="tag tag-amber" title="挂载为 Windows 本地磁盘（设备和驱动器）">本地磁盘</span>'
-      : '<span class="tag tag-blue" title="挂载为 Windows 网络磁盘（网络位置）">网络磁盘</span>';
+    let modePill = '<span class="tag tag-blue" title="挂载为 Windows 网络磁盘（NTFS · 网络位置）">网络磁盘</span>';
+    if (d.effective_mount_mode === 'local') {
+      if (d.connected && d.mount_mgr) {
+        modePill = '<span class="tag tag-green" title="已通过 Windows Mount Manager (\\\\.\\X:) 全局挂载为 NTFS 本地磁盘，完整支持 IDE / Git 路径解析">本地磁盘 · MountMgr</span>';
+      } else if (d.connected) {
+        modePill = '<span class="tag tag-amber" title="当前以普通权限挂载为会话级本地卷，若 IDE / Git 报 Error 1005，请在选项中以管理员身份重启或切回网络磁盘">本地磁盘 · 会话卷</span>';
+      } else {
+        modePill = '<span class="tag tag-amber" title="挂载为 Windows 本地磁盘（设备和驱动器）">本地磁盘</span>';
+      }
+    }
 
     let toggleBtn = `<button class="btn btn-connect btn-toggle" onclick="connectDrive('${d.id}')">连接</button>`;
     if (d.connecting) {
@@ -1906,6 +1920,7 @@ async function refreshOptionsView() {
       mount_as_network_drive: d.mount_as_network_drive,
       async_upload_enabled: d.async_upload_enabled,
       auto_remount_watchdog: d.auto_remount_watchdog,
+      auto_start_mode: d.auto_start_mode || 'off',
     };
     state.cacheStats = d.cache_stats || {};
     state.diskCacheStats = d.disk_cache_stats || {};
@@ -1943,12 +1958,62 @@ function renderOptions() {
   renderUpdateSection();
 
   const w = state.winfsp || {};
+  const asHint = document.getElementById('autoStartModeHint');
+  if (asHint) {
+    if (o.auto_start_mode === 'task_elevated') {
+      asHint.innerHTML = '<span class="tag tag-green">管理员计划任务（开机免 UAC 自动提权）</span>';
+    } else if (o.auto_start_mode === 'registry') {
+      asHint.textContent = w.is_elevated
+        ? '当前为注册表标准自启；点击下方「保存选项」即可自动升级为免 UAC 管理员计划任务。'
+        : '当前为标准用户自启（HKCU\\Run）';
+    } else {
+      asHint.textContent = w.is_elevated
+        ? '管理员模式下开启自启将自动注册免 UAC 计划任务（支持电池与不限时运行）。'
+        : '';
+    }
+  }
+  const hasLocalDrive = (state.drives || []).some(d => d.effective_mount_mode === 'local') || o.mount_as_network_drive === false;
+  const localHint = document.getElementById('localMountHintBox');
+  if (localHint) {
+    localHint.classList.toggle('hidden', !(!w.is_elevated && hasLocalDrive));
+  }
+  const btnElev = document.getElementById('btnToggleElevation');
+  if (btnElev) {
+    btnElev.textContent = w.is_elevated
+      ? '切回标准桌面用户权限重启'
+      : '以管理员身份重启（启用本地盘 Mount Manager）';
+  }
   document.getElementById('winfspDiagBox').innerHTML = `
     <div><strong>安装状态：</strong>${w.installed ? '<span class="tag tag-green">已安装</span>' : '<span class="tag tag-red">未安装</span>'} &nbsp; <span style="color:#6b7280;font-size:12px;">${esc(w.dll_path || '')}</span></div>
     <div><strong>WinFsp.Launcher 服务：</strong>${esc(w.service_state || '-')} &nbsp;|&nbsp; <strong>内核驱动：</strong>${esc(w.driver_state || '-')}</div>
-    <div><strong>运行权限会话：</strong>${w.is_elevated ? '<span class="tag tag-amber">管理员提权会话（可能导致普通资源管理器看不到盘符，请以普通用户身份启动）</span>' : '<span class="tag tag-green">标准桌面用户会话（正常）</span>'}</div>
+    <div><strong>运行权限会话：</strong>${w.is_elevated ? '<span class="tag tag-green">管理员提权会话（本地磁盘已自动启用 Mount Manager 全局挂载 · NTFS）</span>' : '<span class="tag tag-blue">标准桌面用户会话（网络磁盘推荐；本地磁盘如需 Mount Manager 请点击下方提权重启）</span>'}</div>
     <div><strong>诊断结论：</strong>${esc(w.diagnostic_msg || '-')}</div>
   `;
+}
+
+function toggleElevationMode() {
+  const elevated = !!(state.winfsp && state.winfsp.is_elevated);
+  restartPrivilegeMode(!elevated);
+}
+
+async function restartPrivilegeMode(targetElevated) {
+  const msg = targetElevated
+    ? '将以管理员权限重启 LanDrive 客户端（期间短暂断开并自动重新挂载磁盘），使本地磁盘通过 Windows Mount Manager 全局挂载以彻底解决 Error 1005。是否继续？'
+    : '将切换回标准桌面用户权限并重启 LanDrive 客户端。是否继续？';
+  if (!confirm(msg)) return;
+  try {
+    const r = await api('/api/app/restart-mode', {
+      method: 'POST',
+      body: JSON.stringify({ elevated: !!targetElevated }),
+    });
+    if (r.already) {
+      toast('当前已处于目标权限模式');
+      return;
+    }
+    toast(targetElevated ? '正在以管理员权限重启客户端，请稍候...' : '正在切换回标准用户权限重启客户端...');
+  } catch (e) {
+    toast('切换失败: ' + e.message);
+  }
 }
 
 async function saveOptions() {
@@ -1964,8 +2029,9 @@ async function saveOptions() {
     auto_remount_watchdog: document.getElementById('optWatchdog').checked,
   };
   const r = await api('/api/options', { method: 'POST', body: JSON.stringify(body) });
-  state.options = body;
+  state.options = Object.assign({}, body, { auto_start_mode: r.auto_start_mode || 'off' });
   if (r.disk_cache_stats) state.diskCacheStats = r.disk_cache_stats;
+  renderOptions();
   renderCacheStats();
   const modeLabel = body.mount_as_network_drive ? '网络磁盘' : '本地磁盘';
   toast(`选项已保存（默认挂载模式：${modeLabel}，重新连接磁盘后生效）`);
