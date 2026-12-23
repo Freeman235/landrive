@@ -864,7 +864,7 @@ func RunTrayCompanion(initialRT ServiceRuntimeInfo, startMinimized bool) {
 	tipMu.Lock()
 	trayHwnd = hwnd
 	tipMu.Unlock()
-	registerPrimaryTrayForBalloon(hwnd)
+	registerPrimaryTrayForBalloon(hwnd, wmTrayBalloon)
 
 	addOrUpdateIcon(hwnd, nimAdd)
 
