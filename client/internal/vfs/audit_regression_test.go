@@ -276,7 +276,7 @@ func TestBuildMountTargetMountManagerSelection(t *testing.T) {
 }
 
 func TestBuildWinFspMountOptsUsesExactNTFS(t *testing.T) {
-	opts, safeVol := buildWinFspMountOpts("loffee,Laptop", `\landrive\NAS`, 1500)
+	opts, safeVol := buildWinFspMountOpts("loffee,Laptop", `\landrive\NAS`, 1500, false)
 	if safeVol != "loffee Laptop" {
 		t.Fatalf("expected sanitized volname 'loffee Laptop', got %q", safeVol)
 	}
@@ -284,10 +284,19 @@ func TestBuildWinFspMountOptsUsesExactNTFS(t *testing.T) {
 	if !strings.Contains(joined, "--ExactFileSystemName=NTFS") {
 		t.Fatalf("expected --ExactFileSystemName=NTFS in mountOpts, got: %s", joined)
 	}
+	if !strings.Contains(joined, "--FileSecurity=D:P(A;;FA;;;WD)") {
+		t.Fatalf("expected writable --FileSecurity SDDL in mountOpts, got: %s", joined)
+	}
 	if strings.Contains(joined, "fsname=LanDrive") {
 		t.Fatalf("legacy fsname=LanDrive should be removed, got: %s", joined)
 	}
 	if !strings.Contains(joined, `--VolumePrefix=\landrive\NAS`) {
 		t.Fatalf("expected --VolumePrefix preserved, got: %s", joined)
+	}
+
+	roOpts, _ := buildWinFspMountOpts("ReadOnlyDrive", "", 1500, true)
+	roJoined := strings.Join(roOpts, " ")
+	if !strings.Contains(roJoined, "--FileSecurity=D:P(A;;FRFX;;;WD)") {
+		t.Fatalf("expected read-only --FileSecurity SDDL in mountOpts, got: %s", roJoined)
 	}
 }

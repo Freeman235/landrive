@@ -484,7 +484,7 @@ func (m *DriveManager) Connect(driveID string) error {
 		return nil
 	}
 
-	host, usedMountMgr, mErr := mountFuseHost(fsImpl, entry.driveLetter, volName, volumePrefix, fileInfoTimeoutMs, func() {
+	host, usedMountMgr, mErr := mountFuseHost(fsImpl, entry.driveLetter, volName, volumePrefix, fileInfoTimeoutMs, drv.ReadOnly, func() {
 		m.handleUnexpectedMountExit(driveID, entry)
 	})
 	if mErr != nil {

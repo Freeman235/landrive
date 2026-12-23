@@ -141,7 +141,11 @@ func buildMountTarget(driveLetter, volumePrefix string, elevated bool) (mountTar
 // buildWinFspMountOpts constructs the WinFsp-FUSE mount options.
 // ExactFileSystemName=NTFS (supported since WinFsp 1.5) reports "NTFS" without the "FUSE-" prefix
 // so Windows tools, IDEs, and third-party apps recognize the mounted volume cleanly.
-func buildWinFspMountOpts(volName, volumePrefix string, fileInfoTimeoutMs int) ([]string, string) {
+// FileSecurity explicitly grants Everyone full access (or read+execute when readOnly=true):
+// when running as the NT AUTHORITY\SYSTEM service with uid=-1/gid=-1, WinFsp otherwise assigns
+// SYSTEM as owner and gives Everyone only (RX,WD,AD,WA), omitting FILE_WRITE_EA and DELETE,
+// which causes standard-user overwrites/truncates of existing files to fail with Access is denied.
+func buildWinFspMountOpts(volName, volumePrefix string, fileInfoTimeoutMs int, readOnly bool) ([]string, string) {
 	if fileInfoTimeoutMs < 0 {
 		fileInfoTimeoutMs = 0
 	}
@@ -149,6 +153,10 @@ func buildWinFspMountOpts(volName, volumePrefix string, fileInfoTimeoutMs int) (
 	safeVol := strings.ReplaceAll(volName, ",", " ")
 	if len([]rune(safeVol)) > 32 {
 		safeVol = string([]rune(safeVol)[:32])
+	}
+	fileSecurity := "D:P(A;;FA;;;WD)"
+	if readOnly {
+		fileSecurity = "D:P(A;;FRFX;;;WD)"
 	}
 	mountOpts := []string{
 		"-o", "uid=-1",
@@ -159,6 +167,7 @@ func buildWinFspMountOpts(volName, volumePrefix string, fileInfoTimeoutMs int) (
 		"-o", "ThreadCount=16",
 		"-o", fmt.Sprintf("volname=%s", safeVol),
 		"--ExactFileSystemName=NTFS",
+		"--FileSecurity=" + fileSecurity,
 	}
 	if strings.TrimSpace(volumePrefix) != "" {
 		// Pass as standalone --VolumePrefix=\Server\Share so spaces/commas/Chinese names are preserved verbatim in WinFsp FUSE.
@@ -262,7 +271,7 @@ func mountFuseHostOnce(fsImpl MountableFS, driveLetter, mountTarget, safeVol, vo
 // When volumePrefix is non-empty (e.g. `\landrive\NAS`), WinFsp registers the mount as a Windows Network Drive
 // (\Device\WinFsp.Net / DRIVE_REMOTE). When volumePrefix is empty and the process is elevated, WinFsp registers
 // the local disk via Windows Mount Manager (\\.\X:) with automatic fallback to standard X: if Mount Manager rejects it.
-func mountFuseHost(fsImpl MountableFS, driveLetter, volName, volumePrefix string, fileInfoTimeoutMs int, onUnexpectedExit func()) (*fuse.FileSystemHost, bool, error) {
+func mountFuseHost(fsImpl MountableFS, driveLetter, volName, volumePrefix string, fileInfoTimeoutMs int, readOnly bool, onUnexpectedExit func()) (*fuse.FileSystemHost, bool, error) {
 	st := EnsureWinFspEnv()
 	if !st.Installed {
 		return nil, false, fmt.Errorf("未检测到 WinFsp 驱动，请先安装或修复 WinFsp")
@@ -271,7 +280,7 @@ func mountFuseHost(fsImpl MountableFS, driveLetter, volName, volumePrefix string
 		return nil, false, fmt.Errorf("盘符 %s 已被系统占用，请选择其他空闲盘符", driveLetter)
 	}
 
-	mountOpts, safeVol := buildWinFspMountOpts(volName, volumePrefix, fileInfoTimeoutMs)
+	mountOpts, safeVol := buildWinFspMountOpts(volName, volumePrefix, fileInfoTimeoutMs, readOnly)
 	if strings.TrimSpace(volumePrefix) != "" {
 		// Pre-register clean _LabelFromReg so Explorer/Files App hide "(\\landrive)" from the very first refresh.
 		SetNetworkDriveFriendlyLabel(volumePrefix, safeVol)

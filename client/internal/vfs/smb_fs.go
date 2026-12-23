@@ -1120,8 +1120,11 @@ func (fs *SMBUnionFS) Readdir(p string, fill func(name string, stat *fuse.Stat_t
 		}
 	}
 	if err != nil {
-		applog.Warn("SMB", fs.driveID, "列出目录 %s 失败: %v", p, err)
-		return mapOSFileErr(err)
+		rc := mapOSFileErr(err)
+		if rc != -fuse.ENOENT && rc != -fuse.ENOTDIR {
+			applog.Warn("SMB", fs.driveID, "列出目录 %s 失败: %v", p, err)
+		}
+		return rc
 	}
 	cached := make([]CachedAttr, 0, len(entries))
 	for _, e := range entries {
@@ -1187,7 +1190,7 @@ func (fs *SMBUnionFS) Mkdir(p string, mode uint32) int {
 	rc := mapOSFileErr(err)
 	if rc == 0 {
 		fs.meta.Invalidate(p)
-	} else {
+	} else if rc != -fuse.EEXIST {
 		applog.Warn("SMB", fs.driveID, "创建目录 %s 失败: %v", p, err)
 	}
 	return rc
@@ -1215,7 +1218,7 @@ func (fs *SMBUnionFS) Rmdir(p string) int {
 	if rc == 0 {
 		fs.chunks.InvalidatePrefix(p)
 		fs.meta.InvalidateTree(p)
-	} else {
+	} else if rc != -fuse.ENOENT && rc != -fuse.ENOTEMPTY {
 		applog.Warn("SMB", fs.driveID, "删除目录 %s 失败: %v", p, err)
 	}
 	return rc
@@ -2000,7 +2003,9 @@ func (fs *SMBUnionFS) Unlink(p string) int {
 			h.unlinked = false
 			h.mu.Unlock()
 		}
-		applog.Warn("SMB", fs.driveID, "删除文件 %s 失败: %v", p, err)
+		if rc != -fuse.ENOENT {
+			applog.Warn("SMB", fs.driveID, "删除文件 %s 失败: %v", p, err)
+		}
 	}
 	return rc
 }
