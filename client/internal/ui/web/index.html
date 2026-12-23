@@ -617,6 +617,7 @@
           <option value="sftp">SFTP</option>
           <option value="webdav">WebDAV</option>
         </select>
+        <button id="topUpdatePill" class="btn btn-sm hidden" style="background:#059669;color:#fff;border:none;border-radius:99px;padding:5px 12px;" onclick="switchView('options')"></button>
         <button class="btn btn-primary" onclick="openDriveModal(null)">+ 添加磁盘</button>
         <div class="dropdown-wrap">
           <button class="btn btn-dark" onclick="toggleMoreMenu(event)">···</button>
@@ -789,6 +790,47 @@
         </div>
 
         <div class="card">
+          <div class="card-title">
+            <span>自动检查与更新（GitHub Releases）</span>
+            <span id="updateStateBadge" class="tag tag-gray">未检查</span>
+          </div>
+          <div class="form-grid">
+            <div class="field form-full">
+              <label>更新检查策略</label>
+              <select id="optUpdateMode">
+                <option value="auto">自动检查并自动下载更新（发现新版本后后台静默下载并校验 SHA-256，就绪后提醒安装）</option>
+                <option value="check">仅检查更新（默认 · 启动及每 6 小时检查一次，有新版本时提示手动下载）</option>
+                <option value="off">不检查更新（关闭自动联网检查，仅在手动点击「立即检查更新」时检测）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>GitHub 仓库（owner/repo）</label>
+              <input id="optUpdateRepo" type="text" placeholder="Freeman235/landrive" />
+            </div>
+            <div class="field">
+              <label>GitHub Token（可选 · 私有仓库必填，DPAPI 加密保存）</label>
+              <div style="display:flex;gap:6px;">
+                <input id="optUpdateToken" type="password" placeholder="留空保持不变" style="flex:1;" />
+                <button id="btnClearUpdateToken" class="btn btn-outline btn-sm hidden" onclick="clearUpdateToken()">清除</button>
+              </div>
+            </div>
+          </div>
+          <div id="updateStatusBox" style="margin-top:12px;padding:10px 12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;font-size:12.5px;color:#374151;line-height:1.8;">加载更新状态中...</div>
+          <div id="updateProgressWrap" class="hidden" style="margin-top:8px;">
+            <div style="height:8px;background:#e5e7eb;border-radius:99px;overflow:hidden;"><div id="updateProgressBar" style="height:100%;width:0%;background:#2563eb;transition:width .2s;"></div></div>
+            <div id="updateProgressText" style="font-size:11.5px;color:#6b7280;margin-top:4px;"></div>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px;">
+            <button class="btn btn-primary btn-sm" onclick="saveUpdateSettings()">保存更新设置</button>
+            <button class="btn btn-outline btn-sm" onclick="checkUpdateNow()">立即检查更新</button>
+            <button id="btnUpdateDownload" class="btn btn-outline btn-sm hidden" onclick="downloadUpdateNow()">立即下载更新</button>
+            <button id="btnUpdateInstall" class="btn btn-primary btn-sm hidden" style="background:#059669;" onclick="installUpdateNow()">立即安装更新</button>
+            <button id="btnUpdateOpenDir" class="btn btn-outline btn-sm hidden" onclick="openUpdateDir()">打开下载目录</button>
+            <a id="linkUpdateRelease" class="btn btn-outline btn-sm hidden" target="_blank" rel="noopener">查看 Release</a>
+          </div>
+        </div>
+
+        <div class="card">
           <div class="card-title">WinFsp 虚拟盘驱动状态与免重启诊断</div>
           <div id="winfspDiagBox" style="font-size:13px;color:#374151;line-height:1.9;"></div>
           <div style="margin-top:12px;">
@@ -804,7 +846,7 @@
             <div class="proto-badge proto-landrive" style="width:56px;height:56px;border-radius:14px;font-size:15px;">LD</div>
             <div>
               <h2 style="font-size:18px;margin-bottom:2px;">LanDrive 多协议安全网络磁盘客户端</h2>
-              <div style="color:#6b7280;font-size:13px;">版本 v2.0.16 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
+              <div style="color:#6b7280;font-size:13px;">版本 v2.0.17 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
             </div>
           </div>
           <div style="font-size:13px;line-height:1.85;color:#374151;">
@@ -1080,9 +1122,11 @@ async function refreshBootstrap() {
     state.options = d.options || {};
     state.cacheStats = d.cache_stats || {};
     state.diskCacheStats = d.disk_cache_stats || {};
+    state.update = d.update || {};
     renderDrives();
     renderStatusBar();
     renderUploads();
+    renderUpdateBadge();
     syncLockDriveSelector();
   } catch (e) {
     toast('初始化失败: ' + e.message);
@@ -1896,6 +1940,8 @@ function renderOptions() {
   document.getElementById('optDiskCacheMB').value = o.disk_cache_mb ?? 1024;
   renderCacheStats();
 
+  renderUpdateSection();
+
   const w = state.winfsp || {};
   document.getElementById('winfspDiagBox').innerHTML = `
     <div><strong>安装状态：</strong>${w.installed ? '<span class="tag tag-green">已安装</span>' : '<span class="tag tag-red">未安装</span>'} &nbsp; <span style="color:#6b7280;font-size:12px;">${esc(w.dll_path || '')}</span></div>
@@ -1935,6 +1981,153 @@ async function clearClientCache() {
   } catch (e) { toast('清空失败: ' + e.message); }
 }
 
+function renderUpdateBadge() {
+  const u = state.update || {};
+  const pill = document.getElementById('topUpdatePill');
+  if (!pill) return;
+  if (u.has_update && u.state === 'downloaded') {
+    pill.textContent = `v${u.latest_version} 已下载，点击安装`;
+    pill.style.background = '#059669';
+    pill.classList.remove('hidden');
+  } else if (u.has_update && u.state === 'downloading') {
+    const pct = u.total_bytes > 0 ? Math.min(100, Math.round((u.downloaded_bytes / u.total_bytes) * 100)) : 0;
+    pill.textContent = `正在下载 v${u.latest_version} (${pct}%)`;
+    pill.style.background = '#2563eb';
+    pill.classList.remove('hidden');
+  } else if (u.has_update) {
+    pill.textContent = `发现新版本 v${u.latest_version}`;
+    pill.style.background = '#d97706';
+    pill.classList.remove('hidden');
+  } else {
+    pill.classList.add('hidden');
+  }
+}
+
+function renderUpdateSection() {
+  const u = state.update || {};
+  const modeSel = document.getElementById('optUpdateMode');
+  const repoInp = document.getElementById('optUpdateRepo');
+  const tokInp = document.getElementById('optUpdateToken');
+  const clrBtn = document.getElementById('btnClearUpdateToken');
+  if (!modeSel) return;
+  if (document.activeElement !== modeSel) modeSel.value = u.mode || 'check';
+  if (document.activeElement !== repoInp) repoInp.value = u.repo || 'Freeman235/landrive';
+  tokInp.placeholder = u.has_token ? '已加密保存 Token（留空保持不变）' : '公开仓库无需填写；私有仓库请填 PAT';
+  clrBtn.classList.toggle('hidden', !u.has_token);
+
+  const badge = document.getElementById('updateStateBadge');
+  const mapBadge = {
+    idle: ['待检查', 'tag-gray'],
+    checking: ['检查中...', 'tag-amber'],
+    up_to_date: ['已是最新', 'tag-green'],
+    available: ['有新版本', 'tag-amber'],
+    downloading: ['下载中...', 'tag-amber'],
+    downloaded: ['已下载就绪', 'tag-green'],
+    error: ['检查失败', 'tag-red'],
+  };
+  const b = mapBadge[u.state] || ['待检查', 'tag-gray'];
+  badge.textContent = b[0];
+  badge.className = 'tag ' + b[1];
+
+  const lines = [];
+  lines.push(`<div><strong>当前版本：</strong>v${esc(u.current_version || '2.0.17')} &nbsp;|&nbsp; <strong>GitHub 最新：</strong>${u.latest_version ? 'v' + esc(u.latest_version) : '-'} &nbsp;|&nbsp; <strong>上次检查：</strong>${esc(u.last_checked_at || '尚未检查')}</div>`);
+  if (u.has_update) {
+    const verInfo = u.verified ? '<span class="tag tag-green">SHA-256 校验通过</span>' : '';
+    lines.push(`<div><strong>更新包：</strong>${esc(u.asset_name || 'LanDrive-Client-Setup.exe')} (${u.asset_size ? fmtBytes(u.asset_size) : '-'}) ${verInfo}</div>`);
+    if (u.download_path) {
+      lines.push(`<div style="color:#059669;"><strong>本地路径：</strong>${esc(u.download_path)}</div>`);
+    }
+    if (u.release_notes) {
+      const brief = u.release_notes.length > 360 ? u.release_notes.slice(0, 360) + '...' : u.release_notes;
+      lines.push(`<div style="margin-top:6px;white-space:pre-wrap;color:#4b5563;background:#fff;border:1px solid #e5e7eb;border-radius:6px;padding:7px 9px;max-height:130px;overflow:auto;">${esc(brief)}</div>`);
+    }
+  } else if (u.state === 'up_to_date') {
+    lines.push(`<div style="color:#059669;">当前客户端已是 GitHub 最新正式版本。</div>`);
+  }
+  if (u.last_error) {
+    lines.push(`<div style="color:#dc2626;"><strong>错误：</strong>${esc(u.last_error)}</div>`);
+  }
+  document.getElementById('updateStatusBox').innerHTML = lines.join('');
+
+  const progWrap = document.getElementById('updateProgressWrap');
+  if (u.state === 'downloading') {
+    const pct = u.total_bytes > 0 ? Math.min(100, Math.round((u.downloaded_bytes / u.total_bytes) * 100)) : 0;
+    document.getElementById('updateProgressBar').style.width = pct + '%';
+    document.getElementById('updateProgressText').textContent = `已下载 ${fmtBytes(u.downloaded_bytes || 0)} / ${fmtBytes(u.total_bytes || 0)} (${pct}%)`;
+    progWrap.classList.remove('hidden');
+  } else {
+    progWrap.classList.add('hidden');
+  }
+
+  document.getElementById('btnUpdateDownload').classList.toggle('hidden', !(u.has_update && (u.state === 'available' || u.state === 'error')));
+  document.getElementById('btnUpdateInstall').classList.toggle('hidden', !(u.has_update && u.state === 'downloaded'));
+  document.getElementById('btnUpdateOpenDir').classList.toggle('hidden', !u.download_path);
+  const relLink = document.getElementById('linkUpdateRelease');
+  if (u.release_url) {
+    relLink.href = u.release_url;
+    relLink.classList.remove('hidden');
+  } else {
+    relLink.classList.add('hidden');
+  }
+}
+
+async function saveUpdateSettings(clearTok) {
+  try {
+    const tokInp = document.getElementById('optUpdateToken');
+    const r = await api('/api/update', {
+      method: 'POST',
+      body: JSON.stringify({
+        mode: document.getElementById('optUpdateMode').value,
+        repo: document.getElementById('optUpdateRepo').value.trim(),
+        token: clearTok ? '' : tokInp.value.trim(),
+        clear_token: !!clearTok,
+      }),
+    });
+    tokInp.value = '';
+    state.update = r.update || state.update;
+    renderUpdateBadge();
+    renderUpdateSection();
+    toast('自动更新设置已保存');
+  } catch (e) { toast('保存更新设置失败: ' + e.message); }
+}
+
+function clearUpdateToken() { saveUpdateSettings(true); }
+
+async function checkUpdateNow() {
+  try {
+    toast('正在检查 GitHub 最新版本...');
+    const r = await api('/api/update/check', { method: 'POST' });
+    state.update = r.update || state.update;
+    renderUpdateBadge();
+    renderUpdateSection();
+    if (r.error) toast('检查更新失败: ' + r.error);
+    else if (state.update.has_update) toast(`发现新版本 v${state.update.latest_version}`);
+    else toast('当前已是最新版本');
+  } catch (e) { toast('检查失败: ' + e.message); }
+}
+
+async function downloadUpdateNow() {
+  try {
+    const r = await api('/api/update/download', { method: 'POST' });
+    state.update = r.update || state.update;
+    renderUpdateBadge();
+    renderUpdateSection();
+    toast('已开始后台下载更新包并自动校验 SHA-256');
+  } catch (e) { toast('启动下载失败: ' + e.message); }
+}
+
+async function installUpdateNow() {
+  if (!confirm(`即将启动 LanDrive v${state.update.latest_version || ''} 安装程序进行覆盖升级，是否继续？`)) return;
+  try {
+    await api('/api/update/install', { method: 'POST' });
+    toast('已启动更新安装程序，请在弹出的安装向导中完成升级');
+  } catch (e) { toast('启动安装程序失败: ' + e.message); }
+}
+
+async function openUpdateDir() {
+  try { await api('/api/update/open-dir', { method: 'POST' }); } catch (e) { toast(e.message); }
+}
+
 async function repairWinFsp() {
   try {
     const r = await api('/api/winfsp/repair', { method: 'POST' });
@@ -1960,6 +2153,10 @@ function connectWS() {
         state.uploads = msg.data || [];
         renderUploads();
         renderStatusBar();
+      } else if (msg.type === 'update') {
+        state.update = msg.data || {};
+        renderUpdateBadge();
+        if (state.view === 'options') renderUpdateSection();
       } else if (msg.type === 'log') {
         if (state.view === 'logs') loadLogs();
       }

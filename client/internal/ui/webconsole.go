@@ -8,9 +8,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"context"
 	"io/fs"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +23,7 @@ import (
 	"landrive/client/internal/upload"
 	"landrive/client/internal/vfs"
 	"landrive/shared/protocol"
+	"landrive/shared/updater"
 )
 
 //go:embed web/*
@@ -31,6 +34,7 @@ type WebConsole struct {
 	cfg      *config.ClientConfig
 	mgr      *vfs.DriveManager
 	uploader *upload.Manager
+	upd      *updater.Manager
 	token    string
 	baseURL  string
 	ln       net.Listener
@@ -58,7 +62,7 @@ func (c *wsSub) close() {
 	})
 }
 
-func NewWebConsole(cfg *config.ClientConfig, mgr *vfs.DriveManager, uploader *upload.Manager) (*WebConsole, error) {
+func NewWebConsole(cfg *config.ClientConfig, mgr *vfs.DriveManager, uploader *upload.Manager, upd *updater.Manager) (*WebConsole, error) {
 	var raw [16]byte
 	_, _ = rand.Read(raw[:])
 	token := hex.EncodeToString(raw[:])
@@ -72,6 +76,7 @@ func NewWebConsole(cfg *config.ClientConfig, mgr *vfs.DriveManager, uploader *up
 		cfg:       cfg,
 		mgr:       mgr,
 		uploader:  uploader,
+		upd:       upd,
 		token:     token,
 		baseURL:   fmt.Sprintf("http://%s/?token=%s", ln.Addr().String(), token),
 		ln:        ln,
@@ -120,6 +125,11 @@ func NewWebConsole(cfg *config.ClientConfig, mgr *vfs.DriveManager, uploader *up
 	mux.HandleFunc("/api/options", wc.auth(wc.handleOptions))
 	mux.HandleFunc("/api/cache/clear", wc.auth(wc.handleCacheClear))
 	mux.HandleFunc("/api/winfsp/repair", wc.auth(wc.handleWinFspRepair))
+	mux.HandleFunc("/api/update", wc.auth(wc.handleUpdate))
+	mux.HandleFunc("/api/update/check", wc.auth(wc.handleUpdateCheck))
+	mux.HandleFunc("/api/update/download", wc.auth(wc.handleUpdateDownload))
+	mux.HandleFunc("/api/update/install", wc.auth(wc.handleUpdateInstall))
+	mux.HandleFunc("/api/update/open-dir", wc.auth(wc.handleUpdateOpenDir))
 	mux.HandleFunc("/ws/events", wc.auth(wc.handleWSEvents))
 
 	sub, err := fs.Sub(embeddedClientWeb, "web")
@@ -204,6 +214,10 @@ func (wc *WebConsole) BroadcastUploads() {
 	wc.broadcast("uploads", wc.uploader.List())
 }
 
+func (wc *WebConsole) BroadcastUpdate(st updater.Status) {
+	wc.broadcast("update", st)
+}
+
 func (wc *WebConsole) broadcast(eventType string, data interface{}) {
 	raw, err := json.Marshal(map[string]interface{}{
 		"type": eventType,
@@ -248,8 +262,9 @@ func (wc *WebConsole) auth(next http.HandlerFunc) http.HandlerFunc {
 func (wc *WebConsole) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	autoStart, minTray, fiTimeout, raKB, cacheMB, diskMB, mountNet, asyncUp, watchdogOn := wc.cfg.GetOptions()
 	writeJSONResp(w, http.StatusOK, map[string]interface{}{
-		"version":           "2.0.16",
+		"version":           updater.CurrentVersion,
 		"drives":            wc.mgr.ListViews(),
+		"update":            wc.getUpdateStatus(),
 		"available_letters": vfs.ListAvailableDrives(""),
 		"winfsp":            vfs.EnsureWinFspEnv(),
 		"uploads":           wc.uploader.List(),
@@ -751,6 +766,113 @@ func (wc *WebConsole) handleCacheClear(w http.ResponseWriter, r *http.Request) {
 		"cache_stats":      wc.mgr.GetTotalCacheStats(),
 		"disk_cache_stats": wc.mgr.GetDiskCacheStats(),
 	})
+}
+
+func (wc *WebConsole) getUpdateStatus() updater.Status {
+	if wc.upd == nil {
+		return updater.Status{Mode: updater.ModeOff, CurrentVersion: updater.CurrentVersion, State: updater.StateIdle}
+	}
+	return wc.upd.Status()
+}
+
+func (wc *WebConsole) handleUpdate(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSONResp(w, http.StatusOK, map[string]interface{}{"update": wc.getUpdateStatus()})
+	case http.MethodPost:
+		var body struct {
+			Mode       string `json:"mode"`
+			Repo       string `json:"repo"`
+			Token      string `json:"token"`
+			ClearToken bool   `json:"clear_token"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "invalid json"})
+			return
+		}
+		if err := wc.cfg.SetUpdateConfig(body.Mode, body.Repo, body.Token, body.ClearToken); err != nil {
+			writeJSONResp(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
+			return
+		}
+		if wc.upd != nil {
+			wc.upd.SetSettings(body.Mode, body.Repo, body.Token, strings.TrimSpace(body.Token) != "", body.ClearToken)
+		}
+		applog.Info("UPDATE", "", "已保存自动更新策略：模式=%s，仓库=%s", updater.NormalizeMode(body.Mode), updater.NormalizeRepo(body.Repo))
+		writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "update": wc.getUpdateStatus()})
+	default:
+		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+	}
+}
+
+func (wc *WebConsole) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+		return
+	}
+	if wc.upd == nil {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "更新模块未初始化"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	st, err := wc.upd.CheckNow(ctx)
+	if err != nil {
+		writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": false, "error": err.Error(), "update": st})
+		return
+	}
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "update": st})
+}
+
+func (wc *WebConsole) handleUpdateDownload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+		return
+	}
+	if wc.upd == nil {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "更新模块未初始化"})
+		return
+	}
+	go func() {
+		_ = wc.upd.DownloadUpdate()
+	}()
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "update": wc.getUpdateStatus()})
+}
+
+func (wc *WebConsole) handleUpdateInstall(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+		return
+	}
+	if wc.upd == nil {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "更新模块未初始化"})
+		return
+	}
+	p, err := wc.upd.VerifiedInstallerPath()
+	if err != nil {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	applog.Info("UPDATE", "", "正在启动已验证的客户端更新安装程序：%s", p)
+	OpenShellTarget(p)
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "path": p})
+}
+
+func (wc *WebConsole) handleUpdateOpenDir(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+		return
+	}
+	if wc.upd == nil {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "更新模块未初始化"})
+		return
+	}
+	st := wc.upd.Status()
+	if st.DownloadPath == "" {
+		writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "尚未下载更新包"})
+		return
+	}
+	OpenShellTarget(filepath.Dir(st.DownloadPath))
+	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true})
 }
 
 func (wc *WebConsole) handleWinFspRepair(w http.ResponseWriter, r *http.Request) {

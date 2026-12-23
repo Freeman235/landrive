@@ -14,7 +14,10 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
+	"syscall"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +29,7 @@ import (
 	"landrive/server/internal/handle"
 	"landrive/server/internal/notify"
 	"landrive/server/internal/winfs"
+	"landrive/shared/updater"
 )
 
 //go:embed ui/*
@@ -55,6 +59,7 @@ type Server struct {
 	aclCache    *acl.Cache
 	handleTable *handle.Table
 	notifyHub   *notify.Hub
+	upd         *updater.Manager
 
 	httpSrv     *http.Server
 	setupMu     sync.Mutex
@@ -65,6 +70,25 @@ type Server struct {
 }
 
 func NewServer(cfg *config.Config, bundle *cert.Bundle, store *db.Store, aclCache *acl.Cache, ht *handle.Table, hub *notify.Hub) *Server {
+	dataDir := cfg.DataDir
+	if !filepath.IsAbs(dataDir) && cfg.Path != "" {
+		dataDir = filepath.Join(filepath.Dir(cfg.Path), dataDir)
+	}
+	if dataDir == "" {
+		dataDir = os.TempDir()
+	}
+	uMode, uRepo, uToken, _ := cfg.GetUpdateConfig()
+	upd := updater.NewManager(updater.Options{
+		CurrentVersion: updater.CurrentVersion,
+		AssetName:      "LanDrive-Server-Setup.exe",
+		DownloadDir:    filepath.Join(dataDir, "updates"),
+		Mode:           uMode,
+		Repo:           uRepo,
+		Token:          uToken,
+		OnLog: func(level, msg string) {
+			log.Printf("[%s][UPDATE] %s", level, msg)
+		},
+	})
 	return &Server{
 		cfg:         cfg,
 		certBundle:  bundle,
@@ -72,6 +96,7 @@ func NewServer(cfg *config.Config, bundle *cert.Bundle, store *db.Store, aclCach
 		aclCache:    aclCache,
 		handleTable: ht,
 		notifyHub:   hub,
+		upd:         upd,
 		sessions:    make(map[string]adminSession),
 		loginFails:  make(map[string]*loginFailWindow),
 	}
@@ -96,6 +121,11 @@ func (s *Server) Start() error {
 	mux.HandleFunc("/api/handles/unlock", s.requireAdmin(s.handleForceUnlock))
 	mux.HandleFunc("/api/host-locks", s.requireAdmin(s.handleHostLocks))
 	mux.HandleFunc("/api/audit-logs", s.requireAdmin(s.handleAuditLogs))
+	mux.HandleFunc("/api/update", s.requireAdmin(s.handleUpdate))
+	mux.HandleFunc("/api/update/check", s.requireAdmin(s.handleUpdateCheck))
+	mux.HandleFunc("/api/update/download", s.requireAdmin(s.handleUpdateDownload))
+	mux.HandleFunc("/api/update/install", s.requireAdmin(s.handleUpdateInstall))
+	mux.HandleFunc("/api/update/download-file", s.requireAdmin(s.handleUpdateDownloadFile))
 	mux.HandleFunc("/ws/notifications", s.handleWSNotifications)
 
 	uiSub, err := fs.Sub(embeddedUI, "ui")
@@ -112,6 +142,10 @@ func (s *Server) Start() error {
 		Addr:              s.cfg.AdminListen,
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	if s.upd != nil {
+		s.upd.Start()
 	}
 
 	go func() {
@@ -132,6 +166,9 @@ func (s *Server) Start() error {
 }
 
 func (s *Server) Stop(ctx context.Context) {
+	if s.upd != nil {
+		s.upd.Stop()
+	}
 	if s.httpSrv != nil {
 		_ = s.httpSrv.Shutdown(ctx)
 	}
@@ -434,8 +471,127 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		"fingerprint_pretty": s.certBundle.FingerprintPretty,
 		"fingerprint_hex":    s.certBundle.FingerprintHex,
 		"cert_not_after":     s.certBundle.NotAfter.Format("2006-01-02"),
+		"version":            updater.CurrentVersion,
+		"update":             s.getUpdateStatus(),
 		"shares_disk":        disks,
 	})
+}
+
+func (s *Server) getUpdateStatus() updater.Status {
+	if s.upd == nil {
+		return updater.Status{Mode: updater.ModeOff, CurrentVersion: updater.CurrentVersion, State: updater.StateIdle}
+	}
+	return s.upd.Status()
+}
+
+func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]interface{}{"update": s.getUpdateStatus()})
+	case http.MethodPost:
+		var body struct {
+			Mode       string `json:"mode"`
+			Repo       string `json:"repo"`
+			Token      string `json:"token"`
+			ClearToken bool   `json:"clear_token"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "invalid json"})
+			return
+		}
+		if err := s.cfg.SetUpdateConfig(body.Mode, body.Repo, body.Token, body.ClearToken); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
+			return
+		}
+		if s.upd != nil {
+			s.upd.SetSettings(body.Mode, body.Repo, body.Token, strings.TrimSpace(body.Token) != "", body.ClearToken)
+		}
+		log.Printf("[INFO][UPDATE] admin updated settings: mode=%s repo=%s", updater.NormalizeMode(body.Mode), updater.NormalizeRepo(body.Repo))
+		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "update": s.getUpdateStatus()})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+	}
+}
+
+func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+		return
+	}
+	if s.upd == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "updater unavailable"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	st, err := s.upd.CheckNow(ctx)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": false, "error": err.Error(), "update": st})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "update": st})
+}
+
+func (s *Server) handleUpdateDownload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+		return
+	}
+	if s.upd == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "updater unavailable"})
+		return
+	}
+	go func() {
+		_ = s.upd.DownloadUpdate()
+	}()
+	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "update": s.getUpdateStatus()})
+}
+
+func (s *Server) handleUpdateInstall(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+		return
+	}
+	if s.upd == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "updater unavailable"})
+		return
+	}
+	p, err := s.upd.VerifiedInstallerPath()
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	const detachedProcess = 0x00000008
+	cmd := exec.Command(p, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP | detachedProcess,
+		HideWindow:    true,
+	}
+	if err := cmd.Start(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"error": "启动服务端静默升级程序失败: " + err.Error()})
+		return
+	}
+	log.Printf("[INFO][UPDATE] started silent server upgrade installer (PID=%d): %s", cmd.Process.Pid, p)
+	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "pid": cmd.Process.Pid, "path": p})
+}
+
+func (s *Server) handleUpdateDownloadFile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+		return
+	}
+	if s.upd == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "updater unavailable"})
+		return
+	}
+	p, err := s.upd.VerifiedInstallerPath()
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	w.Header().Set("Content-Disposition", `attachment; filename="`+filepath.Base(p)+`"`)
+	w.Header().Set("Content-Type", "application/octet-stream")
+	http.ServeFile(w, r, p)
 }
 
 func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {

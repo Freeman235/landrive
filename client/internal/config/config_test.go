@@ -55,3 +55,33 @@ func TestUpsertDriveDuplicateLetterAndAtomicSave(t *testing.T) {
 		t.Fatalf("unexpected reloaded drives: %+v", drives)
 	}
 }
+
+func TestUpdateConfigPersistenceAndTokenDPAPI(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "client.yaml")
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	mode, repo, tok, hasTok := cfg.GetUpdateConfig()
+	if mode != "check" || repo != "Freeman235/landrive" || tok != "" || hasTok {
+		t.Fatalf("unexpected default update config: mode=%q repo=%q hasTok=%v", mode, repo, hasTok)
+	}
+	if err := cfg.SetUpdateConfig("auto", "Freeman235/landrive", "ghp_test_secret_123", false); err != nil {
+		t.Fatalf("SetUpdateConfig failed: %v", err)
+	}
+	reloaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("reload failed: %v", err)
+	}
+	mode, repo, tok, hasTok = reloaded.GetUpdateConfig()
+	if mode != "auto" || repo != "Freeman235/landrive" || tok != "ghp_test_secret_123" || !hasTok {
+		t.Fatalf("reloaded update config mismatch: mode=%q repo=%q tok=%q hasTok=%v", mode, repo, tok, hasTok)
+	}
+	if err := reloaded.SetUpdateConfig("off", "", "", true); err != nil {
+		t.Fatalf("clear token failed: %v", err)
+	}
+	mode, _, tok, hasTok = reloaded.GetUpdateConfig()
+	if mode != "off" || tok != "" || hasTok {
+		t.Fatalf("expected cleared token and off mode, got mode=%q tok=%q hasTok=%v", mode, tok, hasTok)
+	}
+}

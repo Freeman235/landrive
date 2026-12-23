@@ -4,3 +4,5 @@ admin_tls: false
 data_dir: "./data"
 database_url: "postgres://postgres:postgres@127.0.0.1:5432/landrive?sslmode=disable"
 heartbeat_timeout_sec: 30
+update_mode: "check"
+update_repo: "Freeman235/landrive"

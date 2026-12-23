@@ -17,6 +17,7 @@ import (
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 	"gopkg.in/yaml.v3"
+	"landrive/shared/updater"
 )
 
 const (
@@ -99,8 +100,11 @@ type ClientConfig struct {
 	DiskCacheMB         int               `yaml:"disk_cache_mb"`
 	MountAsNetworkDrive bool              `yaml:"mount_as_network_drive"`
 	AsyncUploadEnabled  bool              `yaml:"async_upload_enabled"`
-	AutoRemountWatchdog bool              `yaml:"auto_remount_watchdog"`
-	Drives              []*DriveConfig    `yaml:"drives,omitempty"`
+	AutoRemountWatchdog  bool              `yaml:"auto_remount_watchdog"`
+	UpdateMode           string            `yaml:"update_mode,omitempty"` // "auto" | "check" | "off"
+	UpdateRepo           string            `yaml:"update_repo,omitempty"`
+	EncryptedGitHubToken string            `yaml:"encrypted_github_token,omitempty"`
+	Drives               []*DriveConfig    `yaml:"drives,omitempty"`
 	TrustedFingerprints map[string]string `yaml:"trusted_fingerprints"`
 
 	// Legacy v1 single-drive fields retained strictly for seamless automatic migration.
@@ -143,6 +147,8 @@ func Load(path string) (*ClientConfig, error) {
 		MountAsNetworkDrive: true,
 		AsyncUploadEnabled:  true,
 		AutoRemountWatchdog: true,
+		UpdateMode:          updater.ModeCheck,
+		UpdateRepo:          updater.DefaultRepo,
 		Drives:              []*DriveConfig{},
 		TrustedFingerprints: make(map[string]string),
 	}
@@ -514,6 +520,35 @@ func (c *ClientConfig) UpdateOptions(autoStart, minimizeToTray bool, fileInfoTim
 	c.mu.Unlock()
 	_ = SyncAutoStartRegistry(autoStart)
 	return err
+}
+
+func (c *ClientConfig) GetUpdateConfig() (mode, repo, token string, hasToken bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	mode = updater.NormalizeMode(c.UpdateMode)
+	repo = updater.NormalizeRepo(c.UpdateRepo)
+	hasToken = c.EncryptedGitHubToken != ""
+	if hasToken {
+		token = DecryptSecret(c.EncryptedGitHubToken)
+	}
+	return mode, repo, token, hasToken
+}
+
+func (c *ClientConfig) SetUpdateConfig(mode, repo, newToken string, clearToken bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.UpdateMode = updater.NormalizeMode(mode)
+	c.UpdateRepo = updater.NormalizeRepo(repo)
+	if clearToken {
+		c.EncryptedGitHubToken = ""
+	} else if strings.TrimSpace(newToken) != "" {
+		enc, err := EncryptSecret(strings.TrimSpace(newToken))
+		if err != nil {
+			return err
+		}
+		c.EncryptedGitHubToken = enc
+	}
+	return c.saveLocked()
 }
 
 func (c *ClientConfig) GetTrustedFingerprint(serverAddr string) string {

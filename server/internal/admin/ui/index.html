@@ -208,7 +208,7 @@
 
 <div id="appView" class="layout hidden">
   <aside class="sidebar">
-    <div class="brand">LanDrive <span class="badge">TLS 1.3</span></div>
+    <div class="brand">LanDrive <span class="badge" id="srvVersionBadge">v2.0.17</span></div>
     <button class="nav-btn active" data-tab="dashboard" onclick="switchTab('dashboard')">总览仪表盘</button>
     <button class="nav-btn" data-tab="handles" onclick="switchTab('handles')">文件占用与强制解锁</button>
     <button class="nav-btn" data-tab="shares" onclick="switchTab('shares')">共享目录与权限</button>
@@ -254,6 +254,47 @@
       <div class="card">
         <strong style="display:block;margin-bottom:12px;">共享目录宿主机磁盘容量状态</strong>
         <div id="diskList">加载中...</div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+          <strong>服务端自动更新（GitHub Releases）</strong>
+          <span id="srvUpdBadge" class="tag tag-amber">待检查</span>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-bottom:12px;">
+          <div class="field">
+            <label>自动检查策略</label>
+            <select id="srvUpdMode">
+              <option value="auto">自动检查并自动下载更新（校验 SHA-256）</option>
+              <option value="check">仅检查更新（默认 · 每 6 小时）</option>
+              <option value="off">不检查更新（仅手动检查）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>GitHub 仓库（owner/repo）</label>
+            <input id="srvUpdRepo" placeholder="Freeman235/landrive" />
+          </div>
+          <div class="field">
+            <label>GitHub Token（可选 · 私有仓库必填）</label>
+            <div style="display:flex;gap:6px;">
+              <input id="srvUpdToken" type="password" placeholder="留空保持不变" style="flex:1;" />
+              <button id="srvUpdClearTok" class="btn btn-ghost btn-sm hidden" onclick="saveServerUpdate(true)">清除</button>
+            </div>
+          </div>
+        </div>
+        <div id="srvUpdStatusBox" style="font-size:13px;line-height:1.8;color:var(--text);background:rgba(15,23,42,0.55);border:1px solid var(--border);border-radius:8px;padding:10px 12px;">加载中...</div>
+        <div id="srvUpdProgWrap" class="hidden" style="margin-top:8px;">
+          <div class="progress-track"><div id="srvUpdProgBar" class="progress-bar" style="width:0%"></div></div>
+          <div id="srvUpdProgText" style="font-size:12px;color:var(--muted);margin-top:4px;"></div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">
+          <button class="btn btn-sm" onclick="saveServerUpdate(false)">保存更新设置</button>
+          <button class="btn btn-ghost btn-sm" onclick="checkServerUpdate()">立即检查更新</button>
+          <button id="btnSrvUpdDownload" class="btn btn-ghost btn-sm hidden" onclick="downloadServerUpdate()">立即下载更新</button>
+          <button id="btnSrvUpdInstall" class="btn btn-sm hidden" style="background:#059669;" onclick="installServerUpdate()">静默一键升级服务端</button>
+          <a id="btnSrvUpdSaveLocal" class="btn btn-ghost btn-sm hidden" href="/api/update/download-file">下载安装包到本地</a>
+          <a id="btnSrvUpdRelease" class="btn btn-ghost btn-sm hidden" target="_blank" rel="noopener">查看 Release</a>
+        </div>
       </div>
     </section>
 
@@ -576,6 +617,8 @@ async function loadDashboard() {
     document.getElementById('statListen').textContent = d.rpc_listen;
     document.getElementById('certFpPretty').textContent = d.fingerprint_pretty;
     document.getElementById('certExpiry').textContent = d.cert_not_after;
+    if (d.version) document.getElementById('srvVersionBadge').textContent = 'v' + d.version;
+    if (d.update) renderServerUpdate(d.update);
 
     const wrap = document.getElementById('diskList');
     if (!d.shares_disk || d.shares_disk.length === 0) {
@@ -594,6 +637,113 @@ async function loadDashboard() {
       </div>`;
     }).join('');
   } catch (e) { toast(e.message); }
+}
+
+let lastServerUpdate = null;
+function renderServerUpdate(u) {
+  lastServerUpdate = u || {};
+  const modeSel = document.getElementById('srvUpdMode');
+  const repoInp = document.getElementById('srvUpdRepo');
+  const tokInp = document.getElementById('srvUpdToken');
+  const clrBtn = document.getElementById('srvUpdClearTok');
+  if (!modeSel) return;
+  if (document.activeElement !== modeSel) modeSel.value = u.mode || 'check';
+  if (document.activeElement !== repoInp) repoInp.value = u.repo || 'Freeman235/landrive';
+  tokInp.placeholder = u.has_token ? '已保存 Token（留空保持不变）' : '公开仓库留空；私有仓库填 PAT';
+  clrBtn.classList.toggle('hidden', !u.has_token);
+
+  const badge = document.getElementById('srvUpdBadge');
+  const mapB = {
+    idle: ['待检查', 'tag-amber'],
+    checking: ['检查中...', 'tag-amber'],
+    up_to_date: ['已是最新', 'tag-green'],
+    available: ['发现新版本', 'tag-amber'],
+    downloading: ['下载中...', 'tag-amber'],
+    downloaded: ['已下载校验通过', 'tag-green'],
+    error: ['检查失败', 'tag-red'],
+  };
+  const b = mapB[u.state] || ['待检查', 'tag-amber'];
+  badge.textContent = b[0];
+  badge.className = 'tag ' + b[1];
+
+  const lines = [];
+  lines.push(`<div>当前版本：<strong>v${esc(u.current_version || '2.0.17')}</strong> &nbsp;|&nbsp; GitHub 最新：<strong>${u.latest_version ? 'v' + esc(u.latest_version) : '-'}</strong> &nbsp;|&nbsp; 上次检查：${esc(u.last_checked_at || '尚未检查')}</div>`);
+  if (u.has_update) {
+    const okTag = u.verified ? '<span class="tag tag-green">SHA-256 已校验</span>' : '';
+    lines.push(`<div>安装包：<strong>${esc(u.asset_name || 'LanDrive-Server-Setup.exe')}</strong> (${u.asset_size ? fmtBytes(u.asset_size) : '-'}) ${okTag}</div>`);
+    if (u.download_path) lines.push(`<div style="color:#34d399;">已下载路径：${esc(u.download_path)}</div>`);
+    if (u.release_notes) {
+      const brief = u.release_notes.length > 360 ? u.release_notes.slice(0, 360) + '...' : u.release_notes;
+      lines.push(`<div style="margin-top:6px;white-space:pre-wrap;font-size:12px;color:var(--muted);max-height:120px;overflow:auto;">${esc(brief)}</div>`);
+    }
+  } else if (u.state === 'up_to_date') {
+    lines.push(`<div style="color:#34d399;">当前服务端已是 GitHub 最新正式版本。</div>`);
+  }
+  if (u.last_error) lines.push(`<div style="color:#f87171;">错误：${esc(u.last_error)}</div>`);
+  document.getElementById('srvUpdStatusBox').innerHTML = lines.join('');
+
+  const pw = document.getElementById('srvUpdProgWrap');
+  if (u.state === 'downloading') {
+    const pct = u.total_bytes > 0 ? Math.min(100, Math.round((u.downloaded_bytes / u.total_bytes) * 100)) : 0;
+    document.getElementById('srvUpdProgBar').style.width = pct + '%';
+    document.getElementById('srvUpdProgText').textContent = `已下载 ${fmtBytes(u.downloaded_bytes || 0)} / ${fmtBytes(u.total_bytes || 0)} (${pct}%)`;
+    pw.classList.remove('hidden');
+  } else {
+    pw.classList.add('hidden');
+  }
+
+  document.getElementById('btnSrvUpdDownload').classList.toggle('hidden', !(u.has_update && (u.state === 'available' || u.state === 'error')));
+  const ready = !!(u.has_update && u.state === 'downloaded');
+  document.getElementById('btnSrvUpdInstall').classList.toggle('hidden', !ready);
+  document.getElementById('btnSrvUpdSaveLocal').classList.toggle('hidden', !ready);
+  const rel = document.getElementById('btnSrvUpdRelease');
+  if (u.release_url) { rel.href = u.release_url; rel.classList.remove('hidden'); } else { rel.classList.add('hidden'); }
+}
+
+async function saveServerUpdate(clearTok) {
+  try {
+    const tokInp = document.getElementById('srvUpdToken');
+    const r = await api('/api/update', {
+      method: 'POST',
+      body: JSON.stringify({
+        mode: document.getElementById('srvUpdMode').value,
+        repo: document.getElementById('srvUpdRepo').value.trim(),
+        token: clearTok ? '' : tokInp.value.trim(),
+        clear_token: !!clearTok,
+      }),
+    });
+    tokInp.value = '';
+    if (r.update) renderServerUpdate(r.update);
+    toast('服务端自动更新设置已保存');
+  } catch (e) { toast('保存失败: ' + e.message); }
+}
+
+async function checkServerUpdate() {
+  try {
+    toast('正在检查 GitHub 最新版本...');
+    const r = await api('/api/update/check', { method: 'POST' });
+    if (r.update) renderServerUpdate(r.update);
+    if (r.error) toast('检查更新失败: ' + r.error);
+    else if (r.update && r.update.has_update) toast('发现服务端新版本 v' + r.update.latest_version);
+    else toast('当前服务端已是最新版本');
+  } catch (e) { toast('检查失败: ' + e.message); }
+}
+
+async function downloadServerUpdate() {
+  try {
+    const r = await api('/api/update/download', { method: 'POST' });
+    if (r.update) renderServerUpdate(r.update);
+    toast('已开始后台下载服务端更新包并校验 SHA-256');
+  } catch (e) { toast('启动下载失败: ' + e.message); }
+}
+
+async function installServerUpdate() {
+  const v = (lastServerUpdate && lastServerUpdate.latest_version) || '';
+  if (!confirm(`确认立即静默升级 LanDrive 服务端至 v${v}？\n升级期间服务将短暂重启（约 10~20 秒），客户端会自动重连。`)) return;
+  try {
+    await api('/api/update/install', { method: 'POST' });
+    toast('已启动服务端静默升级程序，服务将在数秒后自动重启，请稍后刷新页面');
+  } catch (e) { toast('启动升级失败: ' + e.message); }
 }
 
 function copyFingerprint() {

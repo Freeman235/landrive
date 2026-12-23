@@ -4,6 +4,8 @@ package ui
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"unsafe"
@@ -14,6 +16,7 @@ import (
 	"landrive/client/internal/upload"
 	"landrive/client/internal/vfs"
 	"landrive/shared/protocol"
+	"landrive/shared/updater"
 )
 
 var (
@@ -97,7 +100,52 @@ func RunApp(cfg *config.ClientConfig, mgr *vfs.DriveManager, startMinimized bool
 	uploader := upload.NewManager()
 	mgr.SetUploadManager(uploader)
 
-	console, err := NewWebConsole(cfg, mgr, uploader)
+	updMode, updRepo, updToken, _ := cfg.GetUpdateConfig()
+	updBase := os.Getenv("LOCALAPPDATA")
+	if updBase == "" {
+		updBase = os.TempDir()
+	}
+	var lastNotifiedUpdateVer string
+	var lastNotifiedDownloadedVer string
+	var updNotifyMu sync.Mutex
+
+	var console *WebConsole
+	upd := updater.NewManager(updater.Options{
+		CurrentVersion: updater.CurrentVersion,
+		AssetName:      "LanDrive-Client-Setup.exe",
+		DownloadDir:    filepath.Join(updBase, "LanDrive", "Updates"),
+		Mode:           updMode,
+		Repo:           updRepo,
+		Token:          updToken,
+		OnLog: func(level, msg string) {
+			if level == "WARN" || level == "ERROR" {
+				applog.Warn("UPDATE", "", "%s", msg)
+			} else {
+				applog.Info("UPDATE", "", "%s", msg)
+			}
+		},
+		OnChange: func(st updater.Status) {
+			if console != nil {
+				console.BroadcastUpdate(st)
+			}
+			if !st.HasUpdate || st.LatestVersion == "" {
+				return
+			}
+			updNotifyMu.Lock()
+			defer updNotifyMu.Unlock()
+			if st.State == updater.StateDownloaded && st.Verified && lastNotifiedDownloadedVer != st.LatestVersion {
+				lastNotifiedDownloadedVer = st.LatestVersion
+				lastNotifiedUpdateVer = st.LatestVersion
+				ShowBalloonNotification("LanDrive 新版本已下载就绪", fmt.Sprintf("v%s 安装包已下载并通过 SHA-256 校验，请在「选项」中点击一键安装。", st.LatestVersion))
+			} else if st.State == updater.StateAvailable && st.Mode == updater.ModeCheck && lastNotifiedUpdateVer != st.LatestVersion {
+				lastNotifiedUpdateVer = st.LatestVersion
+				ShowBalloonNotification("发现 LanDrive 新版本", fmt.Sprintf("GitHub 已发布 v%s（当前 v%s），可打开客户端「选项」下载更新。", st.LatestVersion, st.CurrentVersion))
+			}
+		},
+	})
+
+	var err error
+	console, err = NewWebConsole(cfg, mgr, uploader, upd)
 	if err != nil {
 		ShowInfoBox("LanDrive 启动失败", "无法初始化本地控制面板："+err.Error(), true)
 		return
@@ -145,7 +193,8 @@ func RunApp(cfg *config.ClientConfig, mgr *vfs.DriveManager, startMinimized bool
 	}
 
 	st := vfs.EnsureWinFspEnv()
-	applog.Info("SYSTEM", "", "LanDrive v2.0.16 已启动，%s", st.DiagnosticMsg)
+	applog.Info("SYSTEM", "", "LanDrive v%s 已启动，%s", updater.CurrentVersion, st.DiagnosticMsg)
+	upd.Start()
 
 	// Lock the Win32 tray message loop onto a dedicated OS thread.
 	runtime.LockOSThread()
@@ -227,6 +276,7 @@ func RunApp(cfg *config.ClientConfig, mgr *vfs.DriveManager, startMinimized bool
 
 	shutdownAll := func(hwnd uintptr) {
 		quitOnce.Do(func() {
+			upd.Stop()
 			CleanupBalloonIcon()
 			CleanupWindowIcons()
 			mgr.Close()
