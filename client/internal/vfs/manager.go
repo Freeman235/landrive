@@ -4,6 +4,7 @@ package vfs
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +16,15 @@ import (
 	"landrive/client/internal/upload"
 	"landrive/shared/protocol"
 )
+
+type lanDriveController interface {
+	MarkHandleRevoked(remoteID uint64, relPath, reason string)
+	SwapSession(newSess *transport.Session)
+}
+
+func useLegacyFuseForLanDrive() bool {
+	return strings.TrimSpace(os.Getenv("LANDRIVE_LEGACY_FUSE")) == "1"
+}
 
 // DriveRuntimeView merges persistent DriveConfig with live mount state and capacity metrics for UI display.
 type DriveRuntimeView struct {
@@ -40,9 +50,9 @@ type mountedEntry struct {
 	volumePrefix     string
 	mountMgr         bool
 	mirroredTarget   string
-	host             *fuse.FileSystemHost
-	fsImpl           MountableFS
-	ldFS             *LanDriveFS
+	host             MountHost
+	fsImpl           MountBackend
+	ldFS             lanDriveController
 	ldSess           *transport.Session
 	connecting       bool
 	connected        bool
@@ -280,7 +290,7 @@ func (m *DriveManager) DisconnectAll() {
 
 func (m *DriveManager) ClearAllCaches() {
 	m.mu.Lock()
-	list := make([]MountableFS, 0, len(m.entries))
+	list := make([]MountBackend, 0, len(m.entries))
 	for _, e := range m.entries {
 		if e.connected && e.fsImpl != nil {
 			list = append(list, e.fsImpl)
@@ -311,7 +321,7 @@ func (m *DriveManager) GetDiskCacheStats() DiskCacheStats {
 
 func (m *DriveManager) GetTotalCacheStats() CacheStats {
 	m.mu.Lock()
-	list := make([]MountableFS, 0, len(m.entries))
+	list := make([]MountBackend, 0, len(m.entries))
 	for _, e := range m.entries {
 		if e.connected && e.fsImpl != nil {
 			list = append(list, e.fsImpl)
@@ -369,8 +379,10 @@ func (m *DriveManager) Connect(driveID string) error {
 
 	applog.Info(strings.ToUpper(drv.Protocol), driveID, "开始连接磁盘「%s」至 %s ...", drv.Name, entry.driveLetter)
 
-	var fsImpl MountableFS
-	var ldFS *LanDriveFS
+	var fsImpl MountBackend
+	var legacyFS MountableFS
+	var nativeFS *LanDriveNativeFS
+	var ldFS lanDriveController
 	var ldSess *transport.Session
 	var volName string
 	var err error
@@ -424,18 +436,29 @@ func (m *DriveManager) Connect(driveID string) error {
 			},
 		})
 		if err == nil {
-			ldFS = NewLanDriveFS(driveID, entry.driveLetter, ldSess, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache, uploader, asyncUpload)
-			fsImpl = ldFS
+			if useLegacyFuseForLanDrive() {
+				leg := NewLanDriveFS(driveID, entry.driveLetter, ldSess, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache, uploader, asyncUpload)
+				ldFS = leg
+				legacyFS = leg
+				fsImpl = leg
+			} else {
+				nativeFS = NewLanDriveNativeFS(driveID, entry.driveLetter, ldSess, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache, uploader, asyncUpload)
+				ldFS = nativeFS
+				fsImpl = nativeFS
+			}
 		}
 
 	case config.ProtoSMB:
-		fsImpl, err = NewSMBUnionFS(drv, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache, uploader, asyncUpload)
+		sfs, sErr := NewSMBUnionFS(drv, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache, uploader, asyncUpload)
+		legacyFS, fsImpl, err = sfs, sfs, sErr
 
 	case config.ProtoSFTP:
-		fsImpl, err = NewSFTPFS(drv, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache, uploader, asyncUpload)
+		sfs, sErr := NewSFTPFS(drv, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache, uploader, asyncUpload)
+		legacyFS, fsImpl, err = sfs, sfs, sErr
 
 	case config.ProtoWebDAV:
-		fsImpl, err = NewWebDAVFS(drv, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache, uploader, asyncUpload)
+		wfs, wErr := NewWebDAVFS(drv, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache, uploader, asyncUpload)
+		legacyFS, fsImpl, err = wfs, wfs, wErr
 
 	default:
 		err = fmt.Errorf("不支持的协议类型: %s", drv.Protocol)
@@ -484,9 +507,21 @@ func (m *DriveManager) Connect(driveID string) error {
 		return nil
 	}
 
-	host, usedMountMgr, mErr := mountFuseHost(fsImpl, entry.driveLetter, volName, volumePrefix, fileInfoTimeoutMs, drv.ReadOnly, func() {
+	var host MountHost
+	var usedMountMgr bool
+	var mErr error
+	onExit := func() {
 		m.handleUnexpectedMountExit(driveID, entry)
-	})
+	}
+	if nativeFS != nil {
+		host, usedMountMgr, mErr = mountNativeHost(nativeFS, entry.driveLetter, volName, volumePrefix, fileInfoTimeoutMs, drv.ReadOnly, onExit)
+	} else {
+		var fh *fuse.FileSystemHost
+		fh, usedMountMgr, mErr = mountFuseHost(legacyFS, entry.driveLetter, volName, volumePrefix, fileInfoTimeoutMs, drv.ReadOnly, onExit)
+		if mErr == nil && fh != nil {
+			host = fuseHostAdapter{host: fh}
+		}
+	}
 	if mErr != nil {
 		fsImpl.CloseBackend()
 		m.mu.Lock()

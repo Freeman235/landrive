@@ -64,8 +64,14 @@ type Session struct {
 	SessionID         string
 	Role              string
 	AccessLevel       string
+	ServerCaps        uint32
 	FingerprintPretty string
 	FingerprintHex    string
+}
+
+// HasCap reports whether the server advertised the given capability bit during AuthResp.
+func (s *Session) HasCap(capBit uint32) bool {
+	return s != nil && (s.ServerCaps&capBit) != 0
 }
 
 var (
@@ -160,6 +166,7 @@ func Dial(opts DialOptions) (*Session, error) {
 	s.SessionID = authResp.SessionID
 	s.Role = authResp.Role
 	s.AccessLevel = authResp.AccessLevel
+	s.ServerCaps = authResp.ServerCaps
 
 	go s.acceptPushLoop()
 	go s.heartbeatLoop()

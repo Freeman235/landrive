@@ -264,7 +264,7 @@ func isPermanentAuthOrCertError(err error) bool {
 	return false
 }
 
-func checkBackendHealth(fsImpl MountableFS, timeout time.Duration) error {
+func checkBackendHealth(fsImpl MountBackend, timeout time.Duration) error {
 	if fsImpl == nil {
 		return nil
 	}

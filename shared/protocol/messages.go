@@ -14,6 +14,50 @@ type AuthReq struct {
 	ShareName      string `json:"share_name"`
 }
 
+// Server capability bits negotiated in AuthResp.ServerCaps while keeping ProtocolVersion = 0x01.
+const (
+	ServerCapCanonicalPath     uint32 = 1 << 0
+	ServerCapNativeOpenFlags   uint32 = 1 << 1
+	ServerCapBasicInfoByHandle uint32 = 1 << 2
+	ServerCapCleanupDelete     uint32 = 1 << 3
+	ServerCapReadDirPattern    uint32 = 1 << 4
+	ServerCapReadDirFileID     uint32 = 1 << 5
+)
+
+// Native Win32 open flags carried in OpenCreateReq.OpenFlags.
+const (
+	OpenFlagBackupSemantics  uint32 = 1 << 0
+	OpenFlagDirectoryOnly    uint32 = 1 << 1
+	OpenFlagNonDirectoryOnly uint32 = 1 << 2
+	OpenFlagDeleteOnClose    uint32 = 1 << 3
+)
+
+// OpenAction values returned in OpenCreateResp.OpenAction.
+const (
+	OpenActionUnknown     uint32 = 0
+	OpenActionCreated     uint32 = 1
+	OpenActionOpened      uint32 = 2
+	OpenActionOverwritten uint32 = 3
+)
+
+// PreserveTimeMask bits for SetTimesReq (NT -1 freeze semantics: keep timestamp untouched).
+const (
+	PreserveCreationTime uint32 = 1 << 0
+	PreserveAccessTime   uint32 = 1 << 1
+	PreserveModifyTime   uint32 = 1 << 2
+	PreserveChangeTime   uint32 = 1 << 3
+)
+
+// CleanupFlags mirrors WinFsp FspCleanup* flags passed optionally on OpClose.
+const (
+	CleanupFlagDelete            uint32 = 0x01
+	CleanupFlagSetAllocationSize uint32 = 0x02
+	CleanupFlagSetArchiveBit     uint32 = 0x10
+	CleanupFlagSetLastAccessTime uint32 = 0x20
+	CleanupFlagSetLastWriteTime  uint32 = 0x40
+	CleanupFlagSetChangeTime     uint32 = 0x80
+)
+
 // AuthResp is returned on OpAuth (0x01).
 type AuthResp struct {
 	BaseResp
@@ -23,6 +67,7 @@ type AuthResp struct {
 	Role        string `json:"role,omitempty"`
 	AccessLevel string `json:"access_level,omitempty"`
 	QuotaBytes  int64  `json:"quota_bytes,omitempty"`
+	ServerCaps  uint32 `json:"server_caps,omitempty"`
 }
 
 // HeartbeatReq is sent every 10s on OpHeartbeat (0x02).
@@ -56,6 +101,9 @@ type AttrEntry struct {
 	CreationTimeNs int64  `json:"creation_time_ns"`
 	AccessTimeNs   int64  `json:"access_time_ns"`
 	ModifyTimeNs   int64  `json:"modify_time_ns"`
+	ChangeTimeNs   int64  `json:"change_time_ns,omitempty"`
+	AllocationSize int64  `json:"allocation_size,omitempty"`
+	IndexNumber    uint64 `json:"index_number,omitempty"`
 }
 
 // GetAttrReq is sent on OpGetAttr (0x10).
@@ -70,11 +118,15 @@ type GetAttrResp struct {
 	Attr AttrEntry `json:"attr"`
 }
 
-// ReadDirReq is sent on OpReadDir (0x11) with pagination support for large directories.
+// ReadDirReq is sent on OpReadDir (0x11) with pagination, optional pattern pushdown, and handle-based bulk enumeration.
 type ReadDirReq struct {
-	RelPath string `json:"rel_path"`
-	Offset  int    `json:"offset"`
-	Limit   int    `json:"limit"`
+	RelPath       string `json:"rel_path"`
+	Offset        int    `json:"offset"`
+	Limit         int    `json:"limit"`
+	Pattern       string `json:"pattern,omitempty"`
+	HandleID      uint64 `json:"handle_id,omitempty"`
+	Restart       bool   `json:"restart,omitempty"`
+	IncludeFileID bool   `json:"include_file_id,omitempty"`
 }
 
 // ReadDirResp is returned on OpReadDir (0x11).
@@ -103,18 +155,24 @@ type OpenCreateReq struct {
 	ShareMode           uint32 `json:"share_mode"`
 	CreationDisposition uint32 `json:"creation_disposition"`
 	Attributes          uint32 `json:"attributes"`
+	OpenFlags           uint32 `json:"open_flags,omitempty"`
+	AllocationSize      int64  `json:"allocation_size,omitempty"`
 }
 
 // OpenCreateResp is returned on OpOpenCreate (0x20).
 type OpenCreateResp struct {
 	BaseResp
-	HandleID uint64    `json:"handle_id"`
-	Attr     AttrEntry `json:"attr"`
+	HandleID         uint64    `json:"handle_id"`
+	Attr             AttrEntry `json:"attr"`
+	CanonicalRelPath string    `json:"canonical_rel_path,omitempty"`
+	OpenAction       uint32    `json:"open_action,omitempty"`
 }
 
 // CloseReq is sent on OpClose (0x21).
 type CloseReq struct {
-	HandleID uint64 `json:"handle_id"`
+	HandleID      uint64 `json:"handle_id"`
+	DeleteOnClose bool   `json:"delete_on_close,omitempty"`
+	CleanupFlags  uint32 `json:"cleanup_flags,omitempty"`
 }
 
 // CloseResp is returned on OpClose (0x21).
@@ -149,6 +207,7 @@ type RenameReq struct {
 	OldPath         string `json:"old_path"`
 	NewPath         string `json:"new_path"`
 	ReplaceExisting bool   `json:"replace_existing"`
+	HandleID        uint64 `json:"handle_id,omitempty"`
 }
 
 // RenameResp is returned on OpRename (0x26).
@@ -166,19 +225,36 @@ type UnlinkResp struct {
 	BaseResp
 }
 
-// SetTimesReq is sent on OpSetTimes (0x28).
+// SetTimesReq is sent on OpSetTimes (0x28), upgraded to carry FileBasicInfo semantics.
 type SetTimesReq struct {
-	RelPath        string `json:"rel_path"`
-	HandleID       uint64 `json:"handle_id,omitempty"`
-	CreationTimeNs int64  `json:"creation_time_ns"`
-	AccessTimeNs   int64  `json:"access_time_ns"`
-	ModifyTimeNs   int64  `json:"modify_time_ns"`
-	Attributes     uint32 `json:"attributes"`
-	SetAttributes  bool   `json:"set_attributes"`
+	RelPath          string `json:"rel_path"`
+	HandleID         uint64 `json:"handle_id,omitempty"`
+	CreationTimeNs   int64  `json:"creation_time_ns"`
+	AccessTimeNs     int64  `json:"access_time_ns"`
+	ModifyTimeNs     int64  `json:"modify_time_ns"`
+	ChangeTimeNs     int64  `json:"change_time_ns,omitempty"`
+	PreserveTimeMask uint32 `json:"preserve_time_mask,omitempty"`
+	Attributes       uint32 `json:"attributes"`
+	SetAttributes    bool   `json:"set_attributes"`
+	ReturnAttr       bool   `json:"return_attr,omitempty"`
 }
 
 // SetTimesResp is returned on OpSetTimes (0x28).
 type SetTimesResp struct {
+	BaseResp
+	Attr *AttrEntry `json:"attr,omitempty"`
+}
+
+// SetDeleteReq is sent on OpSetDelete (0x29) for two-phase Windows delete disposition checks and toggles.
+type SetDeleteReq struct {
+	HandleID   uint64 `json:"handle_id,omitempty"`
+	RelPath    string `json:"rel_path"`
+	DeleteFile bool   `json:"delete_file"`
+	CheckOnly  bool   `json:"check_only,omitempty"`
+}
+
+// SetDeleteResp is returned on OpSetDelete (0x29).
+type SetDeleteResp struct {
 	BaseResp
 }
 

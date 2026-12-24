@@ -42,8 +42,19 @@ type Entry struct {
 	OSHandle       windows.Handle
 	RevokePush     RevokeCallback
 
-	ioMu   sync.RWMutex
-	closed bool
+	ioMu      sync.RWMutex
+	dirEnumMu sync.Mutex
+	closed    bool
+}
+
+// LockDirEnum serializes handle-based directory enumeration (GetFileInformationByHandleEx) on this handle.
+func (e *Entry) LockDirEnum() {
+	e.dirEnumMu.Lock()
+}
+
+// UnlockDirEnum releases the directory enumeration lock on this handle.
+func (e *Entry) UnlockDirEnum() {
+	e.dirEnumMu.Unlock()
 }
 
 // AcquireHandle pins OSHandle under a shared read lock so CloseHandle cannot recycle it mid-syscall.
@@ -319,6 +330,33 @@ func (t *Table) removeFromIndexLocked(e *Entry) {
 	}
 }
 
+// UpdatePath atomically updates RelPath, NormRelPath, FullPath, and the pathIdx secondary index for an open handle.
+// Lock order strictly follows sh.mu -> idxMu.
+func (t *Table) UpdatePath(id uint64, sessionID, relPath, fullPath string) bool {
+	sh := &t.shards[id%numShards]
+	sh.mu.Lock()
+	e, ok := sh.items[id]
+	if !ok || (sessionID != "" && e.SessionID != sessionID) {
+		sh.mu.Unlock()
+		return false
+	}
+	t.idxMu.Lock()
+	t.removeFromIndexLocked(e)
+	e.RelPath = relPath
+	e.NormRelPath = normalizeRelForMatch(relPath)
+	e.FullPath = fullPath
+	newKey := pathKey{ShareID: e.ShareID, NormRelPath: e.NormRelPath}
+	bucket := t.pathIdx[newKey]
+	if bucket == nil {
+		bucket = make(map[uint64]*Entry, 1)
+		t.pathIdx[newKey] = bucket
+	}
+	bucket[id] = e
+	t.idxMu.Unlock()
+	sh.mu.Unlock()
+	return true
+}
+
 // Get retrieves an open handle entry and updates its activity timestamp.
 func (t *Table) Get(id uint64) (*Entry, bool) {
 	sh := &t.shards[id%numShards]
@@ -434,7 +472,7 @@ func (t *Table) FindSessionWriteHandle(shareID int64, relPath, sessionID string)
 	var candidate *Entry
 	t.idxMu.RLock()
 	for _, e := range t.pathIdx[key] {
-		if e.SessionID == sessionID && (e.AccessMode&0x40000000) != 0 {
+		if e.SessionID == sessionID && (e.AccessMode&0x40000006) != 0 {
 			candidate = e
 			break
 		}
@@ -468,7 +506,7 @@ func (t *Table) FindConflictingHandle(shareID int64, relPath, excludeSessionID s
 		if e.SessionID == excludeSessionID {
 			continue
 		}
-		if (e.AccessMode & 0x40010000) != 0 {
+		if (e.AccessMode & 0x40010006) != 0 {
 			best = e
 			break
 		}

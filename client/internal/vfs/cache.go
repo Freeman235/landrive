@@ -571,6 +571,9 @@ type CachedAttr struct {
 	CreationTimeNs int64
 	AccessTimeNs   int64
 	ModifyTimeNs   int64
+	ChangeTimeNs   int64
+	AllocationSize int64
+	IndexNumber    uint64
 }
 
 type metaAttrEntry struct {

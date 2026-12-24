@@ -12,6 +12,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,6 +35,17 @@ const (
 	unauthedConnTimeout  = 15 * time.Second
 	authFailWindow       = 1 * time.Minute
 	authMaxFailsPerIP    = 15
+
+	// Fine-grained NT write access mask covering GENERIC_WRITE, GENERIC_ALL, WRITE_OWNER, WRITE_DAC,
+	// DELETE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_EA, FILE_APPEND_DATA, and FILE_WRITE_DATA.
+	ntWriteAccessMask uint32 = 0x500D0116
+
+	allServerCaps uint32 = protocol.ServerCapCanonicalPath |
+		protocol.ServerCapNativeOpenFlags |
+		protocol.ServerCapBasicInfoByHandle |
+		protocol.ServerCapCleanupDelete |
+		protocol.ServerCapReadDirPattern |
+		protocol.ServerCapReadDirFileID
 )
 
 var readBufPool = sync.Pool{
@@ -337,6 +349,8 @@ func (s *Server) dispatchFrame(cc *connContext, stream net.Conn, f *protocol.Fra
 		return s.handleUnlink(sess, stream, f)
 	case protocol.OpSetTimes:
 		return s.handleSetTimes(sess, stream, f)
+	case protocol.OpSetDelete:
+		return s.handleSetDelete(sess, stream, f)
 	case protocol.OpListLocks:
 		return s.handleListLocks(sess, stream, f)
 	case protocol.OpForceUnlock:
@@ -439,6 +453,7 @@ func (s *Server) handleAuth(cc *connContext, stream net.Conn, f *protocol.Frame)
 		Role:        u.Role,
 		AccessLevel: level,
 		QuotaBytes:  sh.QuotaBytes,
+		ServerCaps:  allServerCaps,
 	})
 }
 
@@ -511,13 +526,34 @@ func (s *Server) handleReadDir(sess *authSession, stream net.Conn, f *protocol.F
 			BaseResp: protocol.BaseResp{Code: code},
 		})
 	}
+	if req.HandleID != 0 && req.Pattern == "" {
+		if entry, ok := s.handleTable.Get(req.HandleID); ok && entry.SessionID == sess.sessionID {
+			entry.LockDirEnum()
+			if oh, hOK := entry.AcquireHandle(); hOK {
+				entries, hasMore, rCode := winfs.ReadDirByHandle(oh, req.Restart, req.Limit)
+				entry.ReleaseHandle()
+				entry.UnlockDirEnum()
+				if rCode != protocol.ErrNotSupported {
+					return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.ReadDirResp{
+						BaseResp:   protocol.BaseResp{Code: rCode},
+						Entries:    entries,
+						HasMore:    hasMore,
+						NextOffset: req.Offset + len(entries),
+					})
+				}
+			} else {
+				entry.UnlockDirEnum()
+			}
+		}
+	}
+
 	fullPath, pCode := winfs.ResolveSafePath(sh.HostPath, req.RelPath)
 	if pCode != protocol.ErrOK {
 		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.ReadDirResp{
 			BaseResp: protocol.BaseResp{Code: pCode},
 		})
 	}
-	entries, hasMore, nextOffset, rCode := winfs.ReadDirPaged(fullPath, req.Offset, req.Limit)
+	entries, hasMore, nextOffset, rCode := winfs.ReadDirPagedWithPattern(fullPath, req.Pattern, req.Offset, req.Limit)
 	return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.ReadDirResp{
 		BaseResp:   protocol.BaseResp{Code: rCode},
 		Entries:    entries,
@@ -578,8 +614,10 @@ func (s *Server) handleOpenCreate(cc *connContext, sess *authSession, stream net
 		})
 	}
 
-	wantsWrite := (req.DesiredAccess&(protocol.AccessGenericWrite|protocol.AccessDelete)) != 0 ||
-		req.CreationDisposition != protocol.OpenExisting
+	wantsWrite := (req.DesiredAccess&ntWriteAccessMask) != 0 ||
+		req.CreationDisposition != protocol.OpenExisting ||
+		(req.OpenFlags&protocol.OpenFlagDeleteOnClose) != 0 ||
+		req.AllocationSize > 0
 
 	sh, _, code := s.aclCache.CheckAccess(sess.userID, sess.shareID, wantsWrite)
 	if code != protocol.ErrOK {
@@ -595,15 +633,20 @@ func (s *Server) handleOpenCreate(cc *connContext, sess *authSession, stream net
 		})
 	}
 
-	osHandle, attr, oCode := winfs.OpenFilePassthrough(
+	osHandle, attr, openAction, oCode := winfs.OpenFilePassthroughEx(
 		fullPath,
 		req.DesiredAccess,
 		req.ShareMode,
 		req.CreationDisposition,
 		req.Attributes,
+		req.OpenFlags,
+		req.AllocationSize,
 	)
+	var canonicalRel string
 	if oCode == protocol.ErrOK {
-		if vCode := winfs.VerifyHandleWithinRoot(osHandle, sh.HostPath); vCode != protocol.ErrOK {
+		var vCode protocol.ErrCode
+		canonicalRel, vCode = winfs.VerifyAndNormalizeHandle(osHandle, sh.HostPath)
+		if vCode != protocol.ErrOK {
 			_ = windows.CloseHandle(osHandle)
 			osHandle = windows.InvalidHandle
 			oCode = vCode
@@ -617,10 +660,12 @@ func (s *Server) handleOpenCreate(cc *connContext, sess *authSession, stream net
 			if req.CreationDisposition == protocol.CreateAlways || req.CreationDisposition == protocol.TruncateExisting {
 				_ = winfs.TruncateHandle(dupHandle, 0)
 			}
-			dupAttr, dCode := winfs.GetAttrByHandle(dupHandle, req.RelPath)
+			dupAttr, dCode := winfs.GetAttrByHandle(dupHandle, filepath.Base(fullPath))
 			if dCode == protocol.ErrOK {
 				osHandle = dupHandle
 				attr = dupAttr
+				openAction = protocol.OpenActionOpened
+				canonicalRel, _ = winfs.VerifyAndNormalizeHandle(osHandle, sh.HostPath)
 				oCode = protocol.ErrOK
 			} else {
 				_ = windows.CloseHandle(dupHandle)
@@ -658,9 +703,11 @@ func (s *Server) handleOpenCreate(cc *connContext, sess *authSession, stream net
 	})
 
 	return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.OpenCreateResp{
-		BaseResp: protocol.BaseResp{Code: protocol.ErrOK},
-		HandleID: hid,
-		Attr:     attr,
+		BaseResp:         protocol.BaseResp{Code: protocol.ErrOK},
+		HandleID:         hid,
+		Attr:             attr,
+		CanonicalRelPath: canonicalRel,
+		OpenAction:       openAction,
 	})
 }
 
@@ -671,9 +718,75 @@ func (s *Server) handleClose(sess *authSession, stream net.Conn, f *protocol.Fra
 			BaseResp: protocol.BaseResp{Code: protocol.ErrInvalidArg},
 		})
 	}
+	if !req.DeleteOnClose {
+		s.handleTable.CloseAndDelete(req.HandleID, sess.sessionID)
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.CloseResp{
+			BaseResp: protocol.BaseResp{Code: protocol.ErrOK},
+		})
+	}
+
+	sh, _, aCode := s.aclCache.CheckAccess(sess.userID, sess.shareID, true)
+	if aCode != protocol.ErrOK {
+		s.handleTable.CloseAndDelete(req.HandleID, sess.sessionID)
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.CloseResp{
+			BaseResp: protocol.BaseResp{Code: aCode},
+		})
+	}
+	entry, ok := s.handleTable.Get(req.HandleID)
+	if !ok || entry.SessionID != sess.sessionID {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.CloseResp{
+			BaseResp: protocol.BaseResp{Code: protocol.ErrInvalidHandle},
+		})
+	}
+	cleanFull := filepath.Clean(entry.FullPath)
+	cleanRoot := filepath.Clean(sh.HostPath)
+	if strings.EqualFold(cleanFull, cleanRoot) {
+		s.handleTable.CloseAndDelete(req.HandleID, sess.sessionID)
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.CloseResp{
+			BaseResp: protocol.BaseResp{Code: protocol.ErrPermissionDenied, Message: "cannot delete share root"},
+		})
+	}
+
+	relPath := entry.RelPath
+	var delCode protocol.ErrCode = protocol.ErrInvalidHandle
+	isDir := false
+	if oh, hOK := entry.AcquireHandle(); hOK {
+		if attr, gCode := winfs.GetAttrByHandle(oh, filepath.Base(cleanFull)); gCode == protocol.ErrOK {
+			isDir = attr.IsDir
+		}
+		delCode = winfs.SetDeleteDispositionByHandle(oh, true)
+		entry.ReleaseHandle()
+	}
 	s.handleTable.CloseAndDelete(req.HandleID, sess.sessionID)
+
+	if delCode == protocol.ErrPermissionDenied || delCode == protocol.ErrNotSupported || delCode == protocol.ErrInvalidHandle {
+		if isDir {
+			delCode = winfs.Rmdir(cleanFull)
+		} else {
+			delCode = winfs.Unlink(cleanFull)
+		}
+	}
+	var msg string
+	if delCode == protocol.ErrSharingViolation {
+		msg = s.emitLockConflict(sess, sh.ID, sh.Name, relPath, cleanFull)
+	}
+	if delCode == protocol.ErrOK {
+		uid := sess.userID
+		typ := "file"
+		if isDir {
+			typ = "directory"
+		}
+		s.store.EnqueueAudit(db.AuditEvent{
+			UserID:     &uid,
+			Username:   sess.username,
+			ClientIP:   sess.clientIP,
+			Action:     "DELETE",
+			TargetPath: sess.shareName + ":" + relPath,
+			Detail:     map[string]interface{}{"type": typ, "via": "cleanup"},
+		})
+	}
 	return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.CloseResp{
-		BaseResp: protocol.BaseResp{Code: protocol.ErrOK},
+		BaseResp: protocol.BaseResp{Code: delCode, Message: msg},
 	})
 }
 
@@ -832,6 +945,9 @@ func (s *Server) handleRename(sess *authSession, stream net.Conn, f *protocol.Fr
 		_ = s.emitLockConflict(sess, sh.ID, sh.Name, req.OldPath, oldFull)
 	}
 	if rCode == protocol.ErrOK {
+		if req.HandleID != 0 {
+			s.handleTable.UpdatePath(req.HandleID, sess.sessionID, req.NewPath, newFull)
+		}
 		uid := sess.userID
 		s.store.EnqueueAudit(db.AuditEvent{
 			UserID:     &uid,
@@ -918,18 +1034,125 @@ func (s *Server) handleSetTimes(sess *authSession, stream net.Conn, f *protocol.
 				if fullPath == "" {
 					fullPath = entry.FullPath
 				}
-				stCode := winfs.SetTimesAndAttrs(fullPath, oh, req.CreationTimeNs, req.AccessTimeNs, req.ModifyTimeNs, req.Attributes, req.SetAttributes)
+				stCode := winfs.SetBasicInfoByHandle(fullPath, oh, req.CreationTimeNs, req.AccessTimeNs, req.ModifyTimeNs, req.ChangeTimeNs, req.PreserveTimeMask, req.Attributes, req.SetAttributes)
+				var respAttr *protocol.AttrEntry
+				if stCode == protocol.ErrOK && req.ReturnAttr {
+					if a, gCode := winfs.GetAttrByHandle(oh, filepath.Base(fullPath)); gCode == protocol.ErrOK {
+						respAttr = &a
+					}
+				}
 				entry.ReleaseHandle()
 				return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.SetTimesResp{
 					BaseResp: protocol.BaseResp{Code: stCode},
+					Attr:     respAttr,
 				})
 			}
 		}
 	}
 
-	stCode := winfs.SetTimesAndAttrs(fullPath, 0, req.CreationTimeNs, req.AccessTimeNs, req.ModifyTimeNs, req.Attributes, req.SetAttributes)
+	stCode := winfs.SetBasicInfoByHandle(fullPath, 0, req.CreationTimeNs, req.AccessTimeNs, req.ModifyTimeNs, req.ChangeTimeNs, req.PreserveTimeMask, req.Attributes, req.SetAttributes)
+	var respAttr *protocol.AttrEntry
+	if stCode == protocol.ErrOK && req.ReturnAttr && fullPath != "" {
+		if a, gCode := winfs.GetAttr(fullPath); gCode == protocol.ErrOK {
+			respAttr = &a
+		}
+	}
 	return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.SetTimesResp{
 		BaseResp: protocol.BaseResp{Code: stCode},
+		Attr:     respAttr,
+	})
+}
+
+func (s *Server) handleSetDelete(sess *authSession, stream net.Conn, f *protocol.Frame) error {
+	var req protocol.SetDeleteReq
+	if err := json.Unmarshal(f.Payload, &req); err != nil {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.SetDeleteResp{
+			BaseResp: protocol.BaseResp{Code: protocol.ErrInvalidArg},
+		})
+	}
+	sh, _, code := s.aclCache.CheckAccess(sess.userID, sess.shareID, true)
+	if code != protocol.ErrOK {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.SetDeleteResp{
+			BaseResp: protocol.BaseResp{Code: code},
+		})
+	}
+
+	var entry *handle.Entry
+	var fullPath string
+	relPath := req.RelPath
+	if req.HandleID != 0 {
+		if e, ok := s.handleTable.Get(req.HandleID); ok && e.SessionID == sess.sessionID {
+			entry = e
+			fullPath = e.FullPath
+			if relPath == "" {
+				relPath = e.RelPath
+			}
+		}
+	}
+	if fullPath == "" {
+		var pCode protocol.ErrCode
+		fullPath, pCode = winfs.ResolveSafePath(sh.HostPath, relPath)
+		if pCode != protocol.ErrOK {
+			return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.SetDeleteResp{
+				BaseResp: protocol.BaseResp{Code: pCode},
+			})
+		}
+	}
+	if strings.EqualFold(filepath.Clean(fullPath), filepath.Clean(sh.HostPath)) {
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.SetDeleteResp{
+			BaseResp: protocol.BaseResp{Code: protocol.ErrPermissionDenied, Message: "cannot delete share root"},
+		})
+	}
+
+	if req.CheckOnly {
+		attr, aCode := winfs.GetAttr(fullPath)
+		if aCode != protocol.ErrOK {
+			return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.SetDeleteResp{
+				BaseResp: protocol.BaseResp{Code: aCode},
+			})
+		}
+		if !attr.IsDir && (attr.Attributes&protocol.FileAttrReadonly) != 0 {
+			return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.SetDeleteResp{
+				BaseResp: protocol.BaseResp{Code: protocol.ErrPermissionDenied, Message: "file is read-only"},
+			})
+		}
+		if attr.IsDir {
+			empty, eCode := winfs.IsDirEmpty(fullPath)
+			if eCode != protocol.ErrOK {
+				return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.SetDeleteResp{
+					BaseResp: protocol.BaseResp{Code: eCode},
+				})
+			}
+			if !empty {
+				return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.SetDeleteResp{
+					BaseResp: protocol.BaseResp{Code: protocol.ErrDirNotEmpty},
+				})
+			}
+		}
+		if holder, _ := s.handleTable.FindConflictingHandle(sh.ID, relPath, sess.sessionID); holder != nil && (holder.ShareMode&protocol.ShareDelete) == 0 {
+			msg := s.emitLockConflict(sess, sh.ID, sh.Name, relPath, fullPath)
+			return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.SetDeleteResp{
+				BaseResp: protocol.BaseResp{Code: protocol.ErrSharingViolation, Message: msg},
+			})
+		}
+		return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.SetDeleteResp{
+			BaseResp: protocol.BaseResp{Code: protocol.ErrOK},
+		})
+	}
+
+	var sdCode protocol.ErrCode = protocol.ErrInvalidHandle
+	if entry != nil {
+		if oh, hOK := entry.AcquireHandle(); hOK {
+			sdCode = winfs.SetDeleteDispositionByHandle(oh, req.DeleteFile)
+			entry.ReleaseHandle()
+		}
+	}
+	var msg string
+	if sdCode == protocol.ErrSharingViolation {
+		msg = s.emitLockConflict(sess, sh.ID, sh.Name, relPath, fullPath)
+	}
+	return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.SetDeleteResp{
+		BaseResp: protocol.BaseResp{Code: sdCode, Message: msg},
 	})
 }
 

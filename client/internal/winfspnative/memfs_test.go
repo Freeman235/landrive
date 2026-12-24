@@ -1,0 +1,337 @@
+//go:build windows
+
+package winfspnative
+
+import (
+	"bytes"
+	"path"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+	"unsafe"
+)
+
+type memNode struct {
+	name  string
+	isDir bool
+	data  []byte
+	attrs uint32
+	mtime uint64
+}
+
+type memFS struct {
+	mu    sync.Mutex
+	nodes map[string]*memNode
+}
+
+func newMemFS() *memFS {
+	now := UnixNsToFileTime(time.Now().UnixNano())
+	return &memFS{
+		nodes: map[string]*memNode{
+			`\`: {name: `\`, isDir: true, attrs: 0x10, mtime: now},
+		},
+	}
+}
+
+func (m *memFS) norm(p string) string {
+	p = strings.ReplaceAll(strings.TrimSpace(p), "/", `\`)
+	if p == "" || p == `\` {
+		return `\`
+	}
+	if !strings.HasPrefix(p, `\`) {
+		p = `\` + p
+	}
+	return strings.ToLower(p)
+}
+
+func (m *memFS) GetVolumeInfo(vi *VolumeInfo) NTSTATUS {
+	vi.TotalSize = 1024 * 1024 * 1024
+	vi.FreeSize = 512 * 1024 * 1024
+	vi.SetVolumeLabel("MemFS")
+	return StatusSuccess
+}
+
+func (m *memFS) GetSecurityByName(fileName string, pFileAttrs *uint32, sdBuf uintptr, pSDSize uintptr) NTSTATUS {
+	m.mu.Lock()
+	n, ok := m.nodes[m.norm(fileName)]
+	m.mu.Unlock()
+	if !ok {
+		return StatusObjectNameNotFound
+	}
+	if pFileAttrs != nil {
+		*pFileAttrs = n.attrs
+	}
+	sd, err := GetCachedSecurityDescriptor(false)
+	if err != nil {
+		return StatusInternalError
+	}
+	return CopySecurityDescriptor(sd, sdBuf, pSDSize)
+}
+
+func (m *memFS) Create(fileName string, createOptions, grantedAccess, fileAttrs uint32, allocationSize uint64, openInfo *OpenFileInfo) (interface{}, NTSTATUS) {
+	key := m.norm(fileName)
+	isDir := (createOptions & FileDirectoryFile) != 0
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, exists := m.nodes[key]; exists {
+		return nil, StatusObjectNameCollision
+	}
+	attrs := fileAttrs
+	if isDir {
+		attrs |= 0x10
+	} else if attrs == 0 {
+		attrs = 0x80
+	}
+	node := &memNode{
+		name:  path.Base(strings.ReplaceAll(fileName, `\`, "/")),
+		isDir: isDir,
+		attrs: attrs,
+		mtime: UnixNsToFileTime(time.Now().UnixNano()),
+	}
+	m.nodes[key] = node
+	openInfo.FileInfo = m.toFileInfo(node)
+	openInfo.SetNormalizedName(fileName)
+	return key, StatusSuccess
+}
+
+func (m *memFS) Open(fileName string, createOptions, grantedAccess uint32, openInfo *OpenFileInfo) (interface{}, NTSTATUS) {
+	key := m.norm(fileName)
+	m.mu.Lock()
+	node, ok := m.nodes[key]
+	m.mu.Unlock()
+	if !ok {
+		return nil, StatusObjectNameNotFound
+	}
+	openInfo.FileInfo = m.toFileInfo(node)
+	openInfo.SetNormalizedName(`\` + node.name)
+	return key, StatusSuccess
+}
+
+func (m *memFS) Overwrite(ctx interface{}, fileAttrs uint32, replaceAttrs bool, allocationSize uint64, fi *FileInfo) NTSTATUS {
+	key := ctx.(string)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	node := m.nodes[key]
+	if node == nil {
+		return StatusObjectNameNotFound
+	}
+	node.data = nil
+	*fi = m.toFileInfo(node)
+	return StatusSuccess
+}
+
+func (m *memFS) Cleanup(ctx interface{}, fileName string, flags uint32) {
+	if (flags & CleanupDelete) != 0 {
+		m.mu.Lock()
+		delete(m.nodes, ctx.(string))
+		m.mu.Unlock()
+	}
+}
+
+func (m *memFS) Close(ctx interface{}) {}
+
+func (m *memFS) Read(ctx interface{}, buf []byte, offset uint64) (uint32, NTSTATUS) {
+	key := ctx.(string)
+	m.mu.Lock()
+	node := m.nodes[key]
+	m.mu.Unlock()
+	if node == nil {
+		return 0, StatusObjectNameNotFound
+	}
+	if int(offset) >= len(node.data) {
+		return 0, StatusEndOfFile
+	}
+	n := copy(buf, node.data[offset:])
+	return uint32(n), StatusSuccess
+}
+
+func (m *memFS) Write(ctx interface{}, buf []byte, offset uint64, writeToEOF, constrainedIO bool, fi *FileInfo) (uint32, NTSTATUS) {
+	key := ctx.(string)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	node := m.nodes[key]
+	if node == nil {
+		return 0, StatusObjectNameNotFound
+	}
+	off := int(offset)
+	if writeToEOF {
+		off = len(node.data)
+	}
+	end := off + len(buf)
+	if end > len(node.data) {
+		if constrainedIO {
+			end = len(node.data)
+		} else {
+			grown := make([]byte, end)
+			copy(grown, node.data)
+			node.data = grown
+		}
+	}
+	n := copy(node.data[off:end], buf)
+	*fi = m.toFileInfo(node)
+	return uint32(n), StatusSuccess
+}
+
+func (m *memFS) Flush(ctx interface{}, fi *FileInfo) NTSTATUS {
+	if ctx != nil && fi != nil {
+		return m.GetFileInfo(ctx, fi)
+	}
+	return StatusSuccess
+}
+
+func (m *memFS) GetFileInfo(ctx interface{}, fi *FileInfo) NTSTATUS {
+	key := ctx.(string)
+	m.mu.Lock()
+	node := m.nodes[key]
+	m.mu.Unlock()
+	if node == nil {
+		return StatusObjectNameNotFound
+	}
+	*fi = m.toFileInfo(node)
+	return StatusSuccess
+}
+
+func (m *memFS) SetBasicInfo(ctx interface{}, fileAttrs uint32, ctime, atime, mtime, chgTime uint64, fi *FileInfo) NTSTATUS {
+	return m.GetFileInfo(ctx, fi)
+}
+
+func (m *memFS) SetFileSize(ctx interface{}, newSize uint64, setAllocationSize bool, fi *FileInfo) NTSTATUS {
+	key := ctx.(string)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	node := m.nodes[key]
+	if node == nil {
+		return StatusObjectNameNotFound
+	}
+	if !setAllocationSize {
+		if int(newSize) < len(node.data) {
+			node.data = node.data[:newSize]
+		} else if int(newSize) > len(node.data) {
+			grown := make([]byte, newSize)
+			copy(grown, node.data)
+			node.data = grown
+		}
+	}
+	*fi = m.toFileInfo(node)
+	return StatusSuccess
+}
+
+func (m *memFS) CanDelete(ctx interface{}, fileName string) NTSTATUS { return StatusSuccess }
+func (m *memFS) SetDelete(ctx interface{}, fileName string, deleteFile bool) NTSTATUS {
+	return StatusSuccess
+}
+func (m *memFS) Rename(ctx interface{}, fileName, newFileName string, replaceIfExists bool) NTSTATUS {
+	return StatusSuccess
+}
+func (m *memFS) GetSecurity(ctx interface{}, sdBuf uintptr, pSDSize uintptr) NTSTATUS {
+	sd, err := GetCachedSecurityDescriptor(false)
+	if err != nil {
+		return StatusInternalError
+	}
+	return CopySecurityDescriptor(sd, sdBuf, pSDSize)
+}
+
+func (m *memFS) GetDirInfoByName(ctx interface{}, fileName string) (DirEntry, NTSTATUS) {
+	m.mu.Lock()
+	node, ok := m.nodes[m.norm(fileName)]
+	m.mu.Unlock()
+	if !ok {
+		return DirEntry{}, StatusObjectNameNotFound
+	}
+	return DirEntry{Name: node.name, Info: m.toFileInfo(node)}, StatusSuccess
+}
+
+func (m *memFS) ReadDirectory(ctx interface{}, pattern, marker string, addFn func(name string, fi FileInfo) bool) NTSTATUS {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, n := range m.nodes {
+		if k == `\` {
+			continue
+		}
+		if !addFn(n.name, m.toFileInfo(n)) {
+			break
+		}
+	}
+	return StatusSuccess
+}
+
+func (m *memFS) toFileInfo(n *memNode) FileInfo {
+	return FileInfo{
+		FileAttributes: n.attrs,
+		FileSize:       uint64(len(n.data)),
+		AllocationSize: uint64(len(n.data)),
+		CreationTime:   n.mtime,
+		LastAccessTime: n.mtime,
+		LastWriteTime:  n.mtime,
+		ChangeTime:     n.mtime,
+	}
+}
+
+func TestMemFSReadWriteAndDirInfo(t *testing.T) {
+	fs := newMemFS()
+	var ofi OpenFileInfo
+	var raw [128]uint16
+	ofi.NormalizedName = uintptr(unsafe.Pointer(&raw[0]))
+	ofi.NormalizedNameSize = uint16(len(raw) * 2)
+
+	ctx, st := fs.Create(`\Hello.txt`, FileNonDirectoryFile, 0x40000000, 0x80, 0, &ofi)
+	if st != StatusSuccess {
+		t.Fatalf("Create failed: 0x%X", st)
+	}
+	payload := []byte("LanDrive v2.2.0 native WinFsp")
+	var fi FileInfo
+	nw, st := fs.Write(ctx, payload, 0, false, false, &fi)
+	if st != StatusSuccess || nw != uint32(len(payload)) {
+		t.Fatalf("Write failed: nw=%d st=0x%X", nw, st)
+	}
+
+	readBuf := make([]byte, len(payload))
+	nr, st := fs.Read(ctx, readBuf, 0)
+	if st != StatusSuccess || nr != uint32(len(payload)) || !bytes.Equal(readBuf, payload) {
+		t.Fatalf("Read mismatch: nr=%d st=0x%X data=%q", nr, st, string(readBuf))
+	}
+
+	var got []string
+	st = fs.ReadDirectory(`\`, "", "", func(name string, info FileInfo) bool {
+		got = append(got, name)
+		return true
+	})
+	if st != StatusSuccess || len(got) != 1 || got[0] != "Hello.txt" {
+		t.Fatalf("ReadDirectory unexpected: st=0x%X got=%v", st, got)
+	}
+
+	// Verify panic recovery contract works via static callback table initialization.
+	initGlobalCallbacks()
+	if globalIface.Create == 0 || globalIface.ReadDirectory == 0 || globalIface.SetDelete == 0 {
+		t.Fatal("global static callback table was not populated")
+	}
+
+	// Verify BuildDirInfo header sizing.
+	di := BuildDirInfo("Hello.txt", fi)
+	hdr := (*DirInfoHeader)(unsafe.Pointer(&di[0]))
+	if int(hdr.Size) != len(di) || len(di) != DirInfoHeaderSize+len("Hello.txt")*2 {
+		t.Fatalf("unexpected DirInfo size: hdr=%d len=%d", hdr.Size, len(di))
+	}
+}
+
+func TestGlobalCallbacksSingletonAndHostRegistry(t *testing.T) {
+	initGlobalCallbacks()
+	first := globalIface
+	initGlobalCallbacks()
+	if first != globalIface {
+		t.Fatal("global callback table must be initialized exactly once")
+	}
+	h, err := NewHost(newMemFS(), HostOptions{VolumeName: "Test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cid := h.storeCtx("payload")
+	if v, ok := h.loadCtx(cid); !ok || v != "payload" {
+		t.Fatalf("loadCtx failed: ok=%v v=%v", ok, v)
+	}
+	h.deleteCtx(cid)
+	if _, ok := h.loadCtx(cid); ok {
+		t.Fatal("expected ctx deleted")
+	}
+}

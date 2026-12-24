@@ -40,6 +40,7 @@ const (
 	OpRename        OpCode = 0x26
 	OpUnlink             OpCode = 0x27
 	OpSetTimes           OpCode = 0x28
+	OpSetDelete          OpCode = 0x29
 	OpListLocks          OpCode = 0x30
 	OpForceUnlock        OpCode = 0x31
 	OpHandleRevoked      OpCode = 0xF0

@@ -346,6 +346,9 @@ func protoAttrToCached(a *protocol.AttrEntry) CachedAttr {
 		CreationTimeNs: a.CreationTimeNs,
 		AccessTimeNs:   a.AccessTimeNs,
 		ModifyTimeNs:   a.ModifyTimeNs,
+		ChangeTimeNs:   a.ChangeTimeNs,
+		AllocationSize: a.AllocationSize,
+		IndexNumber:    a.IndexNumber,
 	}
 }
 
@@ -358,6 +361,9 @@ func cachedToProtoAttr(c *CachedAttr) protocol.AttrEntry {
 		CreationTimeNs: c.CreationTimeNs,
 		AccessTimeNs:   c.AccessTimeNs,
 		ModifyTimeNs:   c.ModifyTimeNs,
+		ChangeTimeNs:   c.ChangeTimeNs,
+		AllocationSize: c.AllocationSize,
+		IndexNumber:    c.IndexNumber,
 	}
 }
 
