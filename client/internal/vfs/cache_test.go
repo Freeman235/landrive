@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/billziss-gh/cgofuse/fuse"
+	"github.com/winfsp/cgofuse/fuse"
 	"github.com/hirochachacha/go-smb2"
 	"landrive/client/internal/config"
 	"landrive/client/internal/transport"

@@ -14,7 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/billziss-gh/cgofuse/fuse"
+	"github.com/winfsp/cgofuse/fuse"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 	"landrive/client/internal/config"

@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/billziss-gh/cgofuse/fuse"
+	"github.com/winfsp/cgofuse/fuse"
 	"landrive/client/internal/applog"
 	"landrive/client/internal/config"
 	"landrive/client/internal/transport"

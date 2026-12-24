@@ -16,7 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/billziss-gh/cgofuse/fuse"
+	"github.com/winfsp/cgofuse/fuse"
 	"github.com/hirochachacha/go-smb2"
 	"landrive/client/internal/applog"
 	"landrive/client/internal/config"

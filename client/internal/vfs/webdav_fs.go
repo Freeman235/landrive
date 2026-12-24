@@ -20,7 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/billziss-gh/cgofuse/fuse"
+	"github.com/winfsp/cgofuse/fuse"
 	"landrive/client/internal/config"
 	"landrive/client/internal/upload"
 )
@@ -598,6 +598,12 @@ func (fs *WebDAVFS) Rmdir(p string) int {
 func (fs *WebDAVFS) Create(p string, flags int, mode uint32) (int, uint64) {
 	if fs.readOnly {
 		return -fuse.EROFS, ^uint64(0)
+	}
+	if (flags & fuse.O_EXCL) != 0 {
+		var st fuse.Stat_t
+		if fs.Getattr(p, &st, ^uint64(0)) == 0 {
+			return -fuse.EEXIST, ^uint64(0)
+		}
 	}
 	resp, err := fs.doReq("PUT", p, bytes.NewReader(nil), map[string]string{"Content-Length": "0"})
 	if err != nil {

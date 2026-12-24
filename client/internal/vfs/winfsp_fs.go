@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/billziss-gh/cgofuse/fuse"
+	"github.com/winfsp/cgofuse/fuse"
 	"landrive/client/internal/applog"
 	"landrive/client/internal/transport"
 	"landrive/client/internal/upload"
