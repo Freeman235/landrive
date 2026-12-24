@@ -25,6 +25,13 @@ func TestIsSyncOnlyFileNameRFPartAndTemp(t *testing.T) {
 		"/dir/.doc.swp",
 		"/dir/save.tmp",
 		"/dir/Desktop.ini",
+		"/conversations/7000b430-212c-4f14-95ef-a952145f3c05.db-wal",
+		"/conversations/7000b430-212c-4f14-95ef-a952145f3c05.db-shm",
+		"/conversations/7000b430-212c-4f14-95ef-a952145f3c05.db-journal",
+		"/dir/state.vscdb-wal",
+		"/dir/app.sqlite-shm",
+		"/dir/data.wal",
+		"/dir/data.shm",
 	}
 	for _, p := range syncOnly {
 		if !IsSyncOnlyFileName(p) {

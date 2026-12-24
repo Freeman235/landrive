@@ -36,12 +36,18 @@ func IsSyncOnlyFileName(relPath string) bool {
 	if strings.HasSuffix(base, "~") {
 		return true
 	}
+	// SQLite WAL / SHM / rollback-journal sidecar files (e.g. .db-wal, .db-shm, .db-journal, .vscdb-wal)
+	// are rapidly created, checkpointed, and unlinked by SQLite and must always flush synchronously to avoid
+	// racing background async upload handles against immediate Unlink/checkpoint operations.
+	if strings.HasSuffix(base, "-wal") || strings.HasSuffix(base, "-shm") || strings.HasSuffix(base, "-journal") {
+		return true
+	}
 	// Note: .rfpart (Files App) and .filepart (WinSCP) are intentionally NOT sync-only so large (>256 KB)
 	// copies still enjoy instant SSD staging + background upload progress via RenamePending, while small
 	// (<=256 KB) staged files are strictly serialized against Rename/Unlink by stageCommitTracker.
 	ext := strings.ToLower(filepath.Ext(base))
 	switch ext {
-	case ".tmp", ".temp", ".part", ".crdownload", ".partial", ".downloading", ".!ut", ".lock", ".lck", ".bak", ".swp", ".swo":
+	case ".tmp", ".temp", ".part", ".crdownload", ".partial", ".downloading", ".!ut", ".lock", ".lck", ".bak", ".swp", ".swo", ".wal", ".shm", ".journal":
 		return true
 	}
 	return false

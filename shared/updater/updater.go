@@ -18,7 +18,7 @@ import (
 )
 
 // CurrentVersion is compiled into server and client binaries and can be overridden via -ldflags -X.
-var CurrentVersion = "2.1.4"
+var CurrentVersion = "2.1.5"
 
 const (
 	DefaultRepo = "Freeman235/landrive"
