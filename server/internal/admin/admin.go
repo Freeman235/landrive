@@ -77,13 +77,15 @@ func NewServer(cfg *config.Config, bundle *cert.Bundle, store *db.Store, aclCach
 	if dataDir == "" {
 		dataDir = os.TempDir()
 	}
-	uMode, uRepo, _, _ := cfg.GetUpdateConfig()
+	uMode, uSource, uOfflineDir := cfg.GetUpdateConfig()
 	upd := updater.NewManager(updater.Options{
 		CurrentVersion: updater.CurrentVersion,
 		AssetName:      "LanDrive-Server-Setup.exe",
 		DownloadDir:    filepath.Join(dataDir, "updates"),
 		Mode:           uMode,
-		Repo:           uRepo,
+		Source:         uSource,
+		OfflineDir:     uOfflineDir,
+		Repo:           updater.DefaultRepo,
 		OnLog: func(level, msg string) {
 			log.Printf("[%s][UPDATE] %s", level, msg)
 		},
@@ -490,22 +492,27 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		var body struct {
 			Mode       string `json:"mode"`
-			Repo       string `json:"repo"`
-			Token      string `json:"token"`
-			ClearToken bool   `json:"clear_token"`
+			Source     string `json:"source"`
+			OfflineDir string `json:"offline_dir"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "invalid json"})
 			return
 		}
-		if err := s.cfg.SetUpdateConfig(body.Mode, body.Repo, "", true); err != nil {
+		normSource := updater.NormalizeSource(body.Source)
+		cleanDir := strings.TrimSpace(body.OfflineDir)
+		if normSource == updater.SourceOffline && cleanDir == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "离线更新模式下请填写离线安装包所在目录"})
+			return
+		}
+		if err := s.cfg.SetUpdateConfig(body.Mode, normSource, cleanDir); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
 			return
 		}
 		if s.upd != nil {
-			s.upd.SetSettings(body.Mode, body.Repo, "", false, true)
+			s.upd.SetSettings(body.Mode, normSource, cleanDir)
 		}
-		log.Printf("[INFO][UPDATE] admin updated settings: mode=%s repo=%s", updater.NormalizeMode(body.Mode), updater.NormalizeRepo(body.Repo))
+		log.Printf("[INFO][UPDATE] admin updated settings: mode=%s source=%s offline_dir=%s", updater.NormalizeMode(body.Mode), normSource, cleanDir)
 		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "update": s.getUpdateStatus()})
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})

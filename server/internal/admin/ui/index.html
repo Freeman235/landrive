@@ -208,7 +208,7 @@
 
 <div id="appView" class="layout hidden">
   <aside class="sidebar">
-    <div class="brand">LanDrive <span class="badge" id="srvVersionBadge">v2.1.2</span></div>
+    <div class="brand">LanDrive <span class="badge" id="srvVersionBadge">v2.1.3</span></div>
     <button class="nav-btn active" data-tab="dashboard" onclick="switchTab('dashboard')">总览仪表盘</button>
     <button class="nav-btn" data-tab="handles" onclick="switchTab('handles')">文件占用与强制解锁</button>
     <button class="nav-btn" data-tab="shares" onclick="switchTab('shares')">共享目录与权限</button>
@@ -258,22 +258,31 @@
 
       <div class="card">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
-          <strong>服务端自动更新（GitHub Releases）</strong>
+          <strong>服务端自动更新（在线 / 离线目录二选一）</strong>
           <span id="srvUpdBadge" class="tag tag-amber">待检查</span>
         </div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px;">
           <div class="field">
+            <label>更新方式（二选一）</label>
+            <select id="srvUpdSource" onchange="toggleServerUpdateSourceUI()">
+              <option value="online">在线更新（GitHub 官方仓库 Freeman235/landrive）</option>
+              <option value="offline">离线更新（外网断网 · 从本机或挂载目录检查）</option>
+            </select>
+          </div>
+          <div class="field">
             <label>自动检查策略</label>
             <select id="srvUpdMode">
-              <option value="auto">自动检查并自动下载更新（每 30 分钟 · 校验 SHA-256）</option>
+              <option value="auto">自动检查并自动下载/拷贝更新（每 30 分钟 · 强校验 SHA-256）</option>
               <option value="check">仅检查更新（默认 · 每 30 分钟）</option>
               <option value="off">不检查更新（仅手动检查）</option>
             </select>
           </div>
-          <div class="field">
-            <label>GitHub 公开仓库（owner/repo）</label>
-            <input id="srvUpdRepo" placeholder="Freeman235/landrive" />
-          </div>
+        </div>
+        <div id="srvUpdOnlineBox" style="font-size:12px;color:var(--muted);margin-bottom:10px;">官方更新源已锁定：<strong>github.com/Freeman235/landrive</strong>（强制校验 SHA256SUMS.txt）</div>
+        <div id="srvUpdOfflineBox" class="field hidden" style="margin-bottom:10px;">
+          <label>离线安装包目录（本机或挂载磁盘路径）</label>
+          <input id="srvUpdOfflineDir" placeholder="例如 D:\LanDrive-Updates 或 Z:\Updates\LanDrive" />
+          <div style="font-size:11.5px;color:var(--muted);margin-top:4px;">目录内可放安装包 + SHA256SUMS.txt + 可选 VERSION，或按 v2.x.x 子目录存放；升级前自动拷贝至本地数据目录并强校验 SHA-256。</div>
         </div>
         <div id="srvUpdStatusBox" style="font-size:13px;line-height:1.8;color:var(--text);background:rgba(15,23,42,0.55);border:1px solid var(--border);border-radius:8px;padding:10px 12px;">加载中...</div>
         <div id="srvUpdProgWrap" class="hidden" style="margin-top:8px;">
@@ -633,40 +642,54 @@ async function loadDashboard() {
 }
 
 let lastServerUpdate = null;
+function toggleServerUpdateSourceUI() {
+  const srcSel = document.getElementById('srvUpdSource');
+  if (!srcSel) return;
+  const isOffline = srcSel.value === 'offline';
+  document.getElementById('srvUpdOnlineBox').classList.toggle('hidden', isOffline);
+  document.getElementById('srvUpdOfflineBox').classList.toggle('hidden', !isOffline);
+}
+
 function renderServerUpdate(u) {
   lastServerUpdate = u || {};
   const modeSel = document.getElementById('srvUpdMode');
-  const repoInp = document.getElementById('srvUpdRepo');
+  const srcSel = document.getElementById('srvUpdSource');
+  const dirInp = document.getElementById('srvUpdOfflineDir');
   if (!modeSel) return;
   if (document.activeElement !== modeSel) modeSel.value = u.mode || 'check';
-  if (document.activeElement !== repoInp) repoInp.value = u.repo || 'Freeman235/landrive';
+  if (srcSel && document.activeElement !== srcSel) srcSel.value = u.source === 'offline' ? 'offline' : 'online';
+  if (dirInp && document.activeElement !== dirInp) dirInp.value = u.offline_dir || '';
+  toggleServerUpdateSourceUI();
 
+  const isOffline = u.source === 'offline';
   const badge = document.getElementById('srvUpdBadge');
   const mapB = {
     idle: ['待检查', 'tag-amber'],
     checking: ['检查中...', 'tag-amber'],
     up_to_date: ['已是最新', 'tag-green'],
     available: ['发现新版本', 'tag-amber'],
-    downloading: ['下载中...', 'tag-amber'],
-    downloaded: ['已下载校验通过', 'tag-green'],
+    downloading: [isOffline ? '拷贝校验中...' : '下载中...', 'tag-amber'],
+    downloaded: ['已校验就绪', 'tag-green'],
     error: ['检查失败', 'tag-red'],
   };
   const b = mapB[u.state] || ['待检查', 'tag-amber'];
   badge.textContent = b[0];
   badge.className = 'tag ' + b[1];
 
+  const srcTitle = isOffline ? '离线目录最新' : 'GitHub 最新';
   const lines = [];
-  lines.push(`<div>当前版本：<strong>v${esc(u.current_version || '2.1.2')}</strong> &nbsp;|&nbsp; GitHub 最新：<strong>${u.latest_version ? 'v' + esc(u.latest_version) : '-'}</strong> &nbsp;|&nbsp; 上次检查：${esc(u.last_checked_at || '尚未检查')}</div>`);
+  lines.push(`<div>当前版本：<strong>v${esc(u.current_version || '2.1.3')}</strong> &nbsp;|&nbsp; ${srcTitle}：<strong>${u.latest_version ? 'v' + esc(u.latest_version) : '-'}</strong> &nbsp;|&nbsp; 上次检查：${esc(u.last_checked_at || '尚未检查')}</div>`);
+  if (isOffline && u.offline_source_path) lines.push(`<div style="color:var(--muted);font-size:12px;">离线源文件：${esc(u.offline_source_path)}</div>`);
   if (u.has_update) {
     const okTag = u.verified ? '<span class="tag tag-green">SHA-256 已校验</span>' : '';
     lines.push(`<div>安装包：<strong>${esc(u.asset_name || 'LanDrive-Server-Setup.exe')}</strong> (${u.asset_size ? fmtBytes(u.asset_size) : '-'}) ${okTag}</div>`);
-    if (u.download_path) lines.push(`<div style="color:#34d399;">已下载路径：${esc(u.download_path)}</div>`);
+    if (u.download_path) lines.push(`<div style="color:#34d399;">本地就绪路径：${esc(u.download_path)}</div>`);
     if (u.release_notes) {
       const brief = u.release_notes.length > 360 ? u.release_notes.slice(0, 360) + '...' : u.release_notes;
       lines.push(`<div style="margin-top:6px;white-space:pre-wrap;font-size:12px;color:var(--muted);max-height:120px;overflow:auto;">${esc(brief)}</div>`);
     }
   } else if (u.state === 'up_to_date') {
-    lines.push(`<div style="color:#34d399;">当前服务端已是 GitHub 最新正式版本。</div>`);
+    lines.push(`<div style="color:#34d399;">当前服务端已是${isOffline ? '离线目录' : ' GitHub '}最新正式版本。</div>`);
   }
   if (u.last_error) lines.push(`<div style="color:#f87171;">错误：${esc(u.last_error)}</div>`);
   document.getElementById('srvUpdStatusBox').innerHTML = lines.join('');
@@ -675,37 +698,44 @@ function renderServerUpdate(u) {
   if (u.state === 'downloading') {
     const pct = u.total_bytes > 0 ? Math.min(100, Math.round((u.downloaded_bytes / u.total_bytes) * 100)) : 0;
     document.getElementById('srvUpdProgBar').style.width = pct + '%';
-    document.getElementById('srvUpdProgText').textContent = `已下载 ${fmtBytes(u.downloaded_bytes || 0)} / ${fmtBytes(u.total_bytes || 0)} (${pct}%)`;
+    document.getElementById('srvUpdProgText').textContent = `${isOffline ? '已拷贝' : '已下载'} ${fmtBytes(u.downloaded_bytes || 0)} / ${fmtBytes(u.total_bytes || 0)} (${pct}%)`;
     pw.classList.remove('hidden');
   } else {
     pw.classList.add('hidden');
   }
 
-  document.getElementById('btnSrvUpdDownload').classList.toggle('hidden', !(u.has_update && (u.state === 'available' || u.state === 'error')));
+  const dlBtn = document.getElementById('btnSrvUpdDownload');
+  dlBtn.textContent = isOffline ? '拷贝并校验离线包' : '立即下载更新';
+  dlBtn.classList.toggle('hidden', !(u.has_update && (u.state === 'available' || u.state === 'error')));
   const ready = !!(u.has_update && u.state === 'downloaded');
   document.getElementById('btnSrvUpdInstall').classList.toggle('hidden', !ready);
   document.getElementById('btnSrvUpdSaveLocal').classList.toggle('hidden', !ready);
   const rel = document.getElementById('btnSrvUpdRelease');
-  if (u.release_url) { rel.href = u.release_url; rel.classList.remove('hidden'); } else { rel.classList.add('hidden'); }
+  if (!isOffline && u.release_url) { rel.href = u.release_url; rel.classList.remove('hidden'); } else { rel.classList.add('hidden'); }
 }
 
 async function saveServerUpdate() {
+  const src = document.getElementById('srvUpdSource').value;
+  const offlineDir = document.getElementById('srvUpdOfflineDir').value.trim();
+  if (src === 'offline' && !offlineDir) { toast('离线更新模式下请填写离线安装包目录'); return; }
   try {
     const r = await api('/api/update', {
       method: 'POST',
       body: JSON.stringify({
         mode: document.getElementById('srvUpdMode').value,
-        repo: document.getElementById('srvUpdRepo').value.trim(),
+        source: src,
+        offline_dir: offlineDir,
       }),
     });
     if (r.update) renderServerUpdate(r.update);
-    toast('服务端自动更新设置已保存');
+    toast('服务端更新设置已保存');
   } catch (e) { toast('保存失败: ' + e.message); }
 }
 
 async function checkServerUpdate() {
+  const isOffline = document.getElementById('srvUpdSource')?.value === 'offline';
   try {
-    toast('正在检查 GitHub 最新版本...');
+    toast(isOffline ? '正在扫描离线目录检查更新...' : '正在检查 GitHub 最新版本...');
     const r = await api('/api/update/check', { method: 'POST' });
     if (r.update) renderServerUpdate(r.update);
     if (r.error) toast('检查更新失败: ' + r.error);
@@ -715,11 +745,12 @@ async function checkServerUpdate() {
 }
 
 async function downloadServerUpdate() {
+  const isOffline = lastServerUpdate?.source === 'offline';
   try {
     const r = await api('/api/update/download', { method: 'POST' });
     if (r.update) renderServerUpdate(r.update);
-    toast('已开始后台下载服务端更新包并校验 SHA-256');
-  } catch (e) { toast('启动下载失败: ' + e.message); }
+    toast(isOffline ? '已开始拷贝离线包至本地并校验 SHA-256' : '已开始后台下载服务端更新包并校验 SHA-256');
+  } catch (e) { toast('启动失败: ' + e.message); }
 }
 
 async function installServerUpdate() {

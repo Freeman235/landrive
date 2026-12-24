@@ -33,6 +33,7 @@ type Entry struct {
 	ShareID        int64
 	ShareName      string
 	RelPath        string
+	NormRelPath    string
 	FullPath       string
 	AccessMode     uint32
 	ShareMode      uint32
@@ -124,10 +125,19 @@ type sessionState struct {
 	NotifyConflict ConflictCallback
 }
 
-// Table is a sharded in-memory HandleTable with 30-second zombie session reaping and force-unlock support.
+type pathKey struct {
+	ShareID     int64
+	NormRelPath string
+}
+
+// Table is a sharded in-memory HandleTable with an O(1) (ShareID, NormRelPath) secondary index,
+// 30-second zombie session reaping, and force-unlock support.
+// Lock-order invariant: whenever both locks are needed, ALWAYS acquire sh.mu BEFORE idxMu.
 type Table struct {
 	nextID   atomic.Uint64
 	shards   [numShards]shard
+	idxMu    sync.RWMutex
+	pathIdx  map[pathKey]map[uint64]*Entry
 	sessMu   sync.RWMutex
 	sessions map[string]*sessionState
 	timeout  time.Duration
@@ -140,6 +150,7 @@ func NewTable(heartbeatTimeout time.Duration) *Table {
 		heartbeatTimeout = 30 * time.Second
 	}
 	t := &Table{
+		pathIdx:  make(map[pathKey]map[uint64]*Entry),
 		sessions: make(map[string]*sessionState),
 		timeout:  heartbeatTimeout,
 		stopCh:   make(chan struct{}),
@@ -178,6 +189,9 @@ func (t *Table) Stop() {
 			}
 			t.shards[i].mu.Unlock()
 		}
+		t.idxMu.Lock()
+		t.pathIdx = make(map[pathKey]map[uint64]*Entry)
+		t.idxMu.Unlock()
 		for _, e := range entries {
 			e.CloseHandleOnce()
 		}
@@ -273,16 +287,36 @@ func (t *Table) Put(e *Entry) uint64 {
 	id := t.nextID.Add(1)
 	now := time.Now()
 	e.HandleID = id
+	e.NormRelPath = normalizeRelForMatch(e.RelPath)
 	if e.OpenedAt.IsZero() {
 		e.OpenedAt = now
 	}
 	e.lastActiveUnix.Store(now.UnixNano())
 
+	key := pathKey{ShareID: e.ShareID, NormRelPath: e.NormRelPath}
 	sh := &t.shards[id%numShards]
 	sh.mu.Lock()
 	sh.items[id] = e
+	t.idxMu.Lock()
+	bucket := t.pathIdx[key]
+	if bucket == nil {
+		bucket = make(map[uint64]*Entry, 1)
+		t.pathIdx[key] = bucket
+	}
+	bucket[id] = e
+	t.idxMu.Unlock()
 	sh.mu.Unlock()
 	return id
+}
+
+func (t *Table) removeFromIndexLocked(e *Entry) {
+	key := pathKey{ShareID: e.ShareID, NormRelPath: e.NormRelPath}
+	if bucket := t.pathIdx[key]; bucket != nil {
+		delete(bucket, e.HandleID)
+		if len(bucket) == 0 {
+			delete(t.pathIdx, key)
+		}
+	}
 }
 
 // Get retrieves an open handle entry and updates its activity timestamp.
@@ -307,6 +341,9 @@ func (t *Table) CloseAndDelete(id uint64, sessionID string) bool {
 		return false
 	}
 	delete(sh.items, id)
+	t.idxMu.Lock()
+	t.removeFromIndexLocked(e)
+	t.idxMu.Unlock()
 	sh.mu.Unlock()
 
 	e.CloseHandleOnce()
@@ -324,6 +361,9 @@ func (t *Table) ForceUnlock(id uint64) (*EntryView, bool) {
 		return nil, false
 	}
 	delete(sh.items, id)
+	t.idxMu.Lock()
+	t.removeFromIndexLocked(e)
+	t.idxMu.Unlock()
 	sh.mu.Unlock()
 
 	e.CloseHandleOnce()
@@ -345,6 +385,9 @@ func (t *Table) CloseSessionHandles(sessionID string) int {
 			if e.SessionID == sessionID {
 				toClose = append(toClose, e)
 				delete(sh.items, id)
+				t.idxMu.Lock()
+				t.removeFromIndexLocked(e)
+				t.idxMu.Unlock()
 			}
 		}
 		sh.mu.Unlock()
@@ -384,81 +427,70 @@ func (t *Table) HasPath(fullPath string) bool {
 	return false
 }
 
-// FindSessionWriteHandle finds an existing write-capable handle owned by the same session on (shareID, relPath).
+// FindSessionWriteHandle finds an existing write-capable handle owned by the same session on (shareID, relPath) in O(1).
 // Used so a single client session (e.g. PowerPoint opening multiple RW handles) does not self-deadlock on NTFS ShareMode.
 func (t *Table) FindSessionWriteHandle(shareID int64, relPath, sessionID string) (windows.Handle, bool) {
-	normRel := normalizeRelForMatch(relPath)
-	for i := 0; i < numShards; i++ {
-		sh := &t.shards[i]
-		sh.mu.RLock()
-		for _, e := range sh.items {
-			if e.ShareID != shareID || e.SessionID != sessionID {
-				continue
-			}
-			if normalizeRelForMatch(e.RelPath) != normRel {
-				continue
-			}
-			if (e.AccessMode & 0x40000000) != 0 {
-				oh, hOK := e.AcquireHandle()
-				if !hOK {
-					continue
-				}
-				var dup windows.Handle
-				curProc := windows.CurrentProcess()
-				err := windows.DuplicateHandle(curProc, oh, curProc, &dup, 0, false, windows.DUPLICATE_SAME_ACCESS)
-				e.ReleaseHandle()
-				sh.mu.RUnlock()
-				if err == nil {
-					return dup, true
-				}
-				return windows.InvalidHandle, false
-			}
-		}
-		sh.mu.RUnlock()
-	}
-	return windows.InvalidHandle, false
-}
-
-// FindConflictingHandle locates an active handle matching (shareID, relPath) owned by ANOTHER session, preferring write locks.
-func (t *Table) FindConflictingHandle(shareID int64, relPath, excludeSessionID string) (*EntryView, ConflictCallback) {
-	normRel := normalizeRelForMatch(relPath)
-	var fallback *Entry
-	var best *Entry
-
-	for i := 0; i < numShards; i++ {
-		sh := &t.shards[i]
-		sh.mu.RLock()
-		for _, e := range sh.items {
-			if e.ShareID != shareID || e.SessionID == excludeSessionID || normalizeRelForMatch(e.RelPath) != normRel {
-				continue
-			}
-			isWrite := (e.AccessMode & 0x40010000) != 0
-			if isWrite {
-				best = e
-				break
-			}
-			if fallback == nil {
-				fallback = e
-			}
-		}
-		sh.mu.RUnlock()
-		if best != nil {
+	key := pathKey{ShareID: shareID, NormRelPath: normalizeRelForMatch(relPath)}
+	var candidate *Entry
+	t.idxMu.RLock()
+	for _, e := range t.pathIdx[key] {
+		if e.SessionID == sessionID && (e.AccessMode&0x40000000) != 0 {
+			candidate = e
 			break
 		}
 	}
+	if candidate == nil {
+		t.idxMu.RUnlock()
+		return windows.InvalidHandle, false
+	}
+	oh, hOK := candidate.AcquireHandle()
+	t.idxMu.RUnlock()
+	if !hOK {
+		return windows.InvalidHandle, false
+	}
+	defer candidate.ReleaseHandle()
+	var dup windows.Handle
+	curProc := windows.CurrentProcess()
+	if err := windows.DuplicateHandle(curProc, oh, curProc, &dup, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
+		return windows.InvalidHandle, false
+	}
+	return dup, true
+}
 
+// FindConflictingHandle locates an active handle matching (shareID, relPath) owned by ANOTHER session in O(1), preferring write locks.
+func (t *Table) FindConflictingHandle(shareID int64, relPath, excludeSessionID string) (*EntryView, ConflictCallback) {
+	key := pathKey{ShareID: shareID, NormRelPath: normalizeRelForMatch(relPath)}
+	var fallback *Entry
+	var best *Entry
+
+	t.idxMu.RLock()
+	for _, e := range t.pathIdx[key] {
+		if e.SessionID == excludeSessionID {
+			continue
+		}
+		if (e.AccessMode & 0x40010000) != 0 {
+			best = e
+			break
+		}
+		if fallback == nil {
+			fallback = e
+		}
+	}
 	chosen := best
 	if chosen == nil {
 		chosen = fallback
 	}
 	if chosen == nil {
+		t.idxMu.RUnlock()
 		return nil, nil
 	}
-
 	view := toView(chosen, time.Now())
+	chosenSess := chosen.SessionID
+	t.idxMu.RUnlock()
+
 	var notifyFn ConflictCallback
 	t.sessMu.RLock()
-	if st, ok := t.sessions[chosen.SessionID]; ok {
+	if st, ok := t.sessions[chosenSess]; ok {
 		notifyFn = st.NotifyConflict
 	}
 	t.sessMu.RUnlock()

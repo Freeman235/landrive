@@ -811,7 +811,7 @@
             <div class="proto-badge proto-landrive" style="width:56px;height:56px;border-radius:14px;font-size:15px;">LD</div>
             <div>
               <h2 style="font-size:18px;margin-bottom:2px;">LanDrive 多协议安全网络磁盘客户端</h2>
-              <div style="color:#6b7280;font-size:13px;">版本 v2.1.2 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
+              <div id="aboutVersionLine" style="color:#6b7280;font-size:13px;">版本 v2.1.3 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
             </div>
           </div>
           <div style="font-size:13px;line-height:1.85;color:#374151;">
@@ -828,21 +828,34 @@
 
         <div class="card" style="max-width:720px;">
           <div class="card-title">
-            <span>检查更新（GitHub Releases）</span>
+            <span>检查更新（在线 / 离线目录二选一）</span>
             <span id="updateStateBadge" class="tag tag-gray">未检查</span>
           </div>
           <div class="form-grid">
             <div class="field form-full">
-              <label>更新检查策略</label>
-              <select id="optUpdateMode">
-                <option value="auto">自动检查并自动下载更新（每 30 分钟检查，发现新版自动下载并校验 SHA-256 后提醒安装）</option>
-                <option value="check">仅检查更新（默认 · 启动及每 30 分钟检查一次，有新版本时提示手动下载）</option>
-                <option value="off">不检查更新（关闭自动联网检查，仅在手动点击「立即检查更新」时检测）</option>
+              <label>更新方式（二选一）</label>
+              <select id="optUpdateSource" onchange="toggleUpdateSourceUI()">
+                <option value="online">在线更新（GitHub 官方仓库 Freeman235/landrive）</option>
+                <option value="offline">离线更新（外网断网 · 从本机或挂载磁盘目录检查）</option>
               </select>
             </div>
             <div class="field form-full">
-              <label>GitHub 公开仓库（owner/repo）</label>
-              <input id="optUpdateRepo" type="text" placeholder="Freeman235/landrive" />
+              <label>更新检查策略</label>
+              <select id="optUpdateMode">
+                <option value="auto">自动检查并自动下载/拷贝更新（每 30 分钟检查，强制校验 SHA-256 后提醒安装）</option>
+                <option value="check">仅检查更新（默认 · 启动及每 30 分钟检查一次，有新版本时提示手动获取）</option>
+                <option value="off">不检查更新（关闭自动检查，仅在手动点击「立即检查更新」时检测）</option>
+              </select>
+            </div>
+            <div id="updateOnlineRepoBox" class="field form-full">
+              <label>官方更新源（已锁定，防止篡改）</label>
+              <div style="padding:8px 10px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;font-size:12.5px;color:#374151;">github.com/Freeman235/landrive（强制 SHA-256SUMS 校验）</div>
+            </div>
+            <div id="updateOfflineDirBox" class="field form-full hidden">
+              <label>离线安装包目录（本机路径或已挂载磁盘路径）</label>
+              <input id="optUpdateOfflineDir" type="text" placeholder="例如 Z:\Updates\LanDrive 或 D:\LanDrive安装包" />
+              <div id="offlineDriveQuickPicks" style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;"></div>
+              <div style="font-size:11.5px;color:#6b7280;margin-top:4px;">支持平铺目录（安装包 + <code>SHA256SUMS.txt</code> + 可选 <code>VERSION</code>）或版本子目录（如 <code>v2.2.0\</code>）。升级前会自动拷贝至本机并强制校验 SHA-256。</div>
             </div>
           </div>
           <div id="updateStatusBox" style="margin-top:12px;padding:10px 12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;font-size:12.5px;color:#374151;line-height:1.8;">加载更新状态中...</div>
@@ -2089,42 +2102,79 @@ function renderUpdateBadge() {
   }
 }
 
+function toggleUpdateSourceUI() {
+  const srcSel = document.getElementById('optUpdateSource');
+  if (!srcSel) return;
+  const isOffline = srcSel.value === 'offline';
+  document.getElementById('updateOnlineRepoBox').classList.toggle('hidden', isOffline);
+  document.getElementById('updateOfflineDirBox').classList.toggle('hidden', !isOffline);
+  const picks = document.getElementById('offlineDriveQuickPicks');
+  if (isOffline && picks) {
+    const mounted = (state.drives || []).filter(d => d.connected && d.drive_letter);
+    if (mounted.length > 0) {
+      picks.innerHTML = '<span style="font-size:11.5px;color:#6b7280;line-height:24px;">快速填入已挂载磁盘：</span>' +
+        mounted.map(d => `<button type="button" class="btn btn-outline btn-sm" style="padding:2px 8px;font-size:11.5px;" onclick="fillOfflineDriveRoot('${esc(d.drive_letter)}')">${esc(d.drive_letter)}\\ (${esc(d.name || d.drive_letter)})</button>`).join('');
+    } else {
+      picks.innerHTML = '';
+    }
+  }
+}
+
+function fillOfflineDriveRoot(letter) {
+  const inp = document.getElementById('optUpdateOfflineDir');
+  if (!inp) return;
+  inp.value = `${letter}\\LanDrive-Updates`;
+  inp.focus();
+}
+
 function renderUpdateSection() {
   const u = state.update || {};
   const modeSel = document.getElementById('optUpdateMode');
-  const repoInp = document.getElementById('optUpdateRepo');
+  const srcSel = document.getElementById('optUpdateSource');
+  const dirInp = document.getElementById('optUpdateOfflineDir');
   if (!modeSel) return;
+  const aboutVer = document.getElementById('aboutVersionLine');
+  if (aboutVer && u.current_version) {
+    aboutVer.textContent = `版本 v${u.current_version} · 兼容 Windows 7 SP1 / Windows 10 / Windows 11`;
+  }
   if (document.activeElement !== modeSel) modeSel.value = u.mode || 'check';
-  if (document.activeElement !== repoInp) repoInp.value = u.repo || 'Freeman235/landrive';
+  if (srcSel && document.activeElement !== srcSel) srcSel.value = u.source === 'offline' ? 'offline' : 'online';
+  if (dirInp && document.activeElement !== dirInp) dirInp.value = u.offline_dir || '';
+  toggleUpdateSourceUI();
 
+  const isOffline = (u.source === 'offline');
   const badge = document.getElementById('updateStateBadge');
   const mapBadge = {
     idle: ['待检查', 'tag-gray'],
     checking: ['检查中...', 'tag-amber'],
     up_to_date: ['已是最新', 'tag-green'],
     available: ['有新版本', 'tag-amber'],
-    downloading: ['下载中...', 'tag-amber'],
-    downloaded: ['已下载就绪', 'tag-green'],
+    downloading: [isOffline ? '拷贝校验中...' : '下载中...', 'tag-amber'],
+    downloaded: ['已校验就绪', 'tag-green'],
     error: ['检查失败', 'tag-red'],
   };
   const b = mapBadge[u.state] || ['待检查', 'tag-gray'];
   badge.textContent = b[0];
   badge.className = 'tag ' + b[1];
 
+  const srcTitle = isOffline ? '离线目录最新' : 'GitHub 最新';
   const lines = [];
-  lines.push(`<div><strong>当前版本：</strong>v${esc(u.current_version || '2.1.2')} &nbsp;|&nbsp; <strong>GitHub 最新：</strong>${u.latest_version ? 'v' + esc(u.latest_version) : '-'} &nbsp;|&nbsp; <strong>上次检查：</strong>${esc(u.last_checked_at || '尚未检查')}</div>`);
+  lines.push(`<div><strong>当前版本：</strong>v${esc(u.current_version || '2.1.3')} &nbsp;|&nbsp; <strong>${srcTitle}：</strong>${u.latest_version ? 'v' + esc(u.latest_version) : '-'} &nbsp;|&nbsp; <strong>上次检查：</strong>${esc(u.last_checked_at || '尚未检查')}</div>`);
+  if (isOffline && u.offline_source_path) {
+    lines.push(`<div style="color:#4b5563;"><strong>离线源文件：</strong>${esc(u.offline_source_path)}</div>`);
+  }
   if (u.has_update) {
     const verInfo = u.verified ? '<span class="tag tag-green">SHA-256 校验通过</span>' : '';
     lines.push(`<div><strong>更新包：</strong>${esc(u.asset_name || 'LanDrive-Client-Setup.exe')} (${u.asset_size ? fmtBytes(u.asset_size) : '-'}) ${verInfo}</div>`);
     if (u.download_path) {
-      lines.push(`<div style="color:#059669;"><strong>本地路径：</strong>${esc(u.download_path)}</div>`);
+      lines.push(`<div style="color:#059669;"><strong>本地就绪路径：</strong>${esc(u.download_path)}</div>`);
     }
     if (u.release_notes) {
       const brief = u.release_notes.length > 360 ? u.release_notes.slice(0, 360) + '...' : u.release_notes;
       lines.push(`<div style="margin-top:6px;white-space:pre-wrap;color:#4b5563;background:#fff;border:1px solid #e5e7eb;border-radius:6px;padding:7px 9px;max-height:130px;overflow:auto;">${esc(brief)}</div>`);
     }
   } else if (u.state === 'up_to_date') {
-    lines.push(`<div style="color:#059669;">当前客户端已是 GitHub 最新正式版本。</div>`);
+    lines.push(`<div style="color:#059669;">当前客户端已是${isOffline ? '离线目录' : ' GitHub '}最新正式版本。</div>`);
   }
   if (u.last_error) {
     lines.push(`<div style="color:#dc2626;"><strong>错误：</strong>${esc(u.last_error)}</div>`);
@@ -2135,17 +2185,19 @@ function renderUpdateSection() {
   if (u.state === 'downloading') {
     const pct = u.total_bytes > 0 ? Math.min(100, Math.round((u.downloaded_bytes / u.total_bytes) * 100)) : 0;
     document.getElementById('updateProgressBar').style.width = pct + '%';
-    document.getElementById('updateProgressText').textContent = `已下载 ${fmtBytes(u.downloaded_bytes || 0)} / ${fmtBytes(u.total_bytes || 0)} (${pct}%)`;
+    document.getElementById('updateProgressText').textContent = `${isOffline ? '已拷贝' : '已下载'} ${fmtBytes(u.downloaded_bytes || 0)} / ${fmtBytes(u.total_bytes || 0)} (${pct}%)`;
     progWrap.classList.remove('hidden');
   } else {
     progWrap.classList.add('hidden');
   }
 
-  document.getElementById('btnUpdateDownload').classList.toggle('hidden', !(u.has_update && (u.state === 'available' || u.state === 'error')));
+  const dlBtn = document.getElementById('btnUpdateDownload');
+  dlBtn.textContent = isOffline ? '拷贝并校验离线包' : '立即下载更新';
+  dlBtn.classList.toggle('hidden', !(u.has_update && (u.state === 'available' || u.state === 'error')));
   document.getElementById('btnUpdateInstall').classList.toggle('hidden', !(u.has_update && u.state === 'downloaded'));
   document.getElementById('btnUpdateOpenDir').classList.toggle('hidden', !u.download_path);
   const relLink = document.getElementById('linkUpdateRelease');
-  if (u.release_url) {
+  if (!isOffline && u.release_url) {
     relLink.href = u.release_url;
     relLink.classList.remove('hidden');
   } else {
@@ -2154,24 +2206,32 @@ function renderUpdateSection() {
 }
 
 async function saveUpdateSettings() {
+  const src = document.getElementById('optUpdateSource').value;
+  const offlineDir = document.getElementById('optUpdateOfflineDir').value.trim();
+  if (src === 'offline' && !offlineDir) {
+    toast('离线更新模式下请先填写离线安装包目录');
+    return;
+  }
   try {
     const r = await api('/api/update', {
       method: 'POST',
       body: JSON.stringify({
         mode: document.getElementById('optUpdateMode').value,
-        repo: document.getElementById('optUpdateRepo').value.trim(),
+        source: src,
+        offline_dir: offlineDir,
       }),
     });
     state.update = r.update || state.update;
     renderUpdateBadge();
     renderUpdateSection();
-    toast('自动更新设置已保存');
+    toast('更新设置已保存');
   } catch (e) { toast('保存更新设置失败: ' + e.message); }
 }
 
 async function checkUpdateNow() {
+  const isOffline = (document.getElementById('optUpdateSource')?.value === 'offline') || (state.update?.source === 'offline');
   try {
-    toast('正在检查 GitHub 最新版本...');
+    toast(isOffline ? '正在扫描离线目录检查更新...' : '正在检查 GitHub 最新版本...');
     const r = await api('/api/update/check', { method: 'POST' });
     state.update = r.update || state.update;
     renderUpdateBadge();
@@ -2183,13 +2243,14 @@ async function checkUpdateNow() {
 }
 
 async function downloadUpdateNow() {
+  const isOffline = state.update?.source === 'offline';
   try {
     const r = await api('/api/update/download', { method: 'POST' });
     state.update = r.update || state.update;
     renderUpdateBadge();
     renderUpdateSection();
-    toast('已开始后台下载更新包并自动校验 SHA-256');
-  } catch (e) { toast('启动下载失败: ' + e.message); }
+    toast(isOffline ? '已开始拷贝离线包至本机并自动校验 SHA-256' : '已开始后台下载更新包并自动校验 SHA-256');
+  } catch (e) { toast('启动失败: ' + e.message); }
 }
 
 async function installUpdateNow() {

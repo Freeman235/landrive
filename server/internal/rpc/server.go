@@ -602,9 +602,17 @@ func (s *Server) handleOpenCreate(cc *connContext, sess *authSession, stream net
 		req.CreationDisposition,
 		req.Attributes,
 	)
-	if oCode == protocol.ErrSharingViolation && req.CreationDisposition != protocol.CreateNew {
+	if oCode == protocol.ErrOK {
+		if vCode := winfs.VerifyHandleWithinRoot(osHandle, sh.HostPath); vCode != protocol.ErrOK {
+			_ = windows.CloseHandle(osHandle)
+			osHandle = windows.InvalidHandle
+			oCode = vCode
+		}
+	}
+	if oCode == protocol.ErrSharingViolation && wantsWrite && req.CreationDisposition != protocol.CreateNew {
 		// Same-session multi-handle compatibility (e.g. PowerPoint/Office opening 2 RW handles from the same client):
 		// NTFS ShareMode stays strict against OTHER sessions and host processes, while reusing our own session's write handle via DuplicateHandle.
+		// Only permitted when the current request itself already passed write ACL authorization (wantsWrite == true).
 		if dupHandle, ok := s.handleTable.FindSessionWriteHandle(sh.ID, req.RelPath, sess.sessionID); ok {
 			if req.CreationDisposition == protocol.CreateAlways || req.CreationDisposition == protocol.TruncateExisting {
 				_ = winfs.TruncateHandle(dupHandle, 0)

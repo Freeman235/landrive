@@ -21,6 +21,7 @@ func main() {
 	cliMode := flag.Bool("cli", false, "run headless CLI mode without GUI/tray")
 	serviceMode := flag.Bool("service", false, "run as LanDrive-Client Windows SCM service supervisor")
 	daemonMode := flag.Bool("daemon", false, "run as LanDrive SYSTEM WinFsp mount daemon worker")
+	stopEvent := flag.String("stop-event", "", "internal named SYSTEM-only event for graceful daemon stop")
 	startService := flag.Bool("start-service", false, "elevated helper to start LanDrive-Client Windows service")
 	unmountOnly := flag.Bool("unmount-exit", false, "helper flag for installer clean exit")
 	repairWinFsp := flag.Bool("repair-winfsp", false, "elevated helper to repair WinFsp service & WoW64 network provider")
@@ -41,7 +42,7 @@ func main() {
 		return
 	}
 	if *daemonMode {
-		if err := ui.RunDaemonWorker(*cfgPath); err != nil {
+		if err := ui.RunDaemonWorker(*cfgPath, *stopEvent); err != nil {
 			log.Fatalf("[FATAL] daemon worker failed: %v", err)
 		}
 		return

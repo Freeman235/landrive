@@ -284,7 +284,7 @@ func TestBuildWinFspMountOptsUsesExactNTFS(t *testing.T) {
 	if !strings.Contains(joined, "--ExactFileSystemName=NTFS") {
 		t.Fatalf("expected --ExactFileSystemName=NTFS in mountOpts, got: %s", joined)
 	}
-	if !strings.Contains(joined, "--FileSecurity=D:P(A;;FA;;;WD)") {
+	if !strings.Contains(joined, "--FileSecurity=D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;AU)") {
 		t.Fatalf("expected writable --FileSecurity SDDL in mountOpts, got: %s", joined)
 	}
 	if strings.Contains(joined, "fsname=LanDrive") {
@@ -296,7 +296,7 @@ func TestBuildWinFspMountOptsUsesExactNTFS(t *testing.T) {
 
 	roOpts, _ := buildWinFspMountOpts("ReadOnlyDrive", "", 1500, true)
 	roJoined := strings.Join(roOpts, " ")
-	if !strings.Contains(roJoined, "--FileSecurity=D:P(A;;FRFX;;;WD)") {
+	if !strings.Contains(roJoined, "--FileSecurity=D:P(A;;FRFX;;;SY)(A;;FRFX;;;BA)(A;;FRFX;;;AU)") {
 		t.Fatalf("expected read-only --FileSecurity SDDL in mountOpts, got: %s", roJoined)
 	}
 }

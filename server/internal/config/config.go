@@ -23,8 +23,9 @@ type Config struct {
 	HeartbeatTimeoutSec int          `yaml:"heartbeat_timeout_sec"`
 	SessionSecret       string       `yaml:"session_secret"`
 	UpdateMode          string       `yaml:"update_mode,omitempty"`
+	UpdateSource        string       `yaml:"update_source,omitempty"`
+	UpdateOfflineDir    string       `yaml:"update_offline_dir,omitempty"`
 	UpdateRepo          string       `yaml:"update_repo,omitempty"`
-	UpdateGitHubToken   string       `yaml:"update_github_token,omitempty"`
 }
 
 // Default returns default production settings compliant with SPEC sections 3, 8, and 9.
@@ -37,6 +38,7 @@ func Default() *Config {
 		DatabaseURL:         "postgres://postgres:postgres@127.0.0.1:5432/landrive?sslmode=disable",
 		HeartbeatTimeoutSec: 30,
 		UpdateMode:          updater.ModeCheck,
+		UpdateSource:        updater.SourceOnline,
 		UpdateRepo:          updater.DefaultRepo,
 	}
 }
@@ -72,7 +74,9 @@ func Load(path string) (*Config, error) {
 		cfg.HeartbeatTimeoutSec = 30
 	}
 	cfg.UpdateMode = updater.NormalizeMode(cfg.UpdateMode)
-	cfg.UpdateRepo = updater.NormalizeRepo(cfg.UpdateRepo)
+	cfg.UpdateSource = updater.NormalizeSource(cfg.UpdateSource)
+	cfg.UpdateOfflineDir = strings.TrimSpace(cfg.UpdateOfflineDir)
+	cfg.UpdateRepo = updater.DefaultRepo
 	return cfg, nil
 }
 
@@ -123,24 +127,21 @@ func (c *Config) saveLocked() error {
 	return nil
 }
 
-func (c *Config) GetUpdateConfig() (mode, repo, token string, hasToken bool) {
+func (c *Config) GetUpdateConfig() (mode, source, offlineDir string) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	mode = updater.NormalizeMode(c.UpdateMode)
-	repo = updater.NormalizeRepo(c.UpdateRepo)
-	token = strings.TrimSpace(c.UpdateGitHubToken)
-	return mode, repo, token, token != ""
+	source = updater.NormalizeSource(c.UpdateSource)
+	offlineDir = strings.TrimSpace(c.UpdateOfflineDir)
+	return mode, source, offlineDir
 }
 
-func (c *Config) SetUpdateConfig(mode, repo, newToken string, clearToken bool) error {
+func (c *Config) SetUpdateConfig(mode, source, offlineDir string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.UpdateMode = updater.NormalizeMode(mode)
-	c.UpdateRepo = updater.NormalizeRepo(repo)
-	if clearToken {
-		c.UpdateGitHubToken = ""
-	} else if strings.TrimSpace(newToken) != "" {
-		c.UpdateGitHubToken = strings.TrimSpace(newToken)
-	}
+	c.UpdateSource = updater.NormalizeSource(source)
+	c.UpdateOfflineDir = strings.TrimSpace(offlineDir)
+	c.UpdateRepo = updater.DefaultRepo
 	return c.saveLocked()
 }

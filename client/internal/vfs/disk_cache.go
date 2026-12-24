@@ -1,6 +1,7 @@
 package vfs
 
 import (
+	"container/list"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -57,7 +58,8 @@ type DiskCache struct {
 	writeMu   sync.Mutex
 	evictMu   sync.Mutex
 	usedBytes int64
-	entries   map[string]diskEntryMeta
+	lru       *list.List               // front = MRU, back = LRU
+	entries   map[string]*list.Element // relPath -> *list.Element(*diskEntryMeta)
 
 	writeCh   chan diskWriteJob
 	touchCh   chan string
@@ -89,7 +91,8 @@ func NewDiskCache(dir string, maxMB int) *DiskCache {
 	}
 	d := &DiskCache{
 		dir:     dir,
-		entries: make(map[string]diskEntryMeta),
+		lru:     list.New(),
+		entries: make(map[string]*list.Element),
 		writeCh: make(chan diskWriteJob, 512),
 		touchCh: make(chan string, 128),
 		stopCh:  make(chan struct{}),
@@ -166,18 +169,20 @@ func (d *DiskCache) Get(driveKey, normPath string, ver FileVersion, blockIdx int
 	now := time.Now()
 	d.mu.Lock()
 	if d.clearGen.Load() == gen {
-		if e, ok := d.entries[rel]; ok {
+		if elem, ok := d.entries[rel]; ok {
+			e := elem.Value.(*diskEntryMeta)
+			d.lru.MoveToFront(elem)
 			if now.Sub(e.modTime) > 2*time.Minute {
 				e.modTime = now
-				d.entries[rel] = e
 				select {
 				case d.touchCh <- full:
 				default:
 				}
 			}
 		} else {
-			d.entries[rel] = diskEntryMeta{relPath: rel, size: int64(len(data)), modTime: now}
-			d.usedBytes += int64(len(data))
+			meta := &diskEntryMeta{relPath: rel, size: int64(len(data)), modTime: now}
+			d.entries[rel] = d.lru.PushFront(meta)
+			d.usedBytes += meta.size
 		}
 	}
 	d.mu.Unlock()
@@ -229,7 +234,8 @@ func (d *DiskCache) Clear() {
 	}
 	d.clearGen.Add(1)
 	d.mu.Lock()
-	d.entries = make(map[string]diskEntryMeta)
+	d.lru.Init()
+	d.entries = make(map[string]*list.Element)
 	d.usedBytes = 0
 	d.mu.Unlock()
 }
@@ -287,15 +293,27 @@ func (d *DiskCache) scanExisting() {
 		return nil
 	})
 
+	// Sort ascending (oldest first) so pushing undiscovered entries to the back in reverse order
+	// keeps lru.Back() as strictly the oldest entry without displacing hot runtime entries.
+	sorted := make([]diskEntryMeta, 0, len(found))
+	for _, v := range found {
+		sorted = append(sorted, v)
+	}
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].modTime.Before(sorted[j].modTime)
+	})
+
 	d.mu.Lock()
 	if d.clearGen.Load() != startGen {
 		d.mu.Unlock()
 		return
 	}
-	for k, v := range found {
-		if _, exists := d.entries[k]; !exists {
-			d.entries[k] = v
-			d.usedBytes += v.size
+	for i := len(sorted) - 1; i >= 0; i-- {
+		v := sorted[i]
+		if _, exists := d.entries[v.relPath]; !exists {
+			cp := v
+			d.entries[v.relPath] = d.lru.PushBack(&cp)
+			d.usedBytes += cp.size
 		}
 	}
 	d.mu.Unlock()
@@ -348,15 +366,22 @@ func (d *DiskCache) processWriteJob(job diskWriteJob) bool {
 	if job.gen != d.clearGen.Load() {
 		return false
 	}
-	if old, exists := d.entries[rel]; exists {
+	if elem, exists := d.entries[rel]; exists {
+		old := elem.Value.(*diskEntryMeta)
 		d.usedBytes -= old.size
+		old.size = int64(len(job.data))
+		old.modTime = now
+		d.usedBytes += old.size
+		d.lru.MoveToFront(elem)
+	} else {
+		meta := &diskEntryMeta{
+			relPath: rel,
+			size:    int64(len(job.data)),
+			modTime: now,
+		}
+		d.entries[rel] = d.lru.PushFront(meta)
+		d.usedBytes += meta.size
 	}
-	d.entries[rel] = diskEntryMeta{
-		relPath: rel,
-		size:    int64(len(job.data)),
-		modTime: now,
-	}
-	d.usedBytes += int64(len(job.data))
 	return d.usedBytes > d.maxBytes.Load()
 }
 
@@ -368,40 +393,31 @@ func (d *DiskCache) evictIfNeeded() {
 	d.evictMu.Lock()
 	defer d.evictMu.Unlock()
 
-	target := (limit * 85) / 100 // Evict down to 85% low-watermark to amortize sorting cost
+	target := (limit * 85) / 100 // Evict down to 85% low-watermark in a single O(1)-per-entry batch
 
+	var toRemove []string
 	d.mu.Lock()
 	if d.usedBytes <= limit {
 		d.mu.Unlock()
 		return
 	}
-	list := make([]diskEntryMeta, 0, len(d.entries))
-	for _, e := range d.entries {
-		list = append(list, e)
+	for d.usedBytes > target {
+		back := d.lru.Back()
+		if back == nil {
+			break
+		}
+		d.lru.Remove(back)
+		meta := back.Value.(*diskEntryMeta)
+		delete(d.entries, meta.relPath)
+		d.usedBytes -= meta.size
+		if d.usedBytes < 0 {
+			d.usedBytes = 0
+		}
+		toRemove = append(toRemove, meta.relPath)
 	}
 	d.mu.Unlock()
 
-	sort.Slice(list, func(i, j int) bool {
-		return list[i].modTime.Before(list[j].modTime)
-	})
-
-	for _, e := range list {
-		d.mu.Lock()
-		cur := d.usedBytes
-		d.mu.Unlock()
-		if cur <= target {
-			break
-		}
-		full := filepath.Join(d.dir, e.relPath)
-		_ = os.Remove(full)
-		d.mu.Lock()
-		if curEntry, ok := d.entries[e.relPath]; ok {
-			d.usedBytes -= curEntry.size
-			if d.usedBytes < 0 {
-				d.usedBytes = 0
-			}
-			delete(d.entries, e.relPath)
-		}
-		d.mu.Unlock()
+	for _, rel := range toRemove {
+		_ = os.Remove(filepath.Join(d.dir, rel))
 	}
 }

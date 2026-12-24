@@ -57,33 +57,33 @@ func TestUpsertDriveDuplicateLetterAndAtomicSave(t *testing.T) {
 	}
 }
 
-func TestUpdateConfigPersistenceAndTokenDPAPI(t *testing.T) {
+func TestUpdateConfigPersistenceOnlineAndOffline(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "client.yaml")
 	cfg, err := Load(cfgPath)
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
-	mode, repo, tok, hasTok := cfg.GetUpdateConfig()
-	if mode != "check" || repo != "Freeman235/landrive" || tok != "" || hasTok {
-		t.Fatalf("unexpected default update config: mode=%q repo=%q hasTok=%v", mode, repo, hasTok)
+	mode, source, offlineDir := cfg.GetUpdateConfig()
+	if mode != "check" || source != "online" || offlineDir != "" {
+		t.Fatalf("unexpected default update config: mode=%q source=%q offlineDir=%q", mode, source, offlineDir)
 	}
-	if err := cfg.SetUpdateConfig("auto", "Freeman235/landrive", "ghp_test_secret_123", false); err != nil {
+	if err := cfg.SetUpdateConfig("auto", "offline", `Z:\LanDrive-Updates`); err != nil {
 		t.Fatalf("SetUpdateConfig failed: %v", err)
 	}
 	reloaded, err := Load(cfgPath)
 	if err != nil {
 		t.Fatalf("reload failed: %v", err)
 	}
-	mode, repo, tok, hasTok = reloaded.GetUpdateConfig()
-	if mode != "auto" || repo != "Freeman235/landrive" || tok != "ghp_test_secret_123" || !hasTok {
-		t.Fatalf("reloaded update config mismatch: mode=%q repo=%q tok=%q hasTok=%v", mode, repo, tok, hasTok)
+	mode, source, offlineDir = reloaded.GetUpdateConfig()
+	if mode != "auto" || source != "offline" || offlineDir != `Z:\LanDrive-Updates` {
+		t.Fatalf("reloaded update config mismatch: mode=%q source=%q offlineDir=%q", mode, source, offlineDir)
 	}
-	if err := reloaded.SetUpdateConfig("off", "", "", true); err != nil {
-		t.Fatalf("clear token failed: %v", err)
+	if err := reloaded.SetUpdateConfig("off", "online", ""); err != nil {
+		t.Fatalf("reset to online failed: %v", err)
 	}
-	mode, _, tok, hasTok = reloaded.GetUpdateConfig()
-	if mode != "off" || tok != "" || hasTok {
-		t.Fatalf("expected cleared token and off mode, got mode=%q tok=%q hasTok=%v", mode, tok, hasTok)
+	mode, source, offlineDir = reloaded.GetUpdateConfig()
+	if mode != "off" || source != "online" || offlineDir != "" {
+		t.Fatalf("expected off/online/empty, got mode=%q source=%q offlineDir=%q", mode, source, offlineDir)
 	}
 }
 func TestBuildElevatedAutoStartTaskXML(t *testing.T) {

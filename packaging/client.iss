@@ -2,7 +2,9 @@
 ; Go 1.20 binary + signed winfsp.msi + immediate WinFsp service activation (mount without reboot)
 
 #define MyAppName "LanDrive Client"
-#define MyAppVersion "2.1.2"
+#ifndef MyAppVersion
+#define MyAppVersion "2.1.3"
+#endif
 #define MyAppPublisher "LanDrive Project"
 #define MyAppExeName "landrive-client.exe"
 
@@ -10,6 +12,7 @@
 AppId={{4E2A9B74-84C7-4D0E-A6C9-73C8B0F1A202}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
+VersionInfoVersion={#MyAppVersion}.0
 AppPublisher={#MyAppPublisher}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}

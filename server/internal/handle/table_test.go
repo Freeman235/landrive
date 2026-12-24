@@ -111,3 +111,60 @@ func TestKickUserAndListByShareFilter(t *testing.T) {
 		t.Fatalf("expected 1 remaining handle after kicking user 101, got %d", got)
 	}
 }
+
+func TestHandleTablePathIndexLifecycle(t *testing.T) {
+	tbl := NewTable(30 * time.Second)
+	defer tbl.Stop()
+
+	id1 := tbl.Put(&Entry{
+		SessionID:  "s1",
+		UserID:     1,
+		Username:   "alice",
+		ShareID:    10,
+		ShareName:  "docs",
+		RelPath:    `Folder\Report.xlsx`,
+		FullPath:   `D:\Shares\docs\Folder\Report.xlsx`,
+		AccessMode: 0x80000000, // read
+	})
+	id2 := tbl.Put(&Entry{
+		SessionID:  "s2",
+		UserID:     2,
+		Username:   "bob",
+		ShareID:    10,
+		ShareName:  "docs",
+		RelPath:    "folder/report.xlsx",
+		FullPath:   `D:\Shares\docs\Folder\Report.xlsx`,
+		AccessMode: 0x40000000, // write
+	})
+
+	// Different casing/slashes must match the same index bucket and prefer write handle.
+	view, _ := tbl.FindConflictingHandle(10, "FOLDER\\REPORT.XLSX", "s3")
+	if view == nil || view.HandleID != id2 || view.Username != "bob" {
+		t.Fatalf("expected conflict on write handle id=%d (bob), got %+v", id2, view)
+	}
+
+	// Excluding s2 should fall back to s1's read handle.
+	view2, _ := tbl.FindConflictingHandle(10, "folder/report.xlsx", "s2")
+	if view2 == nil || view2.HandleID != id1 || view2.Username != "alice" {
+		t.Fatalf("expected fallback conflict on id=%d (alice), got %+v", id1, view2)
+	}
+
+	// ForceUnlock removes id2 and cleans up bucket entry.
+	if _, ok := tbl.ForceUnlock(id2); !ok {
+		t.Fatalf("ForceUnlock(%d) failed", id2)
+	}
+	if view3, _ := tbl.FindConflictingHandle(10, "folder/report.xlsx", "s1"); view3 != nil {
+		t.Fatalf("expected no conflict after ForceUnlock, got %+v", view3)
+	}
+
+	// CloseSessionHandles removes id1 and deletes empty bucket.
+	if n := tbl.CloseSessionHandles("s1"); n != 1 {
+		t.Fatalf("expected 1 handle closed for s1, got %d", n)
+	}
+	tbl.idxMu.RLock()
+	idxLen := len(tbl.pathIdx)
+	tbl.idxMu.RUnlock()
+	if idxLen != 0 {
+		t.Fatalf("expected empty pathIdx after cleanup, got %d buckets", idxLen)
+	}
+}

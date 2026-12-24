@@ -2,7 +2,9 @@
 ; Compliant with SPEC Section 9.1, 9.3 & CR-01 (No UPX, No hidden PowerShell Defender tampering)
 
 #define MyAppName "LanDrive Server"
-#define MyAppVersion "2.1.2"
+#ifndef MyAppVersion
+#define MyAppVersion "2.1.3"
+#endif
 #define MyAppPublisher "LanDrive Project"
 #define MyAppExeName "landrive-server.exe"
 #define MyTrayExeName "landrive-server-tray.exe"
@@ -11,6 +13,7 @@
 AppId={{8F6D31B0-9D4A-4A5E-9A2B-51D2C3A4E901}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
+VersionInfoVersion={#MyAppVersion}.0
 AppPublisher={#MyAppPublisher}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}

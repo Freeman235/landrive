@@ -153,13 +153,158 @@ func WaitForServiceRuntime(timeout time.Duration) (ServiceRuntimeInfo, bool) {
 	}
 }
 
+var (
+	modAdvapi32Svc                         = windows.NewLazySystemDLL("advapi32.dll")
+	procConvertStringSDToSDWSvc            = modAdvapi32Svc.NewProc("ConvertStringSecurityDescriptorToSecurityDescriptorW")
+)
+
+const (
+	svcLogMaxBytes   = 10 * 1024 * 1024 // 10 MB per log file
+	svcLogMaxBackups = 3
+)
+
+// clientRotatingLogWriter bounds landrive-client-svc.log to maxBytes per file and keeps maxBackups rotated files.
+type clientRotatingLogWriter struct {
+	mu         sync.Mutex
+	path       string
+	maxBytes   int64
+	maxBackups int
+	f          *os.File
+	curSize    int64
+}
+
+func newClientRotatingLogWriter(path string, maxBytes int64, maxBackups int) (*clientRotatingLogWriter, error) {
+	w := &clientRotatingLogWriter{
+		path:       path,
+		maxBytes:   maxBytes,
+		maxBackups: maxBackups,
+	}
+	if err := w.openLocked(); err != nil {
+		return nil, err
+	}
+	return w, nil
+}
+
+func (w *clientRotatingLogWriter) openLocked() error {
+	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		return err
+	}
+	var sz int64
+	if fi, err := f.Stat(); err == nil {
+		sz = fi.Size()
+	}
+	w.f = f
+	w.curSize = sz
+	return nil
+}
+
+func (w *clientRotatingLogWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.f == nil {
+		if err := w.openLocked(); err != nil {
+			return 0, err
+		}
+	}
+	if w.maxBytes > 0 && w.curSize+int64(len(p)) > w.maxBytes {
+		_ = w.f.Close()
+		w.f = nil
+		for i := w.maxBackups; i >= 1; i-- {
+			src := w.path
+			if i > 1 {
+				src = fmt.Sprintf("%s.%d", w.path, i-1)
+			}
+			dst := fmt.Sprintf("%s.%d", w.path, i)
+			_ = os.Remove(dst)
+			_ = os.Rename(src, dst)
+		}
+		if err := w.openLocked(); err != nil {
+			return 0, err
+		}
+	}
+	n, err := w.f.Write(p)
+	w.curSize += int64(n)
+	return n, err
+}
+
+func (w *clientRotatingLogWriter) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.f != nil {
+		err := w.f.Close()
+		w.f = nil
+		return err
+	}
+	return nil
+}
+
+// createSystemOnlyStopEvent creates a manual-reset named kernel Event accessible ONLY to NT AUTHORITY\SYSTEM (S-1-5-18).
+func createSystemOnlyStopEvent(name string) (windows.Handle, error) {
+	sddlPtr, err := windows.UTF16PtrFromString("D:P(A;;GA;;;SY)")
+	if err != nil {
+		return 0, err
+	}
+	var sd uintptr
+	const sddlRevision1 = 1
+	r1, _, e1 := procConvertStringSDToSDWSvc.Call(
+		uintptr(unsafe.Pointer(sddlPtr)),
+		sddlRevision1,
+		uintptr(unsafe.Pointer(&sd)),
+		0,
+	)
+	if r1 == 0 || sd == 0 {
+		return 0, fmt.Errorf("ConvertStringSecurityDescriptorToSecurityDescriptorW failed: %v", e1)
+	}
+	defer windows.LocalFree(windows.Handle(sd))
+
+	sa := windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: (*windows.SECURITY_DESCRIPTOR)(unsafe.Pointer(sd)),
+	}
+	namePtr, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return 0, err
+	}
+	return windows.CreateEvent(&sa, 1, 0, namePtr)
+}
+
+func bindProcessToKillOnCloseJob(pid int) (windows.Handle, error) {
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return 0, err
+	}
+	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
+	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if _, err := windows.SetInformationJobObject(
+		job,
+		windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&info)),
+		uint32(unsafe.Sizeof(info)),
+	); err != nil {
+		_ = windows.CloseHandle(job)
+		return 0, err
+	}
+	procH, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(pid))
+	if err != nil {
+		_ = windows.CloseHandle(job)
+		return 0, err
+	}
+	defer windows.CloseHandle(procH)
+	if err := windows.AssignProcessToJobObject(job, procH); err != nil {
+		_ = windows.CloseHandle(job)
+		return 0, err
+	}
+	return job, nil
+}
+
 type clientServiceRuntime struct {
 	cfg      *config.ClientConfig
 	mgr      *vfs.DriveManager
 	uploader *upload.Manager
 	upd      *updater.Manager
 	console  *WebConsole
-	logFile  *os.File
+	logFile  io.Closer
 	stopOnce sync.Once
 }
 
@@ -171,10 +316,10 @@ func startClientServiceRuntime(cfgPath string) (*clientServiceRuntime, error) {
 	_ = os.MkdirAll(updatesDir, 0755)
 
 	logPath := filepath.Join(dataDir, "landrive-client-svc.log")
-	var logFile *os.File
-	if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644); err == nil {
-		logFile = f
-		log.SetOutput(io.MultiWriter(os.Stderr, f))
+	var logFile io.Closer
+	if rw, err := newClientRotatingLogWriter(logPath, svcLogMaxBytes, svcLogMaxBackups); err == nil {
+		logFile = rw
+		log.SetOutput(io.MultiWriter(os.Stderr, rw))
 	}
 
 	if strings.TrimSpace(cfgPath) == "" {
@@ -197,7 +342,7 @@ func startClientServiceRuntime(cfgPath string) (*clientServiceRuntime, error) {
 	uploader := upload.NewManager()
 	mgr.SetUploadManager(uploader)
 
-	updMode, updRepo, _, _ := cfg.GetUpdateConfig()
+	updMode, updSource, updOfflineDir := cfg.GetUpdateConfig()
 	var lastNotifiedUpdateVer string
 	var lastNotifiedDownloadedVer string
 	var updNotifyMu sync.Mutex
@@ -208,7 +353,9 @@ func startClientServiceRuntime(cfgPath string) (*clientServiceRuntime, error) {
 		AssetName:      "LanDrive-Client-Setup.exe",
 		DownloadDir:    updatesDir,
 		Mode:           updMode,
-		Repo:           updRepo,
+		Source:         updSource,
+		OfflineDir:     updOfflineDir,
+		Repo:           updater.DefaultRepo,
 		OnLog: func(level, msg string) {
 			if level == "WARN" || level == "ERROR" {
 				applog.Warn("UPDATE", "", "%s", msg)
@@ -232,12 +379,16 @@ func startClientServiceRuntime(cfgPath string) (*clientServiceRuntime, error) {
 					grantFileReadForDesktopUsers(ust.DownloadPath)
 				}
 				if console != nil {
-					console.BroadcastBalloon("LanDrive 新版本已下载就绪", fmt.Sprintf("v%s 安装包已下载并通过 SHA-256 校验，请在「关于」中点击一键安装。", ust.LatestVersion))
+					console.BroadcastBalloon("LanDrive 新版本已就绪", fmt.Sprintf("v%s 安装包已拷贝/下载并通过 SHA-256 校验，请在「关于」中点击一键安装。", ust.LatestVersion))
 				}
 			} else if ust.State == updater.StateAvailable && ust.Mode == updater.ModeCheck && lastNotifiedUpdateVer != ust.LatestVersion {
 				lastNotifiedUpdateVer = ust.LatestVersion
+				srcLabel := "GitHub"
+				if ust.Source == updater.SourceOffline {
+					srcLabel = "离线更新目录"
+				}
 				if console != nil {
-					console.BroadcastBalloon("发现 LanDrive 新版本", fmt.Sprintf("GitHub 已发布 v%s（当前 v%s），可打开客户端「关于」下载更新。", ust.LatestVersion, ust.CurrentVersion))
+					console.BroadcastBalloon("发现 LanDrive 新版本", fmt.Sprintf("%s 检测到 v%s（当前 v%s），可打开客户端「关于」获取更新。", srcLabel, ust.LatestVersion, ust.CurrentVersion))
 				}
 			}
 		},
@@ -317,7 +468,7 @@ func (rt *clientServiceRuntime) stop() {
 // RunServiceSupervisor. Running in a child process that NEVER calls StartServiceCtrlDispatcherW avoids
 // WinFsp-FUSE's FspServiceLoop conflict (Status=0xC000010E) while retaining the full NT AUTHORITY\SYSTEM
 // token so Mount Manager (\\.\X:) local drives and \GLOBAL?? network drives stay globally visible.
-func RunDaemonWorker(cfgPath string) error {
+func RunDaemonWorker(cfgPath, stopEventName string) error {
 	rt, err := startClientServiceRuntime(cfgPath)
 	if err != nil {
 		return err
@@ -328,6 +479,19 @@ func RunDaemonWorker(cfgPath string) error {
 		once.Do(func() { close(stopCh) })
 	}
 	rt.console.SetExitHandler(triggerStop)
+
+	if strings.TrimSpace(stopEventName) != "" {
+		if ptr, pErr := windows.UTF16PtrFromString(stopEventName); pErr == nil {
+			if h, oErr := windows.OpenEvent(windows.SYNCHRONIZE, false, ptr); oErr == nil && h != 0 {
+				go func(ev windows.Handle) {
+					defer windows.CloseHandle(ev)
+					_, _ = windows.WaitForSingleObject(ev, windows.INFINITE)
+					applog.Info("SYSTEM", "", "收到系统服务停止事件，正在安全卸载全部虚拟磁盘并退出...")
+					triggerStop()
+				}(h)
+			}
+		}
+	}
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
@@ -343,12 +507,17 @@ type clientSupervisorService struct {
 	cfgPath string
 }
 
-func (ws *clientSupervisorService) startChild() (*exec.Cmd, error) {
+func (ws *clientSupervisorService) startChild() (*exec.Cmd, windows.Handle, windows.Handle, error) {
 	exePath, err := os.Executable()
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
-	args := []string{"--daemon"}
+	eventName := fmt.Sprintf(`Global\LanDriveClientStop_%d_%s`, os.Getpid(), config.NewID())
+	stopEvt, err := createSystemOnlyStopEvent(eventName)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	args := []string{"--daemon", "--stop-event", eventName}
 	if strings.TrimSpace(ws.cfgPath) != "" {
 		args = append(args, "-config", ws.cfgPath)
 	}
@@ -359,26 +528,41 @@ func (ws *clientSupervisorService) startChild() (*exec.Cmd, error) {
 		CreationFlags: 0x08000000, // CREATE_NO_WINDOW
 	}
 	if err := cmd.Start(); err != nil {
-		return nil, err
+		_ = windows.CloseHandle(stopEvt)
+		return nil, 0, 0, err
 	}
-	return cmd, nil
+	jobH, jobErr := bindProcessToKillOnCloseJob(cmd.Process.Pid)
+	if jobErr != nil {
+		log.Printf("[WARN] failed to bind --daemon to Job Object: %v", jobErr)
+		jobH = 0
+	}
+	return cmd, stopEvt, jobH, nil
 }
 
-func stopDaemonGracefully(cmd *exec.Cmd, waitDone <-chan error) {
-	if cmd == nil || cmd.Process == nil {
-		return
-	}
-	if info, err := ReadServiceRuntime(); err == nil && info.Addr != "" && info.Token != "" {
-		_ = svcPostJSON(info, "/api/system/shutdown", nil)
-	}
-	select {
-	case <-waitDone:
-	case <-time.After(8 * time.Second):
-		_ = cmd.Process.Kill()
+func stopDaemonGracefully(cmd *exec.Cmd, stopEvt, jobH windows.Handle, waitDone <-chan error) {
+	if cmd != nil && cmd.Process != nil {
+		if stopEvt != 0 {
+			_ = windows.SetEvent(stopEvt)
+		}
 		select {
 		case <-waitDone:
-		case <-time.After(2 * time.Second):
+		case <-time.After(8 * time.Second):
+			if jobH != 0 {
+				_ = windows.TerminateJobObject(jobH, 1)
+			} else {
+				_ = cmd.Process.Kill()
+			}
+			select {
+			case <-waitDone:
+			case <-time.After(2 * time.Second):
+			}
 		}
+	}
+	if stopEvt != 0 {
+		_ = windows.CloseHandle(stopEvt)
+	}
+	if jobH != 0 {
+		_ = windows.CloseHandle(jobH)
 	}
 	removeServiceRuntimeFile()
 }
@@ -392,13 +576,30 @@ func (ws *clientSupervisorService) Execute(_ []string, r <-chan svc.ChangeReques
 
 	go func() {
 		defer close(supervisorDoneCh)
+		const (
+			minBackoff     = 3 * time.Second
+			maxBackoff     = 30 * time.Second
+			healthyRuntime = 60 * time.Second
+		)
+		backoff := minBackoff
+		nextBackoff := func() time.Duration {
+			d := backoff
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+			return d
+		}
 		for {
-			cmd, err := ws.startChild()
+			startedAt := time.Now()
+			cmd, stopEvt, jobH, err := ws.startChild()
 			if err != nil {
+				wait := nextBackoff()
+				log.Printf("[WARN] failed to spawn --daemon worker (%v), retrying in %v", err, wait)
 				select {
 				case <-stopSupervisorCh:
 					return
-				case <-time.After(3 * time.Second):
+				case <-time.After(wait):
 					continue
 				}
 			}
@@ -409,14 +610,25 @@ func (ws *clientSupervisorService) Execute(_ []string, r <-chan svc.ChangeReques
 
 			select {
 			case <-stopSupervisorCh:
-				stopDaemonGracefully(cmd, waitDone)
+				stopDaemonGracefully(cmd, stopEvt, jobH, waitDone)
 				return
-			case <-waitDone:
-				// Child daemon exited unexpectedly; respawn cleanly unless service is stopping.
+			case waitErr := <-waitDone:
+				if stopEvt != 0 {
+					_ = windows.CloseHandle(stopEvt)
+				}
+				if jobH != 0 {
+					_ = windows.CloseHandle(jobH)
+				}
+				removeServiceRuntimeFile()
+				if time.Since(startedAt) >= healthyRuntime {
+					backoff = minBackoff
+				}
+				wait := nextBackoff()
+				log.Printf("[WARN] --daemon worker exited unexpectedly (%v) after %v, respawning in %v", waitErr, time.Since(startedAt).Round(time.Second), wait)
 				select {
 				case <-stopSupervisorCh:
 					return
-				case <-time.After(3 * time.Second):
+				case <-time.After(wait):
 				}
 			}
 		}
@@ -447,7 +659,7 @@ func RunServiceSupervisor(cfgPath string) error {
 	if err == nil && isSvc {
 		return svc.Run(vfs.ClientServiceName, &clientSupervisorService{cfgPath: cfgPath})
 	}
-	return RunDaemonWorker(cfgPath)
+	return RunDaemonWorker(cfgPath, "")
 }
 
 // ---------- Desktop Tray Companion (Normal Non-Elevated User Session) ----------

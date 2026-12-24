@@ -100,7 +100,7 @@ func RunApp(cfg *config.ClientConfig, mgr *vfs.DriveManager, startMinimized bool
 	uploader := upload.NewManager()
 	mgr.SetUploadManager(uploader)
 
-	updMode, updRepo, _, _ := cfg.GetUpdateConfig()
+	updMode, updSource, updOfflineDir := cfg.GetUpdateConfig()
 	updBase := os.Getenv("LOCALAPPDATA")
 	if updBase == "" {
 		updBase = os.TempDir()
@@ -115,7 +115,9 @@ func RunApp(cfg *config.ClientConfig, mgr *vfs.DriveManager, startMinimized bool
 		AssetName:      "LanDrive-Client-Setup.exe",
 		DownloadDir:    filepath.Join(updBase, "LanDrive", "Updates"),
 		Mode:           updMode,
-		Repo:           updRepo,
+		Source:         updSource,
+		OfflineDir:     updOfflineDir,
+		Repo:           updater.DefaultRepo,
 		OnLog: func(level, msg string) {
 			if level == "WARN" || level == "ERROR" {
 				applog.Warn("UPDATE", "", "%s", msg)
@@ -135,10 +137,14 @@ func RunApp(cfg *config.ClientConfig, mgr *vfs.DriveManager, startMinimized bool
 			if st.State == updater.StateDownloaded && st.Verified && lastNotifiedDownloadedVer != st.LatestVersion {
 				lastNotifiedDownloadedVer = st.LatestVersion
 				lastNotifiedUpdateVer = st.LatestVersion
-				ShowBalloonNotification("LanDrive 新版本已下载就绪", fmt.Sprintf("v%s 安装包已下载并通过 SHA-256 校验，请在「关于」中点击一键安装。", st.LatestVersion))
+				ShowBalloonNotification("LanDrive 新版本已就绪", fmt.Sprintf("v%s 安装包已拷贝/下载并通过 SHA-256 校验，请在「关于」中点击一键安装。", st.LatestVersion))
 			} else if st.State == updater.StateAvailable && st.Mode == updater.ModeCheck && lastNotifiedUpdateVer != st.LatestVersion {
 				lastNotifiedUpdateVer = st.LatestVersion
-				ShowBalloonNotification("发现 LanDrive 新版本", fmt.Sprintf("GitHub 已发布 v%s（当前 v%s），可打开客户端「关于」下载更新。", st.LatestVersion, st.CurrentVersion))
+				srcLabel := "GitHub"
+				if st.Source == updater.SourceOffline {
+					srcLabel = "离线更新目录"
+				}
+				ShowBalloonNotification("发现 LanDrive 新版本", fmt.Sprintf("%s 检测到 v%s（当前 v%s），可打开客户端「关于」获取更新。", srcLabel, st.LatestVersion, st.CurrentVersion))
 			}
 		},
 	})

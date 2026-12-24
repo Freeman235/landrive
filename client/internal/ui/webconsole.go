@@ -108,6 +108,12 @@ func NewWebConsole(cfg *config.ClientConfig, mgr *vfs.DriveManager, uploader *up
 	if err != nil {
 		return nil, err
 	}
+	_, listenPort, _ := net.SplitHostPort(ln.Addr().String())
+	allowedOrigins := map[string]bool{
+		"http://127.0.0.1:" + listenPort: true,
+		"http://localhost:" + listenPort: true,
+		"http://[::1]:" + listenPort:     true,
+	}
 
 	wc := &WebConsole{
 		cfg:       cfg,
@@ -131,10 +137,7 @@ func NewWebConsole(cfg *config.ClientConfig, mgr *vfs.DriveManager, uploader *up
 				if origin == "" {
 					return true
 				}
-				low := strings.ToLower(origin)
-				return strings.HasPrefix(low, "http://127.0.0.1:") ||
-					strings.HasPrefix(low, "http://localhost:") ||
-					strings.HasPrefix(low, "http://[::1]:")
+				return allowedOrigins[strings.ToLower(strings.TrimRight(origin, "/"))]
 			},
 		},
 	}
@@ -169,7 +172,6 @@ func NewWebConsole(cfg *config.ClientConfig, mgr *vfs.DriveManager, uploader *up
 	mux.HandleFunc("/api/app/restart-mode", wc.auth(wc.handleRestartMode))
 	mux.HandleFunc("/api/tofu/respond", wc.auth(wc.handleTOFURespond))
 	mux.HandleFunc("/api/system/migrate-legacy", wc.auth(wc.handleMigrateLegacy))
-	mux.HandleFunc("/api/system/shutdown", wc.auth(wc.handleSystemShutdown))
 	mux.HandleFunc("/api/update", wc.auth(wc.handleUpdate))
 	mux.HandleFunc("/api/update/check", wc.auth(wc.handleUpdateCheck))
 	mux.HandleFunc("/api/update/download", wc.auth(wc.handleUpdateDownload))
@@ -185,6 +187,7 @@ func NewWebConsole(cfg *config.ClientConfig, mgr *vfs.DriveManager, uploader *up
 	fileSrv := http.FileServer(http.FS(sub))
 	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 		if r.URL.Path == "/" && r.URL.Query().Get("token") == wc.token {
 			http.SetCookie(w, &http.Cookie{
 				Name:     "ld_ui_token",
@@ -193,6 +196,8 @@ func NewWebConsole(cfg *config.ClientConfig, mgr *vfs.DriveManager, uploader *up
 				HttpOnly: true,
 				SameSite: http.SameSiteStrictMode,
 			})
+			http.Redirect(w, r, "/", http.StatusFound)
+			return
 		}
 		fileSrv.ServeHTTP(w, r)
 	}))
@@ -391,23 +396,6 @@ func (wc *WebConsole) handleTOFURespond(w http.ResponseWriter, r *http.Request) 
 	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true})
 }
 
-func (wc *WebConsole) handleSystemShutdown(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
-		return
-	}
-	if !wc.serviceMode {
-		writeJSONResp(w, http.StatusForbidden, map[string]interface{}{"error": "shutdown endpoint only available in service daemon mode"})
-		return
-	}
-	applog.Info("SYSTEM", "", "收到系统服务停止指令，正在安全卸载全部虚拟磁盘并退出...")
-	writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true})
-	go func() {
-		time.Sleep(80 * time.Millisecond)
-		wc.triggerExit()
-	}()
-}
-
 func (wc *WebConsole) handleMigrateLegacy(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
@@ -426,7 +414,7 @@ func (wc *WebConsole) handleMigrateLegacy(w http.ResponseWriter, r *http.Request
 	if n > 0 {
 		wc.mgr.UpdateDiskCacheMB(payload.DiskCacheMB)
 		if wc.upd != nil {
-			wc.upd.SetSettings(payload.UpdateMode, payload.UpdateRepo, "", false, true)
+			wc.upd.SetSettings(payload.UpdateMode, payload.UpdateSource, payload.UpdateOfflineDir)
 		}
 		applog.Info("SYSTEM", "", "已自动从旧版用户配置迁移 %d 个磁盘至系统服务配置（机器级 DPAPI 加密）", n)
 		wc.BroadcastDrives()
@@ -1006,22 +994,27 @@ func (wc *WebConsole) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		var body struct {
 			Mode       string `json:"mode"`
-			Repo       string `json:"repo"`
-			Token      string `json:"token"`
-			ClearToken bool   `json:"clear_token"`
+			Source     string `json:"source"`
+			OfflineDir string `json:"offline_dir"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "invalid json"})
 			return
 		}
-		if err := wc.cfg.SetUpdateConfig(body.Mode, body.Repo, "", true); err != nil {
+		normSource := updater.NormalizeSource(body.Source)
+		cleanDir := strings.TrimSpace(body.OfflineDir)
+		if normSource == updater.SourceOffline && cleanDir == "" {
+			writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "离线更新模式下请填写离线安装包所在目录"})
+			return
+		}
+		if err := wc.cfg.SetUpdateConfig(body.Mode, normSource, cleanDir); err != nil {
 			writeJSONResp(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
 			return
 		}
 		if wc.upd != nil {
-			wc.upd.SetSettings(body.Mode, body.Repo, "", false, true)
+			wc.upd.SetSettings(body.Mode, normSource, cleanDir)
 		}
-		applog.Info("UPDATE", "", "已保存自动更新策略：模式=%s，仓库=%s", updater.NormalizeMode(body.Mode), updater.NormalizeRepo(body.Repo))
+		applog.Info("UPDATE", "", "已保存更新策略：模式=%s，来源=%s，离线目录=%s", updater.NormalizeMode(body.Mode), normSource, cleanDir)
 		writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "update": wc.getUpdateStatus()})
 	default:
 		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})

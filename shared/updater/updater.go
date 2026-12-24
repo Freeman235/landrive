@@ -17,13 +17,18 @@ import (
 	"time"
 )
 
-const (
-	CurrentVersion = "2.1.2"
-	DefaultRepo    = "Freeman235/landrive"
+// CurrentVersion is compiled into server and client binaries and can be overridden via -ldflags -X.
+var CurrentVersion = "2.1.3"
 
-	ModeAuto  = "auto"  // Automatically check and download new updates (SHA-256 verified)
-	ModeCheck = "check" // Automatically check for updates and notify user without downloading
+const (
+	DefaultRepo = "Freeman235/landrive"
+
+	ModeAuto  = "auto"  // Automatically check and download/copy new updates (SHA-256 verified)
+	ModeCheck = "check" // Automatically check for updates and notify user without downloading/copying
 	ModeOff   = "off"   // Never auto-check (manual check button still works)
+
+	SourceOnline  = "online"  // Online check/download via official GitHub Releases
+	SourceOffline = "offline" // Offline check/copy from a local or mounted drive directory
 
 	StateIdle        = "idle"
 	StateChecking    = "checking"
@@ -46,17 +51,18 @@ func NormalizeMode(mode string) string {
 	}
 }
 
-// NormalizeRepo ensures a valid "owner/repo" slug, falling back to DefaultRepo.
-func NormalizeRepo(repo string) string {
-	r := strings.TrimSpace(repo)
-	r = strings.TrimPrefix(r, "https://github.com/")
-	r = strings.TrimPrefix(r, "http://github.com/")
-	r = strings.Trim(r, "/")
-	parts := strings.Split(r, "/")
-	if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
-		return DefaultRepo
+// NormalizeSource validates and normalizes an update source string, defaulting to SourceOnline.
+func NormalizeSource(source string) string {
+	if strings.ToLower(strings.TrimSpace(source)) == SourceOffline {
+		return SourceOffline
 	}
-	return strings.TrimSpace(parts[0]) + "/" + strings.TrimSpace(parts[1])
+	return SourceOnline
+}
+
+// NormalizeRepo returns the locked official repository DefaultRepo.
+// Kept for compatibility with existing callers; external repos are intentionally disallowed.
+func NormalizeRepo(_ string) string {
+	return DefaultRepo
 }
 
 // CompareVersions compares two SemVer strings (e.g. "v2.0.16" vs "2.0.17").
@@ -86,12 +92,41 @@ func CompareVersions(a, b string) int {
 	return 0
 }
 
-func parseVersionParts(v string) []int {
-	s := strings.TrimSpace(v)
+func isValidSemVerTag(s string) bool {
+	s = strings.TrimSpace(s)
 	s = strings.TrimPrefix(strings.TrimPrefix(s, "v"), "V")
 	if idx := strings.IndexAny(s, "-+"); idx >= 0 {
 		s = s[:idx]
 	}
+	if s == "" {
+		return false
+	}
+	segs := strings.Split(s, ".")
+	if len(segs) < 2 || len(segs) > 4 {
+		return false
+	}
+	for _, seg := range segs {
+		if seg == "" {
+			return false
+		}
+		if _, err := strconv.Atoi(seg); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeSemVer(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "v"), "V")
+	if idx := strings.IndexAny(s, "-+"); idx >= 0 {
+		s = s[:idx]
+	}
+	return strings.TrimSpace(s)
+}
+
+func parseVersionParts(v string) []int {
+	s := normalizeSemVer(v)
 	if s == "" {
 		return nil
 	}
@@ -109,39 +144,44 @@ func parseVersionParts(v string) []int {
 
 // Status is the JSON-serializable updater state displayed in both Server Admin and Client UI.
 type Status struct {
-	Mode            string `json:"mode"`
-	Repo            string `json:"repo"`
-	HasToken        bool   `json:"has_token"`
-	CurrentVersion  string `json:"current_version"`
-	LatestVersion   string `json:"latest_version,omitempty"`
-	HasUpdate       bool   `json:"has_update"`
-	ReleaseName     string `json:"release_name,omitempty"`
-	ReleaseURL      string `json:"release_url,omitempty"`
-	ReleaseNotes    string `json:"release_notes,omitempty"`
-	PublishedAt     string `json:"published_at,omitempty"`
-	AssetName       string `json:"asset_name"`
-	AssetSize       int64  `json:"asset_size,omitempty"`
-	ExpectedSHA256  string `json:"expected_sha256,omitempty"`
-	State           string `json:"state"`
-	DownloadedBytes int64  `json:"downloaded_bytes,omitempty"`
-	TotalBytes      int64  `json:"total_bytes,omitempty"`
-	DownloadPath    string `json:"download_path,omitempty"`
-	Verified        bool   `json:"verified"`
-	LastCheckedAt   string `json:"last_checked_at,omitempty"`
-	LastError       string `json:"last_error,omitempty"`
+	Mode              string `json:"mode"`
+	Source            string `json:"source"`
+	Repo              string `json:"repo"`
+	OfflineDir        string `json:"offline_dir,omitempty"`
+	OfflineSourcePath string `json:"offline_source_path,omitempty"`
+	HasToken          bool   `json:"has_token,omitempty"`
+	CurrentVersion    string `json:"current_version"`
+	LatestVersion     string `json:"latest_version,omitempty"`
+	HasUpdate         bool   `json:"has_update"`
+	ReleaseName       string `json:"release_name,omitempty"`
+	ReleaseURL        string `json:"release_url,omitempty"`
+	ReleaseNotes      string `json:"release_notes,omitempty"`
+	PublishedAt       string `json:"published_at,omitempty"`
+	AssetName         string `json:"asset_name"`
+	AssetSize         int64  `json:"asset_size,omitempty"`
+	ExpectedSHA256    string `json:"expected_sha256,omitempty"`
+	State             string `json:"state"`
+	DownloadedBytes   int64  `json:"downloaded_bytes,omitempty"`
+	TotalBytes        int64  `json:"total_bytes,omitempty"`
+	DownloadPath      string `json:"download_path,omitempty"`
+	Verified          bool   `json:"verified"`
+	LastCheckedAt     string `json:"last_checked_at,omitempty"`
+	LastError         string `json:"last_error,omitempty"`
 }
 
-// Options configures a GitHub Releases updater Manager.
+// Options configures the LanDrive updater Manager (online GitHub Releases OR offline local/mounted directory).
 type Options struct {
 	CurrentVersion string
 	AssetName      string // "LanDrive-Client-Setup.exe" or "LanDrive-Server-Setup.exe"
 	DownloadDir    string
 	Mode           string
-	Repo           string
-	Token          string
+	Source         string // "online" | "offline"
+	OfflineDir     string
+	Repo           string        // Ignored; always locked to DefaultRepo
+	Token          string        // Ignored; repo is public
 	APIBaseURL     string        // Defaults to "https://api.github.com"; overridable in tests
 	InitialDelay   time.Duration // Delay before first automatic check (default 15s)
-	CheckInterval  time.Duration // Periodic check interval (default 6h)
+	CheckInterval  time.Duration // Periodic check interval (default 30m)
 	HTTPClient     *http.Client
 	OnChange       func(Status)
 	OnLog          func(level, msg string)
@@ -165,7 +205,23 @@ type ghAsset struct {
 	BrowserDownloadURL string `json:"browser_download_url"`
 }
 
-// Manager handles periodic & on-demand GitHub Release checks and SHA-256 verified downloads.
+type offlineCandidate struct {
+	dir      string
+	filePath string
+	fileName string
+	version  string
+	size     int64
+	modTime  time.Time
+	notes    string
+}
+
+type offlineReleaseMeta struct {
+	Version string `json:"version"`
+	Notes   string `json:"notes"`
+}
+
+// Manager handles periodic & on-demand online GitHub Releases checks or offline directory checks,
+// always enforcing strict SHA-256 verification before staging/installing.
 type Manager struct {
 	mu           sync.RWMutex
 	apiBaseURL   string
@@ -178,9 +234,9 @@ type Manager struct {
 	onChange     func(Status)
 	onLog        func(level, msg string)
 
-	token             string
 	assetAPIURL       string
 	assetBrowserURL   string
+	offlineSrcPath    string
 	status            Status
 	checking          bool
 	downloading       bool
@@ -217,7 +273,8 @@ func NewManager(opts Options) *Manager {
 		dlClient = &http.Client{Timeout: 15 * time.Minute}
 	}
 	mode := NormalizeMode(opts.Mode)
-	repo := NormalizeRepo(opts.Repo)
+	source := NormalizeSource(opts.Source)
+	offlineDir := strings.TrimSpace(opts.OfflineDir)
 
 	return &Manager{
 		apiBaseURL:   apiBase,
@@ -229,13 +286,13 @@ func NewManager(opts Options) *Manager {
 		dlClient:     dlClient,
 		onChange:     opts.OnChange,
 		onLog:        opts.OnLog,
-		token:        strings.TrimSpace(opts.Token),
 		stopCh:       make(chan struct{}),
 		wakeupCh:     make(chan struct{}, 1),
 		status: Status{
 			Mode:           mode,
-			Repo:           repo,
-			HasToken:       strings.TrimSpace(opts.Token) != "",
+			Source:         source,
+			Repo:           DefaultRepo,
+			OfflineDir:     offlineDir,
 			CurrentVersion: curVer,
 			AssetName:      opts.AssetName,
 			State:          StateIdle,
@@ -271,7 +328,7 @@ func (m *Manager) Start() {
 	})
 }
 
-// Stop terminates the background loop and cancels any active download.
+// Stop terminates the background loop and cancels any active download/copy.
 func (m *Manager) Stop() {
 	m.stopOnce.Do(func() {
 		close(m.stopCh)
@@ -283,33 +340,46 @@ func (m *Manager) Stop() {
 	})
 }
 
-// SetSettings updates mode/repo/token dynamically at runtime.
-func (m *Manager) SetSettings(mode, repo, token string, hasNewToken bool, clearToken bool) {
+// SetSettings updates mode/source/offlineDir dynamically at runtime.
+// Repo is always locked to DefaultRepo.
+func (m *Manager) SetSettings(mode, source, offlineDir string) {
 	normMode := NormalizeMode(mode)
-	normRepo := NormalizeRepo(repo)
+	normSource := NormalizeSource(source)
+	cleanDir := strings.TrimSpace(offlineDir)
 
 	m.mu.Lock()
 	prevMode := m.status.Mode
-	prevRepo := m.status.Repo
+	prevSource := m.status.Source
+	prevDir := m.status.OfflineDir
+
 	m.status.Mode = normMode
-	m.status.Repo = normRepo
-	if clearToken {
-		m.token = ""
-		m.status.HasToken = false
-	} else if hasNewToken && strings.TrimSpace(token) != "" {
-		m.token = strings.TrimSpace(token)
-		m.status.HasToken = true
-	}
-	if prevRepo != normRepo {
+	m.status.Source = normSource
+	m.status.Repo = DefaultRepo
+	m.status.OfflineDir = cleanDir
+	m.status.HasToken = false
+
+	sourceChanged := prevSource != normSource || !strings.EqualFold(prevDir, cleanDir)
+	if sourceChanged {
 		m.status.HasUpdate = false
 		m.status.LatestVersion = ""
 		m.status.State = StateIdle
 		m.status.LastError = ""
 		m.status.DownloadPath = ""
+		m.status.OfflineSourcePath = ""
+		m.status.ExpectedSHA256 = ""
 		m.status.Verified = false
+		m.status.ReleaseName = ""
+		m.status.ReleaseURL = ""
+		m.status.ReleaseNotes = ""
+		m.status.PublishedAt = ""
+		m.status.AssetSize = 0
+		m.assetAPIURL = ""
+		m.assetBrowserURL = ""
+		m.offlineSrcPath = ""
+		m.lastNotifiedTag = ""
 	}
-	shouldAutoDL := normMode == ModeAuto && m.status.HasUpdate && m.status.State == StateAvailable
-	shouldWake := normMode != ModeOff && (prevMode == ModeOff || prevRepo != normRepo)
+	shouldAutoDL := !sourceChanged && normMode == ModeAuto && m.status.HasUpdate && m.status.State == StateAvailable && m.status.ExpectedSHA256 != ""
+	shouldWake := normMode != ModeOff && (prevMode == ModeOff || sourceChanged)
 	m.mu.Unlock()
 
 	m.emitChange()
@@ -345,7 +415,7 @@ func (m *Manager) loop() {
 	}
 }
 
-func (m *Manager) newRequest(ctx context.Context, method, rawURL, accept, token string) (*http.Request, error) {
+func (m *Manager) newRequest(ctx context.Context, method, rawURL, accept string) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, method, rawURL, nil)
 	if err != nil {
 		return nil, err
@@ -354,13 +424,10 @@ func (m *Manager) newRequest(ctx context.Context, method, rawURL, accept, token 
 	if accept != "" {
 		req.Header.Set("Accept", accept)
 	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
 	return req, nil
 }
 
-// CheckNow queries GitHub Releases immediately regardless of Mode (manual check always works).
+// CheckNow queries the configured update source (online GitHub Releases OR offline local/mounted directory).
 func (m *Manager) CheckNow(ctx context.Context) (Status, error) {
 	m.mu.Lock()
 	if m.checking {
@@ -369,8 +436,8 @@ func (m *Manager) CheckNow(ctx context.Context) (Status, error) {
 		return st, nil
 	}
 	m.checking = true
-	repo := m.status.Repo
-	token := m.token
+	source := m.status.Source
+	offlineDir := m.status.OfflineDir
 	if m.status.State != StateDownloading && m.status.State != StateDownloaded {
 		m.status.State = StateChecking
 	}
@@ -384,11 +451,18 @@ func (m *Manager) CheckNow(ctx context.Context) (Status, error) {
 		m.mu.Unlock()
 	}()
 
+	if source == SourceOffline {
+		return m.checkOffline(offlineDir)
+	}
+	return m.checkOnline(ctx)
+}
+
+func (m *Manager) checkOnline(ctx context.Context) (Status, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	apiURL := fmt.Sprintf("%s/repos/%s/releases/latest", m.apiBaseURL, repo)
-	req, err := m.newRequest(ctx, http.MethodGet, apiURL, "application/vnd.github+json", token)
+	apiURL := fmt.Sprintf("%s/repos/%s/releases/latest", m.apiBaseURL, DefaultRepo)
+	req, err := m.newRequest(ctx, http.MethodGet, apiURL, "application/vnd.github+json")
 	if err != nil {
 		return m.recordCheckError(err)
 	}
@@ -399,14 +473,10 @@ func (m *Manager) CheckNow(ctx context.Context) (Status, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotFound {
-		hint := "未找到已发布的 Release"
-		if token == "" {
-			hint = "未找到 Release（若仓库为私有，请填写 GitHub Token）"
-		}
-		return m.recordCheckError(errors.New(hint))
+		return m.recordCheckError(errors.New("未找到已发布的 Release"))
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return m.recordCheckError(fmt.Errorf("GitHub API 拒绝访问 (HTTP %d)，请检查 Token 或稍后重试", resp.StatusCode))
+		return m.recordCheckError(fmt.Errorf("GitHub API 拒绝访问 (HTTP %d)，请稍后重试", resp.StatusCode))
 	}
 	if resp.StatusCode != http.StatusOK {
 		return m.recordCheckError(fmt.Errorf("GitHub API 返回异常状态 HTTP %d", resp.StatusCode))
@@ -417,8 +487,8 @@ func (m *Manager) CheckNow(ctx context.Context) (Status, error) {
 		return m.recordCheckError(fmt.Errorf("解析 GitHub Release JSON 失败: %w", err))
 	}
 
-	latestVer := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(rel.TagName), "v"), "V")
-	if latestVer == "" {
+	latestVer := normalizeSemVer(rel.TagName)
+	if latestVer == "" || !isValidSemVerTag(latestVer) {
 		return m.recordCheckError(errors.New("GitHub Release 缺少有效版本号标签"))
 	}
 
@@ -433,26 +503,31 @@ func (m *Manager) CheckNow(ctx context.Context) (Status, error) {
 		}
 	}
 
-	hasUpdate := CompareVersions(m.status.CurrentVersion, latestVer) < 0
+	m.mu.RLock()
+	curVer := m.status.CurrentVersion
+	m.mu.RUnlock()
+
+	hasUpdate := CompareVersions(curVer, latestVer) < 0
 	var expectedSHA string
-	if hasUpdate && sumsAsset != nil {
-		expectedSHA = m.fetchExpectedSHA256(ctx, sumsAsset, token)
+	if hasUpdate {
+		if sumsAsset == nil {
+			return m.recordCheckError(errors.New("Release 缺少 SHA256SUMS.txt 校验文件，出于安全原因拒绝更新"))
+		}
+		expectedSHA = m.fetchExpectedSHA256(ctx, sumsAsset)
+		if len(expectedSHA) != 64 {
+			return m.recordCheckError(errors.New("Release 缺少有效 SHA256SUMS.txt 校验值，出于安全原因拒绝更新"))
+		}
 	}
 
 	nowStr := time.Now().Format("2006-01-02 15:04:05")
 
-	// Check if already downloaded & verified on disk.
+	// Check if already downloaded & strictly SHA-256 verified on disk.
 	var alreadyPath string
 	alreadyVerified := false
-	if hasUpdate && m.downloadDir != "" && targetAsset != nil {
-		cand := filepath.Join(m.downloadDir, "v"+latestVer, targetAsset.Name)
+	if hasUpdate && expectedSHA != "" && m.downloadDir != "" && targetAsset != nil {
+		cand := filepath.Join(m.downloadDir, "v"+latestVer, m.assetName)
 		if fi, sErr := os.Stat(cand); sErr == nil && fi.Size() > 0 {
-			if expectedSHA != "" {
-				if ok, _ := VerifyFileSHA256(cand, expectedSHA); ok {
-					alreadyPath = cand
-					alreadyVerified = true
-				}
-			} else if targetAsset.Size == 0 || fi.Size() == targetAsset.Size {
+			if ok, _ := VerifyFileSHA256(cand, expectedSHA); ok {
 				alreadyPath = cand
 				alreadyVerified = true
 			}
@@ -472,7 +547,8 @@ func (m *Manager) CheckNow(ctx context.Context) (Status, error) {
 	m.status.LastCheckedAt = nowStr
 	m.status.LastError = ""
 	m.status.ExpectedSHA256 = expectedSHA
-
+	m.status.OfflineSourcePath = ""
+	m.offlineSrcPath = ""
 	if targetAsset != nil {
 		m.status.AssetSize = targetAsset.Size
 		m.assetAPIURL = targetAsset.URL
@@ -524,6 +600,300 @@ func (m *Manager) CheckNow(ctx context.Context) (Status, error) {
 	return snap, nil
 }
 
+func (m *Manager) checkOffline(offlineDir string) (Status, error) {
+	dir := strings.TrimSpace(offlineDir)
+	if dir == "" {
+		return m.recordCheckError(errors.New("请先指定离线安装包所在目录"))
+	}
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return m.recordCheckError(fmt.Errorf("无法访问离线更新目录 %s: %w", dir, err))
+	}
+	if !fi.IsDir() {
+		return m.recordCheckError(fmt.Errorf("离线更新路径不是目录: %s", dir))
+	}
+
+	cand, err := discoverOfflineCandidate(dir, m.assetName)
+	if err != nil {
+		return m.recordCheckError(err)
+	}
+	if cand == nil {
+		return m.recordCheckError(fmt.Errorf("在目录 %s 中未找到有效的 %s 离线安装包（或无法识别版本号）", dir, m.assetName))
+	}
+
+	m.mu.RLock()
+	curVer := m.status.CurrentVersion
+	m.mu.RUnlock()
+
+	hasUpdate := CompareVersions(curVer, cand.version) < 0
+	var expectedSHA string
+	if sumsContent := readCaseInsensitiveFile(cand.dir, "SHA256SUMS.txt", 256*1024); sumsContent != "" {
+		expectedSHA = ParseSHA256Sums(sumsContent, cand.fileName)
+		if expectedSHA == "" && !strings.EqualFold(cand.fileName, m.assetName) {
+			expectedSHA = ParseSHA256Sums(sumsContent, m.assetName)
+		}
+	}
+	if hasUpdate && len(expectedSHA) != 64 {
+		return m.recordCheckError(fmt.Errorf("离线更新目录 %s 缺少 SHA256SUMS.txt 或未包含 %s 的 SHA-256 校验值，出于安全原因拒绝更新", cand.dir, cand.fileName))
+	}
+
+	nowStr := time.Now().Format("2006-01-02 15:04:05")
+
+	// Check if already copied & strictly SHA-256 verified into local downloadDir.
+	var alreadyPath string
+	alreadyVerified := false
+	if hasUpdate && expectedSHA != "" && m.downloadDir != "" {
+		staged := filepath.Join(m.downloadDir, "v"+cand.version, m.assetName)
+		if sfi, sErr := os.Stat(staged); sErr == nil && sfi.Size() > 0 {
+			if ok, _ := VerifyFileSHA256(staged, expectedSHA); ok {
+				alreadyPath = staged
+				alreadyVerified = true
+			}
+		}
+	}
+
+	m.mu.Lock()
+	m.status.LatestVersion = cand.version
+	m.status.HasUpdate = hasUpdate
+	m.status.ReleaseName = "离线安装包 v" + cand.version
+	m.status.ReleaseURL = ""
+	m.status.ReleaseNotes = strings.TrimSpace(cand.notes)
+	m.status.PublishedAt = cand.modTime.Format("2006-01-02 15:04:05")
+	m.status.LastCheckedAt = nowStr
+	m.status.LastError = ""
+	m.status.ExpectedSHA256 = expectedSHA
+	m.status.AssetSize = cand.size
+	m.status.OfflineSourcePath = cand.filePath
+	m.offlineSrcPath = cand.filePath
+	m.assetAPIURL = ""
+	m.assetBrowserURL = ""
+
+	triggerAutoCopy := false
+	if !hasUpdate {
+		m.status.State = StateUpToDate
+		m.status.DownloadPath = ""
+		m.status.Verified = false
+	} else if alreadyPath != "" {
+		m.status.State = StateDownloaded
+		m.status.DownloadPath = alreadyPath
+		m.status.Verified = alreadyVerified
+		m.status.DownloadedBytes = cand.size
+		m.status.TotalBytes = cand.size
+	} else if !m.downloading {
+		m.status.State = StateAvailable
+		m.status.DownloadPath = ""
+		m.status.Verified = false
+		if m.status.Mode == ModeAuto {
+			triggerAutoCopy = true
+		}
+	}
+	isNewDiscovery := hasUpdate && m.lastNotifiedTag != cand.version
+	if isNewDiscovery {
+		m.lastNotifiedTag = cand.version
+	}
+	snap := m.status
+	m.mu.Unlock()
+
+	if hasUpdate {
+		if isNewDiscovery {
+			m.logf("INFO", "在离线目录发现新版本 v%s（当前 v%s）：%s", cand.version, snap.CurrentVersion, cand.filePath)
+		}
+	} else {
+		m.logf("INFO", "离线检查完成：当前 v%s 已是最新（离线包版本 v%s）", snap.CurrentVersion, cand.version)
+	}
+	m.emitChange()
+
+	if triggerAutoCopy {
+		go func() { _ = m.DownloadUpdate() }()
+	}
+	return snap, nil
+}
+
+func discoverOfflineCandidate(rootDir, assetName string) (*offlineCandidate, error) {
+	entries, err := os.ReadDir(rootDir)
+	if err != nil {
+		return nil, fmt.Errorf("读取离线更新目录失败: %w", err)
+	}
+
+	var best *offlineCandidate
+	consider := func(c *offlineCandidate) {
+		if c == nil || !isValidSemVerTag(c.version) {
+			return
+		}
+		if best == nil {
+			best = c
+			return
+		}
+		cmp := CompareVersions(c.version, best.version)
+		if cmp > 0 || (cmp == 0 && c.modTime.After(best.modTime)) {
+			best = c
+		}
+	}
+
+	// 1. Versioned subdirectories (e.g. v2.2.0\LanDrive-Client-Setup.exe)
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		dirName := strings.TrimSpace(e.Name())
+		if !isValidSemVerTag(dirName) {
+			continue
+		}
+		subDir := filepath.Join(rootDir, e.Name())
+		dirVer := normalizeSemVer(dirName)
+		subEntries, sErr := os.ReadDir(subDir)
+		if sErr != nil {
+			continue
+		}
+		if c := pickAssetFromEntries(subDir, subEntries, assetName, dirVer); c != nil {
+			consider(c)
+		}
+	}
+
+	// 2. Flat root directory (exact assetName or <stem>-v<X.Y.Z>.exe)
+	if c := pickAssetFromEntries(rootDir, entries, assetName, ""); c != nil {
+		consider(c)
+	}
+
+	if best != nil && best.notes == "" {
+		best.notes = readOfflineNotes(best.dir)
+	}
+	return best, nil
+}
+
+func pickAssetFromEntries(dir string, entries []os.DirEntry, assetName, defaultVer string) *offlineCandidate {
+	stem := strings.TrimSuffix(strings.ToLower(assetName), filepath.Ext(assetName))
+	ext := strings.ToLower(filepath.Ext(assetName))
+	var best *offlineCandidate
+
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		low := strings.ToLower(name)
+		var ver string
+		if low == strings.ToLower(assetName) {
+			ver = defaultVer
+		} else if suffixVer := extractFilenameVersion(low, stem, ext); suffixVer != "" {
+			ver = suffixVer
+		} else {
+			continue
+		}
+		fullPath := filepath.Join(dir, name)
+		fi, err := e.Info()
+		if err != nil || fi.Size() <= 0 {
+			continue
+		}
+		var notes string
+		if ver == "" {
+			ver, notes = detectFlatVersion(dir, fullPath)
+		}
+		if ver == "" || !isValidSemVerTag(ver) {
+			continue
+		}
+		cand := &offlineCandidate{
+			dir:      dir,
+			filePath: fullPath,
+			fileName: name,
+			version:  normalizeSemVer(ver),
+			size:     fi.Size(),
+			modTime:  fi.ModTime(),
+			notes:    notes,
+		}
+		if best == nil || CompareVersions(cand.version, best.version) > 0 ||
+			(CompareVersions(cand.version, best.version) == 0 && cand.modTime.After(best.modTime)) {
+			best = cand
+		}
+	}
+	return best
+}
+
+func extractFilenameVersion(lowName, lowStem, lowExt string) string {
+	if !strings.HasSuffix(lowName, lowExt) || !strings.HasPrefix(lowName, lowStem) {
+		return ""
+	}
+	mid := strings.TrimSuffix(strings.TrimPrefix(lowName, lowStem), lowExt)
+	if len(mid) < 2 || (mid[0] != '-' && mid[0] != '_') {
+		return ""
+	}
+	cand := mid[1:]
+	if !isValidSemVerTag(cand) {
+		return ""
+	}
+	return normalizeSemVer(cand)
+}
+
+func detectFlatVersion(dir, exePath string) (string, string) {
+	// Priority 1: VERSION or version.txt
+	for _, vf := range []string{"VERSION", "version.txt"} {
+		if raw := readCaseInsensitiveFile(dir, vf, 4096); raw != "" {
+			for _, line := range strings.Split(raw, "\n") {
+				line = strings.TrimSpace(strings.TrimPrefix(line, "\xef\xbb\xbf"))
+				if line == "" {
+					continue
+				}
+				if isValidSemVerTag(line) {
+					return normalizeSemVer(line), ""
+				}
+				break
+			}
+		}
+	}
+	// Priority 2: release.json
+	if raw := readCaseInsensitiveFile(dir, "release.json", 64*1024); raw != "" {
+		var meta offlineReleaseMeta
+		if err := json.Unmarshal([]byte(raw), &meta); err == nil && isValidSemVerTag(meta.Version) {
+			return normalizeSemVer(meta.Version), strings.TrimSpace(meta.Notes)
+		}
+	}
+	// Priority 3: PE FileVersion embedded in installer executable
+	if ver, err := readPEFileVersion(exePath); err == nil && isValidSemVerTag(ver) {
+		return normalizeSemVer(ver), ""
+	}
+	return "", ""
+}
+
+func readOfflineNotes(dir string) string {
+	if raw := readCaseInsensitiveFile(dir, "release.json", 64*1024); raw != "" {
+		var meta offlineReleaseMeta
+		if err := json.Unmarshal([]byte(raw), &meta); err == nil && strings.TrimSpace(meta.Notes) != "" {
+			return strings.TrimSpace(meta.Notes)
+		}
+	}
+	for _, nf := range []string{"RELEASE_NOTES.md", "CHANGELOG.txt", "notes.txt"} {
+		if raw := readCaseInsensitiveFile(dir, nf, 16*1024); raw != "" {
+			return strings.TrimSpace(raw)
+		}
+	}
+	return ""
+}
+
+func readCaseInsensitiveFile(dir, target string, maxBytes int64) string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if strings.EqualFold(e.Name(), target) {
+			f, err := os.Open(filepath.Join(dir, e.Name()))
+			if err != nil {
+				return ""
+			}
+			defer f.Close()
+			raw, err := io.ReadAll(io.LimitReader(f, maxBytes))
+			if err != nil {
+				return ""
+			}
+			return strings.TrimPrefix(string(raw), "\xef\xbb\xbf")
+		}
+	}
+	return ""
+}
+
 func (m *Manager) recordCheckError(err error) (Status, error) {
 	m.mu.Lock()
 	if m.status.State != StateDownloading && m.status.State != StateDownloaded {
@@ -533,22 +903,17 @@ func (m *Manager) recordCheckError(err error) (Status, error) {
 	m.status.LastError = err.Error()
 	snap := m.status
 	m.mu.Unlock()
-	m.logf("WARN", "检查 GitHub 更新失败: %v", err)
+	m.logf("WARN", "检查更新失败: %v", err)
 	m.emitChange()
 	return snap, err
 }
 
-func (m *Manager) fetchExpectedSHA256(ctx context.Context, asset *ghAsset, token string) string {
+func (m *Manager) fetchExpectedSHA256(ctx context.Context, asset *ghAsset) string {
 	dlURL := asset.BrowserDownloadURL
-	accept := ""
-	if token != "" && asset.URL != "" {
-		dlURL = asset.URL
-		accept = "application/octet-stream"
-	}
 	if dlURL == "" {
 		return ""
 	}
-	req, err := m.newRequest(ctx, http.MethodGet, dlURL, accept, token)
+	req, err := m.newRequest(ctx, http.MethodGet, dlURL, "")
 	if err != nil {
 		return ""
 	}
@@ -564,11 +929,12 @@ func (m *Manager) fetchExpectedSHA256(ctx context.Context, asset *ghAsset, token
 	if err != nil {
 		return ""
 	}
-	return ParseSHA256Sums(string(raw), m.assetName)
+	return ParseSHA256Sums(strings.TrimPrefix(string(raw), "\xef\xbb\xbf"), m.assetName)
 }
 
 // ParseSHA256Sums extracts the hex SHA-256 checksum for targetFile from a SHA256SUMS.txt payload.
 func ParseSHA256Sums(content, targetFile string) string {
+	content = strings.TrimPrefix(content, "\xef\xbb\xbf")
 	want := strings.ToLower(strings.TrimSpace(targetFile))
 	for _, line := range strings.Split(content, "\n") {
 		line = strings.TrimSpace(line)
@@ -590,6 +956,9 @@ func ParseSHA256Sums(content, targetFile string) string {
 
 // VerifyFileSHA256 returns true if filePath matches expectedHex (case-insensitive).
 func VerifyFileSHA256(filePath, expectedHex string) (bool, string) {
+	if len(strings.TrimSpace(expectedHex)) != 64 {
+		return false, ""
+	}
 	f, err := os.Open(filePath)
 	if err != nil {
 		return false, ""
@@ -603,7 +972,8 @@ func VerifyFileSHA256(filePath, expectedHex string) (bool, string) {
 	return strings.EqualFold(actual, strings.TrimSpace(expectedHex)), actual
 }
 
-// DownloadUpdate downloads the latest release installer into DownloadDir and verifies SHA-256.
+// DownloadUpdate downloads (online) or copies (offline) the latest release installer into DownloadDir
+// and strictly verifies SHA-256 before moving it into place.
 func (m *Manager) DownloadUpdate() error {
 	m.mu.Lock()
 	if m.downloading {
@@ -612,25 +982,32 @@ func (m *Manager) DownloadUpdate() error {
 	}
 	if !m.status.HasUpdate || m.status.LatestVersion == "" {
 		m.mu.Unlock()
-		return errors.New("当前没有可下载的新版本")
+		return errors.New("当前没有可获取的新版本")
 	}
 	if m.downloadDir == "" {
 		m.mu.Unlock()
-		return errors.New("未配置更新下载目录")
+		return errors.New("未配置更新缓存目录")
 	}
-	token := m.token
-	dlURL := m.assetBrowserURL
-	accept := ""
-	if token != "" && m.assetAPIURL != "" {
-		dlURL = m.assetAPIURL
-		accept = "application/octet-stream"
-	}
-	if dlURL == "" {
+	expectedSHA := strings.TrimSpace(m.status.ExpectedSHA256)
+	if len(expectedSHA) != 64 {
 		m.mu.Unlock()
-		return fmt.Errorf("Release 中未找到安装包资源 %s", m.assetName)
+		return errors.New("缺少预期 SHA-256 校验值，拒绝下载/拷贝更新包")
+	}
+	source := m.status.Source
+	dlURL := m.assetBrowserURL
+	offlineSrc := m.offlineSrcPath
+	if source == SourceOffline {
+		if offlineSrc == "" {
+			m.mu.Unlock()
+			return errors.New("未找到可用的离线安装包路径，请重新检查更新")
+		}
+	} else {
+		if dlURL == "" {
+			m.mu.Unlock()
+			return fmt.Errorf("Release 中未找到安装包资源 %s", m.assetName)
+		}
 	}
 	latestVer := m.status.LatestVersion
-	expectedSHA := m.status.ExpectedSHA256
 	totalSize := m.status.AssetSize
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -642,7 +1019,11 @@ func (m *Manager) DownloadUpdate() error {
 	m.status.LastError = ""
 	m.mu.Unlock()
 
-	m.logf("INFO", "开始下载新版本 v%s 安装包 (%s)...", latestVer, m.assetName)
+	actionLabel := "下载"
+	if source == SourceOffline {
+		actionLabel = "拷贝离线"
+	}
+	m.logf("INFO", "开始%s新版本 v%s 安装包 (%s)...", actionLabel, latestVer, m.assetName)
 	m.emitChange()
 
 	defer func() {
@@ -661,24 +1042,39 @@ func (m *Manager) DownloadUpdate() error {
 	partPath := finalPath + ".part"
 	_ = os.Remove(partPath)
 
-	req, err := m.newRequest(ctx, http.MethodGet, dlURL, accept, token)
-	if err != nil {
-		return m.recordDownloadError(err)
+	var reader io.ReadCloser
+	if source == SourceOffline {
+		f, err := os.Open(offlineSrc)
+		if err != nil {
+			return m.recordDownloadError(fmt.Errorf("打开离线安装包失败: %w", err))
+		}
+		if fi, sErr := f.Stat(); sErr == nil && fi.Size() > 0 {
+			m.mu.Lock()
+			m.status.TotalBytes = fi.Size()
+			m.mu.Unlock()
+		}
+		reader = f
+	} else {
+		req, err := m.newRequest(ctx, http.MethodGet, dlURL, "")
+		if err != nil {
+			return m.recordDownloadError(err)
+		}
+		resp, err := m.dlClient.Do(req)
+		if err != nil {
+			return m.recordDownloadError(fmt.Errorf("下载更新包失败: %w", err))
+		}
+		if resp.StatusCode != http.StatusOK {
+			_ = resp.Body.Close()
+			return m.recordDownloadError(fmt.Errorf("下载更新包失败 (HTTP %d)", resp.StatusCode))
+		}
+		if resp.ContentLength > 0 {
+			m.mu.Lock()
+			m.status.TotalBytes = resp.ContentLength
+			m.mu.Unlock()
+		}
+		reader = resp.Body
 	}
-	resp, err := m.dlClient.Do(req)
-	if err != nil {
-		return m.recordDownloadError(fmt.Errorf("下载更新包失败: %w", err))
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return m.recordDownloadError(fmt.Errorf("下载更新包失败 (HTTP %d)", resp.StatusCode))
-	}
-	if resp.ContentLength > 0 {
-		m.mu.Lock()
-		m.status.TotalBytes = resp.ContentLength
-		m.mu.Unlock()
-	}
+	defer reader.Close()
 
 	out, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
@@ -691,7 +1087,14 @@ func (m *Manager) DownloadUpdate() error {
 	lastEmit := time.Now()
 
 	for {
-		nr, rErr := resp.Body.Read(buf)
+		select {
+		case <-ctx.Done():
+			_ = out.Close()
+			_ = os.Remove(partPath)
+			return m.recordDownloadError(ctx.Err())
+		default:
+		}
+		nr, rErr := reader.Read(buf)
 		if nr > 0 {
 			nw, wErr := out.Write(buf[:nr])
 			if wErr != nil {
@@ -715,7 +1118,7 @@ func (m *Manager) DownloadUpdate() error {
 			}
 			_ = out.Close()
 			_ = os.Remove(partPath)
-			return m.recordDownloadError(fmt.Errorf("下载中断: %w", rErr))
+			return m.recordDownloadError(fmt.Errorf("读取更新包中断: %w", rErr))
 		}
 	}
 	if err := out.Sync(); err != nil {
@@ -726,7 +1129,7 @@ func (m *Manager) DownloadUpdate() error {
 	_ = out.Close()
 
 	actualSHA := hex.EncodeToString(hasher.Sum(nil))
-	if expectedSHA != "" && !strings.EqualFold(actualSHA, expectedSHA) {
+	if !strings.EqualFold(actualSHA, expectedSHA) {
 		_ = os.Remove(partPath)
 		return m.recordDownloadError(fmt.Errorf("安装包 SHA-256 校验失败（期望 %s，实际 %s），已自动丢弃", expectedSHA[:12], actualSHA[:12]))
 	}
@@ -749,7 +1152,7 @@ func (m *Manager) DownloadUpdate() error {
 	m.lastDownloadedTag = latestVer
 	m.mu.Unlock()
 
-	m.logf("INFO", "新版本 v%s 安装包已下载并校验通过：%s", latestVer, finalPath)
+	m.logf("INFO", "新版本 v%s 安装包已就绪并通过 SHA-256 校验：%s", latestVer, finalPath)
 	m.emitChange()
 	return nil
 }
@@ -763,20 +1166,23 @@ func (m *Manager) recordDownloadError(err error) error {
 	}
 	m.status.LastError = err.Error()
 	m.mu.Unlock()
-	m.logf("WARN", "下载更新失败: %v", err)
+	m.logf("WARN", "获取更新失败: %v", err)
 	m.emitChange()
 	return err
 }
 
-// VerifiedInstallerPath validates that the downloaded installer exists inside DownloadDir and passes SHA-256 verification.
+// VerifiedInstallerPath validates that the staged installer exists inside DownloadDir and strictly passes SHA-256 verification.
 func (m *Manager) VerifiedInstallerPath() (string, error) {
 	m.mu.RLock()
 	p := m.status.DownloadPath
-	expectedSHA := m.status.ExpectedSHA256
+	expectedSHA := strings.TrimSpace(m.status.ExpectedSHA256)
 	m.mu.RUnlock()
 
 	if p == "" {
-		return "", errors.New("尚未下载更新安装包")
+		return "", errors.New("尚未下载/拷贝更新安装包")
+	}
+	if len(expectedSHA) != 64 {
+		return "", errors.New("缺少预期 SHA-256 校验值，拒绝启动安装程序")
 	}
 	absBase, err := filepath.Abs(m.downloadDir)
 	if err != nil {
@@ -792,10 +1198,8 @@ func (m *Manager) VerifiedInstallerPath() (string, error) {
 	if _, err := os.Stat(absPath); err != nil {
 		return "", fmt.Errorf("更新安装包文件不存在: %w", err)
 	}
-	if expectedSHA != "" {
-		if ok, actual := VerifyFileSHA256(absPath, expectedSHA); !ok {
-			return "", fmt.Errorf("安装包完整性校验失败（实际 %s）", actual)
-		}
+	if ok, actual := VerifyFileSHA256(absPath, expectedSHA); !ok {
+		return "", fmt.Errorf("安装包完整性校验失败（实际 %s）", actual)
 	}
 	return absPath, nil
 }

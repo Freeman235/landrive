@@ -111,6 +111,8 @@ type ClientConfig struct {
 	AutoRemountWatchdog  bool              `yaml:"auto_remount_watchdog"`
 	PreferElevated       bool              `yaml:"prefer_elevated,omitempty"`
 	UpdateMode           string            `yaml:"update_mode,omitempty"` // "auto" | "check" | "off"
+	UpdateSource         string            `yaml:"update_source,omitempty"` // "online" | "offline"
+	UpdateOfflineDir     string            `yaml:"update_offline_dir,omitempty"`
 	UpdateRepo           string            `yaml:"update_repo,omitempty"`
 	EncryptedGitHubToken string            `yaml:"encrypted_github_token,omitempty"`
 	Drives               []*DriveConfig    `yaml:"drives,omitempty"`
@@ -176,6 +178,7 @@ func Load(path string) (*ClientConfig, error) {
 		AsyncUploadEnabled:  true,
 		AutoRemountWatchdog: true,
 		UpdateMode:          updater.ModeCheck,
+		UpdateSource:        updater.SourceOnline,
 		UpdateRepo:          updater.DefaultRepo,
 		Drives:              []*DriveConfig{},
 		TrustedFingerprints: make(map[string]string),
@@ -566,32 +569,23 @@ func (c *ClientConfig) SetPreferElevated(prefer bool) error {
 	return c.saveLocked()
 }
 
-func (c *ClientConfig) GetUpdateConfig() (mode, repo, token string, hasToken bool) {
+func (c *ClientConfig) GetUpdateConfig() (mode, source, offlineDir string) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	mode = updater.NormalizeMode(c.UpdateMode)
-	repo = updater.NormalizeRepo(c.UpdateRepo)
-	hasToken = c.EncryptedGitHubToken != ""
-	if hasToken {
-		token = DecryptSecret(c.EncryptedGitHubToken)
-	}
-	return mode, repo, token, hasToken
+	source = updater.NormalizeSource(c.UpdateSource)
+	offlineDir = strings.TrimSpace(c.UpdateOfflineDir)
+	return mode, source, offlineDir
 }
 
-func (c *ClientConfig) SetUpdateConfig(mode, repo, newToken string, clearToken bool) error {
+func (c *ClientConfig) SetUpdateConfig(mode, source, offlineDir string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.UpdateMode = updater.NormalizeMode(mode)
-	c.UpdateRepo = updater.NormalizeRepo(repo)
-	if clearToken {
-		c.EncryptedGitHubToken = ""
-	} else if strings.TrimSpace(newToken) != "" {
-		enc, err := c.encryptSecret(strings.TrimSpace(newToken))
-		if err != nil {
-			return err
-		}
-		c.EncryptedGitHubToken = enc
-	}
+	c.UpdateSource = updater.NormalizeSource(source)
+	c.UpdateOfflineDir = strings.TrimSpace(offlineDir)
+	c.UpdateRepo = updater.DefaultRepo
+	c.EncryptedGitHubToken = ""
 	return c.saveLocked()
 }
 
@@ -678,6 +672,8 @@ type MigrationPayload struct {
 	AsyncUploadEnabled  bool              `json:"async_upload_enabled"`
 	AutoRemountWatchdog bool              `json:"auto_remount_watchdog"`
 	UpdateMode          string            `json:"update_mode,omitempty"`
+	UpdateSource        string            `json:"update_source,omitempty"`
+	UpdateOfflineDir    string            `json:"update_offline_dir,omitempty"`
 	UpdateRepo          string            `json:"update_repo,omitempty"`
 	TrustedFingerprints map[string]string `json:"trusted_fingerprints,omitempty"`
 	Drives              []MigrationDrive  `json:"drives"`
@@ -718,7 +714,9 @@ func (c *ClientConfig) ExportMigrationPayload() *MigrationPayload {
 		AsyncUploadEnabled:  c.AsyncUploadEnabled,
 		AutoRemountWatchdog: c.AutoRemountWatchdog,
 		UpdateMode:          updater.NormalizeMode(c.UpdateMode),
-		UpdateRepo:          updater.NormalizeRepo(c.UpdateRepo),
+		UpdateSource:        updater.NormalizeSource(c.UpdateSource),
+		UpdateOfflineDir:    strings.TrimSpace(c.UpdateOfflineDir),
+		UpdateRepo:          updater.DefaultRepo,
 		TrustedFingerprints: fps,
 		Drives:              drives,
 	}
@@ -752,7 +750,9 @@ func (c *ClientConfig) ImportMigrationPayload(p *MigrationPayload) (int, error) 
 	c.AsyncUploadEnabled = p.AsyncUploadEnabled
 	c.AutoRemountWatchdog = p.AutoRemountWatchdog
 	c.UpdateMode = updater.NormalizeMode(p.UpdateMode)
-	c.UpdateRepo = updater.NormalizeRepo(p.UpdateRepo)
+	c.UpdateSource = updater.NormalizeSource(p.UpdateSource)
+	c.UpdateOfflineDir = strings.TrimSpace(p.UpdateOfflineDir)
+	c.UpdateRepo = updater.DefaultRepo
 	if c.TrustedFingerprints == nil {
 		c.TrustedFingerprints = make(map[string]string)
 	}

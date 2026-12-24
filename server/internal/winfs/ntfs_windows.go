@@ -15,6 +15,13 @@ import (
 	"landrive/shared/protocol"
 )
 
+type cachedRealRoot struct {
+	realRoot  string
+	expiresAt time.Time
+}
+
+const realRootCacheTTL = 60 * time.Second
+
 var (
 	modkernel32             = windows.NewLazySystemDLL("kernel32.dll")
 	procSetFilePointerEx    = modkernel32.NewProc("SetFilePointerEx")
@@ -25,7 +32,7 @@ var (
 	usageCache   = make(map[string]*cachedDirUsage)
 
 	realRootMu    sync.RWMutex
-	realRootCache = make(map[string]string)
+	realRootCache = make(map[string]cachedRealRoot)
 )
 
 const (
@@ -50,7 +57,7 @@ type cachedDirUsage struct {
 func InvalidateRealRootCache(hostRoot string) {
 	realRootMu.Lock()
 	if strings.TrimSpace(hostRoot) == "" {
-		realRootCache = make(map[string]string)
+		realRootCache = make(map[string]cachedRealRoot)
 	} else if abs, err := filepath.Abs(filepath.Clean(hostRoot)); err == nil {
 		delete(realRootCache, abs)
 	}
@@ -58,10 +65,11 @@ func InvalidateRealRootCache(hostRoot string) {
 }
 
 func getCachedRealRoot(absRoot string) string {
+	now := time.Now()
 	realRootMu.RLock()
-	if v, ok := realRootCache[absRoot]; ok {
+	if v, ok := realRootCache[absRoot]; ok && now.Before(v.expiresAt) {
 		realRootMu.RUnlock()
-		return v
+		return v.realRoot
 	}
 	realRootMu.RUnlock()
 
@@ -70,9 +78,58 @@ func getCachedRealRoot(absRoot string) string {
 		realRoot = evalRoot
 	}
 	realRootMu.Lock()
-	realRootCache[absRoot] = realRoot
+	realRootCache[absRoot] = cachedRealRoot{
+		realRoot:  realRoot,
+		expiresAt: now.Add(realRootCacheTTL),
+	}
 	realRootMu.Unlock()
 	return realRoot
+}
+
+func normalizeExtendedWinPath(p string) string {
+	if strings.HasPrefix(p, `\\?\UNC\`) {
+		return `\\` + strings.TrimPrefix(p, `\\?\UNC\`)
+	}
+	return strings.TrimPrefix(p, `\\?\`)
+}
+
+// VerifyHandleWithinRoot queries the kernel for the canonical final path of an already-opened handle
+// (via GetFinalPathNameByHandleW) and confirms it resides inside shareRoot, closing symlink/junction TOCTOU races.
+func VerifyHandleWithinRoot(h windows.Handle, shareRoot string) protocol.ErrCode {
+	if h == 0 || h == windows.InvalidHandle {
+		return protocol.ErrInvalidArg
+	}
+	if strings.TrimSpace(shareRoot) == "" {
+		return protocol.ErrInvalidPath
+	}
+	absRoot, err := filepath.Abs(filepath.Clean(shareRoot))
+	if err != nil {
+		return protocol.ErrInvalidPath
+	}
+	realRoot := getCachedRealRoot(absRoot)
+
+	buf := make([]uint16, 512)
+	const fileNameNormalized = 0x0
+	for {
+		n, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), fileNameNormalized)
+		if err != nil {
+			return protocol.ErrPermissionDenied
+		}
+		if n == 0 {
+			return protocol.ErrPermissionDenied
+		}
+		if n < uint32(len(buf)) {
+			finalPath := filepath.Clean(normalizeExtendedWinPath(windows.UTF16ToString(buf[:n])))
+			if !isWithinRoot(realRoot, finalPath) {
+				return protocol.ErrPermissionDenied
+			}
+			return protocol.ErrOK
+		}
+		if n > 32768 {
+			return protocol.ErrPermissionDenied
+		}
+		buf = make([]uint16, n+1)
+	}
 }
 
 // ResolveSafePath normalizes relPath under hostRoot and prevents ".." traversal or symlink escape (SPEC 5.1.4).

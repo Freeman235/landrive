@@ -141,10 +141,11 @@ func buildMountTarget(driveLetter, volumePrefix string, elevated bool) (mountTar
 // buildWinFspMountOpts constructs the WinFsp-FUSE mount options.
 // ExactFileSystemName=NTFS (supported since WinFsp 1.5) reports "NTFS" without the "FUSE-" prefix
 // so Windows tools, IDEs, and third-party apps recognize the mounted volume cleanly.
-// FileSecurity explicitly grants Everyone full access (or read+execute when readOnly=true):
-// when running as the NT AUTHORITY\SYSTEM service with uid=-1/gid=-1, WinFsp otherwise assigns
-// SYSTEM as owner and gives Everyone only (RX,WD,AD,WA), omitting FILE_WRITE_EA and DELETE,
-// which causes standard-user overwrites/truncates of existing files to fail with Access is denied.
+// FileSecurity grants Full Access to SYSTEM (SY), Administrators (BA), and Authenticated Users (AU)
+// (or Read+Execute when readOnly=true): when running as the NT AUTHORITY\SYSTEM service with
+// uid=-1/gid=-1, WinFsp otherwise assigns SYSTEM as owner and gives users only (RX,WD,AD,WA),
+// omitting FILE_WRITE_EA and DELETE so standard-user overwrites/truncates fail with Access is denied.
+// Using SY/BA/AU avoids exposing the mounted volume to anonymous/guest/Everyone (WD).
 func buildWinFspMountOpts(volName, volumePrefix string, fileInfoTimeoutMs int, readOnly bool) ([]string, string) {
 	if fileInfoTimeoutMs < 0 {
 		fileInfoTimeoutMs = 0
@@ -154,9 +155,9 @@ func buildWinFspMountOpts(volName, volumePrefix string, fileInfoTimeoutMs int, r
 	if len([]rune(safeVol)) > 32 {
 		safeVol = string([]rune(safeVol)[:32])
 	}
-	fileSecurity := "D:P(A;;FA;;;WD)"
+	fileSecurity := "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;AU)"
 	if readOnly {
-		fileSecurity = "D:P(A;;FRFX;;;WD)"
+		fileSecurity = "D:P(A;;FRFX;;;SY)(A;;FRFX;;;BA)(A;;FRFX;;;AU)"
 	}
 	mountOpts := []string{
 		"-o", "uid=-1",

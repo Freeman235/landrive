@@ -21,11 +21,20 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 $DistDir  = Join-Path $RepoRoot "dist"
 $CacheDir = Join-Path $RepoRoot "build_cache"
 
+$VersionFile = Join-Path $RepoRoot "VERSION"
+if (-not (Test-Path $VersionFile)) { throw "Missing single-source VERSION file: $VersionFile" }
+$AppVersion = (Get-Content $VersionFile -Raw).Trim()
+if ($AppVersion -notmatch '^(\d+)\.(\d+)\.(\d+)$') {
+  throw "Invalid VERSION format '$AppVersion' (expected Major.Minor.Patch)"
+}
+$VerMajor = [int]$Matches[1]
+$VerMinor = [int]$Matches[2]
+$VerPatch = [int]$Matches[3]
+
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 New-Item -ItemType Directory -Force -Path $CacheDir | Out-Null
 
-Write-Host "=== [1/6] Syncing Web Admin SPA & HD Server/Client Icons ==="
-Copy-Item -Force (Join-Path $RepoRoot "web\index.html") (Join-Path $RepoRoot "server\internal\admin\ui\index.html")
+Write-Host "=== [1/6] Syncing HD Server/Client Icons (Version: $AppVersion) ==="
 
 $serverIco = Join-Path $RepoRoot "packaging\landrive-server.ico"
 $clientIco = Join-Path $RepoRoot "packaging\landrive-client.ico"
@@ -52,12 +61,25 @@ if ($cliVer -notmatch "go1\.20(\.|\s)") {
   throw "HARD CONSTRAINT VIOLATION (SPEC 3): Client MUST be built with Go 1.20 for Windows 7 compatibility! Got: $cliVer"
 }
 
-Write-Host "=== [3/6] Generating PE Version Metadata & Icon (.syso via goversioninfo) ==="
+Write-Host "=== [3/6] Updating versioninfo.json ($AppVersion) & Generating PE Metadata (.syso) ==="
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 foreach ($cmdDir in @(
   (Join-Path $RepoRoot "server\cmd\landrive-server"),
   (Join-Path $RepoRoot "server\cmd\landrive-server-tray"),
   (Join-Path $RepoRoot "client\cmd\landrive-client")
 )) {
+  $viPath = Join-Path $cmdDir "versioninfo.json"
+  $viObj = Get-Content $viPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  $viObj.FixedFileInfo.FileVersion.Major = $VerMajor
+  $viObj.FixedFileInfo.FileVersion.Minor = $VerMinor
+  $viObj.FixedFileInfo.FileVersion.Patch = $VerPatch
+  $viObj.FixedFileInfo.ProductVersion.Major = $VerMajor
+  $viObj.FixedFileInfo.ProductVersion.Minor = $VerMinor
+  $viObj.FixedFileInfo.ProductVersion.Patch = $VerPatch
+  $viObj.StringFileInfo.FileVersion = "$AppVersion.0"
+  $viObj.StringFileInfo.ProductVersion = "$AppVersion.0"
+  [System.IO.File]::WriteAllText($viPath, ($viObj | ConvertTo-Json -Depth 10), $utf8NoBom)
+
   Push-Location $cmdDir
   try {
     & $GoversioninfoExe -64 -o resource_windows_amd64.syso versioninfo.json
@@ -73,16 +95,16 @@ $env:CGO_ENABLED = "0"
 Push-Location (Join-Path $RepoRoot "server")
 try {
   & $ServerGoExe mod tidy
-  & $ServerGoExe build -trimpath -o (Join-Path $DistDir "landrive-server.exe") ./cmd/landrive-server
+  & $ServerGoExe build -trimpath -ldflags="-X landrive/shared/updater.CurrentVersion=$AppVersion" -o (Join-Path $DistDir "landrive-server.exe") ./cmd/landrive-server
   if ($LASTEXITCODE -ne 0) { throw "landrive-server.exe build failed" }
-  & $ServerGoExe build -trimpath -ldflags="-H=windowsgui" -o (Join-Path $DistDir "landrive-server-tray.exe") ./cmd/landrive-server-tray
+  & $ServerGoExe build -trimpath -ldflags="-H=windowsgui -X landrive/shared/updater.CurrentVersion=$AppVersion" -o (Join-Path $DistDir "landrive-server-tray.exe") ./cmd/landrive-server-tray
   if ($LASTEXITCODE -ne 0) { throw "landrive-server-tray.exe build failed" }
 } finally { Pop-Location }
 
 Push-Location (Join-Path $RepoRoot "client")
 try {
   & $ClientGoExe mod tidy
-  & $ClientGoExe build -trimpath -ldflags="-H=windowsgui" -o (Join-Path $DistDir "landrive-client.exe") ./cmd/landrive-client
+  & $ClientGoExe build -trimpath -ldflags="-H=windowsgui -X landrive/shared/updater.CurrentVersion=$AppVersion" -o (Join-Path $DistDir "landrive-client.exe") ./cmd/landrive-client
   if ($LASTEXITCODE -ne 0) { throw "landrive-client.exe build failed" }
 } finally { Pop-Location }
 
@@ -162,10 +184,10 @@ if (-not $SkipInstallers) {
     }
   }
 
-  & $IsccExe (Join-Path $PSScriptRoot "client.iss")
+  & $IsccExe "/DMyAppVersion=$AppVersion" (Join-Path $PSScriptRoot "client.iss")
   if ($LASTEXITCODE -ne 0) { throw "ISCC client.iss failed" }
 
-  & $IsccExe (Join-Path $PSScriptRoot "server.iss")
+  & $IsccExe "/DMyAppVersion=$AppVersion" (Join-Path $PSScriptRoot "server.iss")
   if ($LASTEXITCODE -ne 0) { throw "ISCC server.iss failed" }
 
   # Verify both installers embed requireAdministrator manifest
@@ -179,11 +201,12 @@ if (-not $SkipInstallers) {
   }
 }
 
-Write-Host "=== Generating SHA-256 Checksums ==="
+Write-Host "=== Generating SHA-256 Checksums & dist\VERSION ==="
+[System.IO.File]::WriteAllText((Join-Path $DistDir "VERSION"), "$AppVersion`n", $utf8NoBom)
 $hashLines = Get-ChildItem $DistDir -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | ForEach-Object {
   $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
   "$h  $($_.Name)"
 }
-$hashLines | Set-Content -Encoding UTF8 (Join-Path $DistDir "SHA256SUMS.txt")
+[System.IO.File]::WriteAllText((Join-Path $DistDir "SHA256SUMS.txt"), (($hashLines -join "`r`n") + "`r`n"), $utf8NoBom)
 Get-ChildItem $DistDir | Select-Object Name, Length
 Write-Host "LanDrive build completed successfully!"

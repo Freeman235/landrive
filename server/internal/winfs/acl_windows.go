@@ -158,15 +158,33 @@ func ValidateACLSafety(hostPath string) (dangerous bool, reason string) {
 		return true, "禁止对 Windows 系统目录执行 NTFS 权限修改"
 	}
 
-	exactBlocked := []string{
+	sysPrefixBlocked := []string{
 		strings.ToLower(strings.TrimRight(os.Getenv("ProgramFiles"), `\`)),
 		strings.ToLower(strings.TrimRight(os.Getenv("ProgramFiles(x86)"), `\`)),
 		strings.ToLower(strings.TrimRight(os.Getenv("ProgramData"), `\`)),
-		`c:\users`,
 	}
-	for _, b := range exactBlocked {
-		if b != "" && low == b {
-			return true, "禁止对系统关键目录执行 NTFS 权限修改"
+	for _, b := range sysPrefixBlocked {
+		if b != "" && (low == b || strings.HasPrefix(low, b+`\`)) {
+			return true, "禁止对系统程序或 ProgramData 目录执行 NTFS 权限修改"
+		}
+	}
+
+	usersRoots := []string{`c:\users`}
+	if up := strings.TrimRight(os.Getenv("USERPROFILE"), `\`); up != "" {
+		parent := strings.ToLower(strings.TrimRight(filepath.Dir(up), `\`))
+		if parent != "" && parent != `c:\users` {
+			usersRoots = append(usersRoots, parent)
+		}
+	}
+	for _, ur := range usersRoots {
+		if low == ur {
+			return true, "禁止对用户根目录执行 NTFS 权限修改"
+		}
+		if strings.HasPrefix(low, ur+`\`) {
+			rel := strings.TrimPrefix(low, ur+`\`)
+			if rel != "" && !strings.Contains(rel, `\`) {
+				return true, "禁止对用户主目录根路径执行 NTFS 权限修改，请选择具体子目录"
+			}
 		}
 	}
 
