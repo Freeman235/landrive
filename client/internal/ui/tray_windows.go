@@ -100,7 +100,7 @@ func RunApp(cfg *config.ClientConfig, mgr *vfs.DriveManager, startMinimized bool
 	uploader := upload.NewManager()
 	mgr.SetUploadManager(uploader)
 
-	updMode, updSource, updOfflineDir := cfg.GetUpdateConfig()
+	updMode, updSource, updOfflineDir, updInterval := cfg.GetUpdateConfig()
 	updBase := os.Getenv("LOCALAPPDATA")
 	if updBase == "" {
 		updBase = os.TempDir()
@@ -117,6 +117,7 @@ func RunApp(cfg *config.ClientConfig, mgr *vfs.DriveManager, startMinimized bool
 		Mode:           updMode,
 		Source:         updSource,
 		OfflineDir:     updOfflineDir,
+		Interval:       updInterval,
 		Repo:           updater.DefaultRepo,
 		OnLog: func(level, msg string) {
 			if level == "WARN" || level == "ERROR" {

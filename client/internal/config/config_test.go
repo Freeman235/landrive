@@ -63,27 +63,27 @@ func TestUpdateConfigPersistenceOnlineAndOffline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
-	mode, source, offlineDir := cfg.GetUpdateConfig()
-	if mode != "check" || source != "online" || offlineDir != "" {
-		t.Fatalf("unexpected default update config: mode=%q source=%q offlineDir=%q", mode, source, offlineDir)
+	mode, source, offlineDir, interval := cfg.GetUpdateConfig()
+	if mode != "check" || source != "online" || offlineDir != "" || interval != "daily" {
+		t.Fatalf("unexpected default update config: mode=%q source=%q offlineDir=%q interval=%q", mode, source, offlineDir, interval)
 	}
-	if err := cfg.SetUpdateConfig("auto", "offline", `Z:\LanDrive-Updates`); err != nil {
+	if err := cfg.SetUpdateConfig("auto", "offline", `Z:\LanDrive-Updates`, "weekly"); err != nil {
 		t.Fatalf("SetUpdateConfig failed: %v", err)
 	}
 	reloaded, err := Load(cfgPath)
 	if err != nil {
 		t.Fatalf("reload failed: %v", err)
 	}
-	mode, source, offlineDir = reloaded.GetUpdateConfig()
-	if mode != "auto" || source != "offline" || offlineDir != `Z:\LanDrive-Updates` {
-		t.Fatalf("reloaded update config mismatch: mode=%q source=%q offlineDir=%q", mode, source, offlineDir)
+	mode, source, offlineDir, interval = reloaded.GetUpdateConfig()
+	if mode != "auto" || source != "offline" || offlineDir != `Z:\LanDrive-Updates` || interval != "weekly" {
+		t.Fatalf("reloaded update config mismatch: mode=%q source=%q offlineDir=%q interval=%q", mode, source, offlineDir, interval)
 	}
-	if err := reloaded.SetUpdateConfig("off", "online", ""); err != nil {
+	if err := reloaded.SetUpdateConfig("off", "online", "", "daily"); err != nil {
 		t.Fatalf("reset to online failed: %v", err)
 	}
-	mode, source, offlineDir = reloaded.GetUpdateConfig()
-	if mode != "off" || source != "online" || offlineDir != "" {
-		t.Fatalf("expected off/online/empty, got mode=%q source=%q offlineDir=%q", mode, source, offlineDir)
+	mode, source, offlineDir, interval = reloaded.GetUpdateConfig()
+	if mode != "off" || source != "online" || offlineDir != "" || interval != "daily" {
+		t.Fatalf("expected off/online/empty/daily, got mode=%q source=%q offlineDir=%q interval=%q", mode, source, offlineDir, interval)
 	}
 }
 func TestBuildElevatedAutoStartTaskXML(t *testing.T) {

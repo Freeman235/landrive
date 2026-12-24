@@ -113,6 +113,7 @@ type ClientConfig struct {
 	UpdateMode           string            `yaml:"update_mode,omitempty"` // "auto" | "check" | "off"
 	UpdateSource         string            `yaml:"update_source,omitempty"` // "online" | "offline"
 	UpdateOfflineDir     string            `yaml:"update_offline_dir,omitempty"`
+	UpdateInterval       string            `yaml:"update_interval,omitempty"` // "daily" | "weekly"
 	UpdateRepo           string            `yaml:"update_repo,omitempty"`
 	EncryptedGitHubToken string            `yaml:"encrypted_github_token,omitempty"`
 	Drives               []*DriveConfig    `yaml:"drives,omitempty"`
@@ -179,6 +180,7 @@ func Load(path string) (*ClientConfig, error) {
 		AutoRemountWatchdog: true,
 		UpdateMode:          updater.ModeCheck,
 		UpdateSource:        updater.SourceOnline,
+		UpdateInterval:      updater.IntervalDaily,
 		UpdateRepo:          updater.DefaultRepo,
 		Drives:              []*DriveConfig{},
 		TrustedFingerprints: make(map[string]string),
@@ -569,21 +571,23 @@ func (c *ClientConfig) SetPreferElevated(prefer bool) error {
 	return c.saveLocked()
 }
 
-func (c *ClientConfig) GetUpdateConfig() (mode, source, offlineDir string) {
+func (c *ClientConfig) GetUpdateConfig() (mode, source, offlineDir, interval string) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	mode = updater.NormalizeMode(c.UpdateMode)
 	source = updater.NormalizeSource(c.UpdateSource)
 	offlineDir = strings.TrimSpace(c.UpdateOfflineDir)
-	return mode, source, offlineDir
+	interval = updater.NormalizeInterval(c.UpdateInterval)
+	return mode, source, offlineDir, interval
 }
 
-func (c *ClientConfig) SetUpdateConfig(mode, source, offlineDir string) error {
+func (c *ClientConfig) SetUpdateConfig(mode, source, offlineDir, interval string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.UpdateMode = updater.NormalizeMode(mode)
 	c.UpdateSource = updater.NormalizeSource(source)
 	c.UpdateOfflineDir = strings.TrimSpace(offlineDir)
+	c.UpdateInterval = updater.NormalizeInterval(interval)
 	c.UpdateRepo = updater.DefaultRepo
 	c.EncryptedGitHubToken = ""
 	return c.saveLocked()
@@ -674,6 +678,7 @@ type MigrationPayload struct {
 	UpdateMode          string            `json:"update_mode,omitempty"`
 	UpdateSource        string            `json:"update_source,omitempty"`
 	UpdateOfflineDir    string            `json:"update_offline_dir,omitempty"`
+	UpdateInterval      string            `json:"update_interval,omitempty"`
 	UpdateRepo          string            `json:"update_repo,omitempty"`
 	TrustedFingerprints map[string]string `json:"trusted_fingerprints,omitempty"`
 	Drives              []MigrationDrive  `json:"drives"`
@@ -716,6 +721,7 @@ func (c *ClientConfig) ExportMigrationPayload() *MigrationPayload {
 		UpdateMode:          updater.NormalizeMode(c.UpdateMode),
 		UpdateSource:        updater.NormalizeSource(c.UpdateSource),
 		UpdateOfflineDir:    strings.TrimSpace(c.UpdateOfflineDir),
+		UpdateInterval:      updater.NormalizeInterval(c.UpdateInterval),
 		UpdateRepo:          updater.DefaultRepo,
 		TrustedFingerprints: fps,
 		Drives:              drives,
@@ -752,6 +758,7 @@ func (c *ClientConfig) ImportMigrationPayload(p *MigrationPayload) (int, error) 
 	c.UpdateMode = updater.NormalizeMode(p.UpdateMode)
 	c.UpdateSource = updater.NormalizeSource(p.UpdateSource)
 	c.UpdateOfflineDir = strings.TrimSpace(p.UpdateOfflineDir)
+	c.UpdateInterval = updater.NormalizeInterval(p.UpdateInterval)
 	c.UpdateRepo = updater.DefaultRepo
 	if c.TrustedFingerprints == nil {
 		c.TrustedFingerprints = make(map[string]string)

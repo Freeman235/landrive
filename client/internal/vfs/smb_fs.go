@@ -417,21 +417,46 @@ func isSMBConnErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
+	// Normal filesystem status errors must NEVER tear down the SMB session.
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, os.ErrExist) || errors.Is(err, os.ErrInvalid) {
+		return false
+	}
+	// Unwrap *os.PathError / *os.LinkError so path components (e.g. "branch-session", "transport")
+	// are NEVER matched against connection-error keywords.
+	inner := err
+	for {
+		var pe *os.PathError
+		if errors.As(inner, &pe) && pe.Err != nil {
+			inner = pe.Err
+			continue
+		}
+		var le *os.LinkError
+		if errors.As(inner, &le) && le.Err != nil {
+			inner = le.Err
+			continue
+		}
+		break
+	}
+	if errors.Is(inner, os.ErrNotExist) || errors.Is(inner, os.ErrPermission) ||
+		errors.Is(inner, os.ErrExist) || errors.Is(inner, os.ErrInvalid) {
+		return false
+	}
+	if errors.Is(inner, io.EOF) || errors.Is(inner, io.ErrUnexpectedEOF) || errors.Is(inner, net.ErrClosed) {
 		return true
 	}
 	var ne net.Error
-	if errors.As(err, &ne) {
+	if errors.As(inner, &ne) {
 		return true
 	}
-	msg := strings.ToLower(err.Error())
+	msg := strings.ToLower(inner.Error())
 	for _, kw := range []string{
-		"connection error", "read tcp", "write tcp", "dial tcp",
-		"wsarecv", "wsasend", "connectex", "broken pipe", "reset by peer",
-		"forcibly closed", "closed network connection", "session", "transport",
-		"i/o timeout", "timed out", "eof", "aborted", "connection refused",
-		"unreachable", "no route to host", "semaphore timeout",
-		"network name is no longer available",
+		"connection error", "transport error", "session expired", "session deleted",
+		"session closed", "network name was deleted", "network name is no longer available",
+		"read tcp", "write tcp", "dial tcp", "wsarecv", "wsasend", "connectex",
+		"broken pipe", "reset by peer", "forcibly closed", "closed network connection",
+		"i/o timeout", "timed out", "connection aborted", "software caused connection abort",
+		"connection refused", "unreachable", "no route to host", "semaphore timeout",
 	} {
 		if strings.Contains(msg, kw) {
 			return true

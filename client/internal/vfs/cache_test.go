@@ -366,8 +366,25 @@ func TestSMBConnErrDetection(t *testing.T) {
 	if !isSMBConnErr(errors.New("connection error: wsarecv: An existing connection was forcibly closed by the remote host")) {
 		t.Fatalf("expected forcibly closed error to trigger SMB reconnect")
 	}
+	if !isSMBConnErr(&os.PathError{Op: "readdir", Path: `foo\bar`, Err: errors.New("response error: The network name was deleted.")}) {
+		t.Fatalf("expected network name deleted error to trigger SMB reconnect")
+	}
+	if !isSMBConnErr(&os.PathError{Op: "stat", Path: `foo\bar`, Err: errors.New("session expired")}) {
+		t.Fatalf("expected session expired error to trigger SMB reconnect")
+	}
 	if isSMBConnErr(os.ErrNotExist) || isSMBConnErr(os.ErrPermission) {
 		t.Fatalf("expected normal filesystem errors not to trigger SMB reconnect")
+	}
+	// Regression: path components like "branch-session" or "transport" must NEVER trigger false reconnects!
+	falseCases := []error{
+		&os.PathError{Op: "stat", Path: `00-AI\Antigravity_Data\dot_gemini_antigravity\skills\branch-session\CACHEDIR.TAG`, Err: os.ErrNotExist},
+		&os.PathError{Op: "stat", Path: `00-AI\自编译LAN共享程序\client\internal\transport\CACHEDIR.TAG`, Err: os.ErrNotExist},
+		&os.PathError{Op: "stat", Path: `foo\session\transport\eof\aborted\bar`, Err: errors.New("file does not exist")},
+	}
+	for _, err := range falseCases {
+		if isSMBConnErr(err) {
+			t.Fatalf("expected normal PathError not to trigger SMB reconnect: %v", err)
+		}
 	}
 }
 

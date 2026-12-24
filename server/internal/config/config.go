@@ -25,6 +25,7 @@ type Config struct {
 	UpdateMode          string       `yaml:"update_mode,omitempty"`
 	UpdateSource        string       `yaml:"update_source,omitempty"`
 	UpdateOfflineDir    string       `yaml:"update_offline_dir,omitempty"`
+	UpdateInterval      string       `yaml:"update_interval,omitempty"`
 	UpdateRepo          string       `yaml:"update_repo,omitempty"`
 }
 
@@ -39,6 +40,7 @@ func Default() *Config {
 		HeartbeatTimeoutSec: 30,
 		UpdateMode:          updater.ModeCheck,
 		UpdateSource:        updater.SourceOnline,
+		UpdateInterval:      updater.IntervalDaily,
 		UpdateRepo:          updater.DefaultRepo,
 	}
 }
@@ -76,6 +78,7 @@ func Load(path string) (*Config, error) {
 	cfg.UpdateMode = updater.NormalizeMode(cfg.UpdateMode)
 	cfg.UpdateSource = updater.NormalizeSource(cfg.UpdateSource)
 	cfg.UpdateOfflineDir = strings.TrimSpace(cfg.UpdateOfflineDir)
+	cfg.UpdateInterval = updater.NormalizeInterval(cfg.UpdateInterval)
 	cfg.UpdateRepo = updater.DefaultRepo
 	return cfg, nil
 }
@@ -127,21 +130,23 @@ func (c *Config) saveLocked() error {
 	return nil
 }
 
-func (c *Config) GetUpdateConfig() (mode, source, offlineDir string) {
+func (c *Config) GetUpdateConfig() (mode, source, offlineDir, interval string) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	mode = updater.NormalizeMode(c.UpdateMode)
 	source = updater.NormalizeSource(c.UpdateSource)
 	offlineDir = strings.TrimSpace(c.UpdateOfflineDir)
-	return mode, source, offlineDir
+	interval = updater.NormalizeInterval(c.UpdateInterval)
+	return mode, source, offlineDir, interval
 }
 
-func (c *Config) SetUpdateConfig(mode, source, offlineDir string) error {
+func (c *Config) SetUpdateConfig(mode, source, offlineDir, interval string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.UpdateMode = updater.NormalizeMode(mode)
 	c.UpdateSource = updater.NormalizeSource(source)
 	c.UpdateOfflineDir = strings.TrimSpace(offlineDir)
+	c.UpdateInterval = updater.NormalizeInterval(interval)
 	c.UpdateRepo = updater.DefaultRepo
 	return c.saveLocked()
 }

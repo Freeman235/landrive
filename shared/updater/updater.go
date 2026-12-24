@@ -18,7 +18,7 @@ import (
 )
 
 // CurrentVersion is compiled into server and client binaries and can be overridden via -ldflags -X.
-var CurrentVersion = "2.1.3"
+var CurrentVersion = "2.1.4"
 
 const (
 	DefaultRepo = "Freeman235/landrive"
@@ -29,6 +29,9 @@ const (
 
 	SourceOnline  = "online"  // Online check/download via official GitHub Releases
 	SourceOffline = "offline" // Offline check/copy from a local or mounted drive directory
+
+	IntervalDaily  = "daily"  // Check once every 24 hours (default)
+	IntervalWeekly = "weekly" // Check once every 7 days
 
 	StateIdle        = "idle"
 	StateChecking    = "checking"
@@ -57,6 +60,22 @@ func NormalizeSource(source string) string {
 		return SourceOffline
 	}
 	return SourceOnline
+}
+
+// NormalizeInterval validates and normalizes an update check interval string, defaulting to IntervalDaily.
+func NormalizeInterval(interval string) string {
+	if strings.ToLower(strings.TrimSpace(interval)) == IntervalWeekly {
+		return IntervalWeekly
+	}
+	return IntervalDaily
+}
+
+// IntervalDuration maps a normalized check interval ("daily" | "weekly") to a time.Duration.
+func IntervalDuration(interval string) time.Duration {
+	if NormalizeInterval(interval) == IntervalWeekly {
+		return 7 * 24 * time.Hour
+	}
+	return 24 * time.Hour
 }
 
 // NormalizeRepo returns the locked official repository DefaultRepo.
@@ -146,6 +165,7 @@ func parseVersionParts(v string) []int {
 type Status struct {
 	Mode              string `json:"mode"`
 	Source            string `json:"source"`
+	Interval          string `json:"interval"`
 	Repo              string `json:"repo"`
 	OfflineDir        string `json:"offline_dir,omitempty"`
 	OfflineSourcePath string `json:"offline_source_path,omitempty"`
@@ -177,11 +197,12 @@ type Options struct {
 	Mode           string
 	Source         string // "online" | "offline"
 	OfflineDir     string
+	Interval       string        // "daily" | "weekly" (default "daily")
 	Repo           string        // Ignored; always locked to DefaultRepo
 	Token          string        // Ignored; repo is public
 	APIBaseURL     string        // Defaults to "https://api.github.com"; overridable in tests
 	InitialDelay   time.Duration // Delay before first automatic check (default 15s)
-	CheckInterval  time.Duration // Periodic check interval (default 30m)
+	CheckInterval  time.Duration // Optional explicit duration override for tests; defaults to IntervalDuration(Interval)
 	HTTPClient     *http.Client
 	OnChange       func(Status)
 	OnLog          func(level, msg string)
@@ -223,16 +244,17 @@ type offlineReleaseMeta struct {
 // Manager handles periodic & on-demand online GitHub Releases checks or offline directory checks,
 // always enforcing strict SHA-256 verification before staging/installing.
 type Manager struct {
-	mu           sync.RWMutex
-	apiBaseURL   string
-	downloadDir  string
-	assetName    string
-	initialDelay time.Duration
-	interval     time.Duration
-	metaClient   *http.Client
-	dlClient     *http.Client
-	onChange     func(Status)
-	onLog        func(level, msg string)
+	mu             sync.RWMutex
+	apiBaseURL     string
+	downloadDir    string
+	assetName      string
+	initialDelay   time.Duration
+	interval       time.Duration
+	customInterval bool
+	metaClient     *http.Client
+	dlClient       *http.Client
+	onChange       func(Status)
+	onLog          func(level, msg string)
 
 	assetAPIURL       string
 	assetBrowserURL   string
@@ -245,6 +267,7 @@ type Manager struct {
 	stopOnce          sync.Once
 	startOnce         sync.Once
 	wakeupCh          chan struct{}
+	resetTimerCh      chan struct{}
 	lastNotifiedTag   string
 	lastDownloadedTag string
 }
@@ -262,9 +285,11 @@ func NewManager(opts Options) *Manager {
 	if initDelay <= 0 {
 		initDelay = 15 * time.Second
 	}
-	interval := opts.CheckInterval
-	if interval <= 0 {
-		interval = 30 * time.Minute
+	normInterval := NormalizeInterval(opts.Interval)
+	customInterval := opts.CheckInterval > 0
+	intervalDur := opts.CheckInterval
+	if intervalDur <= 0 {
+		intervalDur = IntervalDuration(normInterval)
 	}
 	metaClient := opts.HTTPClient
 	dlClient := opts.HTTPClient
@@ -277,20 +302,23 @@ func NewManager(opts Options) *Manager {
 	offlineDir := strings.TrimSpace(opts.OfflineDir)
 
 	return &Manager{
-		apiBaseURL:   apiBase,
-		downloadDir:  opts.DownloadDir,
-		assetName:    opts.AssetName,
-		initialDelay: initDelay,
-		interval:     interval,
-		metaClient:   metaClient,
-		dlClient:     dlClient,
-		onChange:     opts.OnChange,
-		onLog:        opts.OnLog,
-		stopCh:       make(chan struct{}),
-		wakeupCh:     make(chan struct{}, 1),
+		apiBaseURL:     apiBase,
+		downloadDir:    opts.DownloadDir,
+		assetName:      opts.AssetName,
+		initialDelay:   initDelay,
+		interval:       intervalDur,
+		customInterval: customInterval,
+		metaClient:     metaClient,
+		dlClient:       dlClient,
+		onChange:       opts.OnChange,
+		onLog:          opts.OnLog,
+		stopCh:         make(chan struct{}),
+		wakeupCh:       make(chan struct{}, 1),
+		resetTimerCh:   make(chan struct{}, 1),
 		status: Status{
 			Mode:           mode,
 			Source:         source,
+			Interval:       normInterval,
 			Repo:           DefaultRepo,
 			OfflineDir:     offlineDir,
 			CurrentVersion: curVer,
@@ -340,25 +368,32 @@ func (m *Manager) Stop() {
 	})
 }
 
-// SetSettings updates mode/source/offlineDir dynamically at runtime.
+// SetSettings updates mode/source/offlineDir/interval dynamically at runtime.
 // Repo is always locked to DefaultRepo.
-func (m *Manager) SetSettings(mode, source, offlineDir string) {
+func (m *Manager) SetSettings(mode, source, offlineDir, interval string) {
 	normMode := NormalizeMode(mode)
 	normSource := NormalizeSource(source)
+	normInterval := NormalizeInterval(interval)
 	cleanDir := strings.TrimSpace(offlineDir)
 
 	m.mu.Lock()
 	prevMode := m.status.Mode
 	prevSource := m.status.Source
 	prevDir := m.status.OfflineDir
+	prevInterval := m.status.Interval
 
 	m.status.Mode = normMode
 	m.status.Source = normSource
+	m.status.Interval = normInterval
 	m.status.Repo = DefaultRepo
 	m.status.OfflineDir = cleanDir
 	m.status.HasToken = false
+	if !m.customInterval {
+		m.interval = IntervalDuration(normInterval)
+	}
 
 	sourceChanged := prevSource != normSource || !strings.EqualFold(prevDir, cleanDir)
+	intervalChanged := prevInterval != normInterval
 	if sourceChanged {
 		m.status.HasUpdate = false
 		m.status.LatestVersion = ""
@@ -380,6 +415,7 @@ func (m *Manager) SetSettings(mode, source, offlineDir string) {
 	}
 	shouldAutoDL := !sourceChanged && normMode == ModeAuto && m.status.HasUpdate && m.status.State == StateAvailable && m.status.ExpectedSHA256 != ""
 	shouldWake := normMode != ModeOff && (prevMode == ModeOff || sourceChanged)
+	shouldResetTimer := !shouldWake && intervalChanged
 	m.mu.Unlock()
 
 	m.emitChange()
@@ -390,7 +426,32 @@ func (m *Manager) SetSettings(mode, source, offlineDir string) {
 		case m.wakeupCh <- struct{}{}:
 		default:
 		}
+	} else if shouldResetTimer {
+		select {
+		case m.resetTimerCh <- struct{}{}:
+		default:
+		}
 	}
+}
+
+func (m *Manager) currentInterval() time.Duration {
+	m.mu.RLock()
+	d := m.interval
+	m.mu.RUnlock()
+	if d <= 0 {
+		return 24 * time.Hour
+	}
+	return d
+}
+
+func resetTimerSafe(t *time.Timer, d time.Duration) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+	t.Reset(d)
 }
 
 func (m *Manager) loop() {
@@ -405,12 +466,14 @@ func (m *Manager) loop() {
 			if m.Status().Mode != ModeOff {
 				_, _ = m.CheckNow(context.Background())
 			}
-			timer.Reset(m.interval)
+			resetTimerSafe(timer, m.currentInterval())
+		case <-m.resetTimerCh:
+			resetTimerSafe(timer, m.currentInterval())
 		case <-timer.C:
 			if m.Status().Mode != ModeOff {
 				_, _ = m.CheckNow(context.Background())
 			}
-			timer.Reset(m.interval)
+			timer.Reset(m.currentInterval())
 		}
 	}
 }

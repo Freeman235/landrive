@@ -414,7 +414,7 @@ func (wc *WebConsole) handleMigrateLegacy(w http.ResponseWriter, r *http.Request
 	if n > 0 {
 		wc.mgr.UpdateDiskCacheMB(payload.DiskCacheMB)
 		if wc.upd != nil {
-			wc.upd.SetSettings(payload.UpdateMode, payload.UpdateSource, payload.UpdateOfflineDir)
+			wc.upd.SetSettings(payload.UpdateMode, payload.UpdateSource, payload.UpdateOfflineDir, payload.UpdateInterval)
 		}
 		applog.Info("SYSTEM", "", "已自动从旧版用户配置迁移 %d 个磁盘至系统服务配置（机器级 DPAPI 加密）", n)
 		wc.BroadcastDrives()
@@ -996,25 +996,27 @@ func (wc *WebConsole) handleUpdate(w http.ResponseWriter, r *http.Request) {
 			Mode       string `json:"mode"`
 			Source     string `json:"source"`
 			OfflineDir string `json:"offline_dir"`
+			Interval   string `json:"interval"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "invalid json"})
 			return
 		}
 		normSource := updater.NormalizeSource(body.Source)
+		normInterval := updater.NormalizeInterval(body.Interval)
 		cleanDir := strings.TrimSpace(body.OfflineDir)
 		if normSource == updater.SourceOffline && cleanDir == "" {
 			writeJSONResp(w, http.StatusBadRequest, map[string]interface{}{"error": "离线更新模式下请填写离线安装包所在目录"})
 			return
 		}
-		if err := wc.cfg.SetUpdateConfig(body.Mode, normSource, cleanDir); err != nil {
+		if err := wc.cfg.SetUpdateConfig(body.Mode, normSource, cleanDir, normInterval); err != nil {
 			writeJSONResp(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
 			return
 		}
 		if wc.upd != nil {
-			wc.upd.SetSettings(body.Mode, normSource, cleanDir)
+			wc.upd.SetSettings(body.Mode, normSource, cleanDir, normInterval)
 		}
-		applog.Info("UPDATE", "", "已保存更新策略：模式=%s，来源=%s，离线目录=%s", updater.NormalizeMode(body.Mode), normSource, cleanDir)
+		applog.Info("UPDATE", "", "已保存更新策略：模式=%s，频率=%s，来源=%s，离线目录=%s", updater.NormalizeMode(body.Mode), normInterval, normSource, cleanDir)
 		writeJSONResp(w, http.StatusOK, map[string]interface{}{"ok": true, "update": wc.getUpdateStatus()})
 	default:
 		writeJSONResp(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})

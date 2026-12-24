@@ -342,7 +342,7 @@ func startClientServiceRuntime(cfgPath string) (*clientServiceRuntime, error) {
 	uploader := upload.NewManager()
 	mgr.SetUploadManager(uploader)
 
-	updMode, updSource, updOfflineDir := cfg.GetUpdateConfig()
+	updMode, updSource, updOfflineDir, updInterval := cfg.GetUpdateConfig()
 	var lastNotifiedUpdateVer string
 	var lastNotifiedDownloadedVer string
 	var updNotifyMu sync.Mutex
@@ -355,6 +355,7 @@ func startClientServiceRuntime(cfgPath string) (*clientServiceRuntime, error) {
 		Mode:           updMode,
 		Source:         updSource,
 		OfflineDir:     updOfflineDir,
+		Interval:       updInterval,
 		Repo:           updater.DefaultRepo,
 		OnLog: func(level, msg string) {
 			if level == "WARN" || level == "ERROR" {

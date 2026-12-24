@@ -30,8 +30,22 @@ func TestCompareVersionsAndNormalize(t *testing.T) {
 	if NormalizeSource("OFFLINE") != SourceOffline || NormalizeSource("online") != SourceOnline || NormalizeSource("bad") != SourceOnline {
 		t.Fatal("NormalizeSource mismatch")
 	}
+	if NormalizeInterval("WEEKLY") != IntervalWeekly || NormalizeInterval("daily") != IntervalDaily || NormalizeInterval("30m") != IntervalDaily {
+		t.Fatal("NormalizeInterval mismatch")
+	}
+	if IntervalDuration(IntervalDaily) != 24*time.Hour || IntervalDuration(IntervalWeekly) != 7*24*time.Hour {
+		t.Fatal("IntervalDuration mismatch")
+	}
 	if NormalizeRepo("evil/repo") != DefaultRepo {
 		t.Fatal("NormalizeRepo must stay locked to DefaultRepo")
+	}
+	m := NewManager(Options{CurrentVersion: "2.1.4", AssetName: "LanDrive-Client-Setup.exe"})
+	if m.Status().Interval != IntervalDaily || m.currentInterval() != 24*time.Hour {
+		t.Fatalf("expected default daily 24h interval, got %+v (%v)", m.Status().Interval, m.currentInterval())
+	}
+	m.SetSettings(ModeCheck, SourceOnline, "", IntervalWeekly)
+	if m.Status().Interval != IntervalWeekly || m.currentInterval() != 7*24*time.Hour {
+		t.Fatalf("expected weekly 7d interval after SetSettings, got %+v (%v)", m.Status().Interval, m.currentInterval())
 	}
 }
 
