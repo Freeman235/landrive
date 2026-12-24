@@ -152,6 +152,8 @@ func (h *smbHandle) invalidateVer() {
 	h.verMu.Unlock()
 }
 
+var _ fuse.FileSystemGetpath = (*SMBUnionFS)(nil)
+
 // SMBUnionFS mounts one or multiple NAS SMB2/SMB3 shares under a single Windows drive letter.
 // When multiple shares are selected (or SingleShareRoot is false), each SMB share appears as a top-level virtual directory.
 type SMBUnionFS struct {
@@ -1063,6 +1065,95 @@ func (fs *SMBUnionFS) Getattr(p string, stat *fuse.Stat_t, fh uint64) int {
 	}
 	fillPosixStat(stat, fi.IsDir(), fi.Size(), mt, fs.readOnly)
 	return 0
+}
+
+func (fs *SMBUnionFS) Getpath(p string, fh uint64) (int, string) {
+	cleaned := path.Clean("/" + strings.ReplaceAll(strings.TrimSpace(p), `\`, "/"))
+	if cleaned == "" || cleaned == "/" || cleaned == "." {
+		return 0, "/"
+	}
+
+	listDir := func(parentPath string) ([]string, bool) {
+		ms, sub, isVRoot, _, ok := fs.resolve(parentPath)
+		if !ok {
+			return nil, false
+		}
+		if isVRoot {
+			shares := fs.snapshotShares()
+			names := make([]string, 0, len(shares))
+			for _, m := range shares {
+				if m != nil && m.alias != "" {
+					names = append(names, m.alias)
+				}
+			}
+			return names, true
+		}
+
+		pendingList := fs.uploader.ListPendingInDir(fs.driveID, parentPath)
+
+		if cached, hit := fs.meta.GetDir(parentPath); hit {
+			names := make([]string, 0, len(cached)+len(pendingList))
+			for _, e := range cached {
+				if e.Name != "" {
+					names = append(names, e.Name)
+				}
+			}
+			for _, pf := range pendingList {
+				if pf.Name != "" {
+					names = append(names, pf.Name)
+				}
+			}
+			return names, true
+		}
+
+		gen := fs.currentConnGen()
+		entries, err := ms.share.ReadDir(sub)
+		if err != nil && isSMBConnErr(err) {
+			if fs.reconnect(gen, err) == nil {
+				if ms2, sub2, _, _, ok2 := fs.resolve(parentPath); ok2 && ms2 != nil {
+					ms, sub = ms2, sub2
+					entries, err = ms.share.ReadDir(sub)
+				}
+			}
+		}
+		if err != nil {
+			if len(pendingList) > 0 {
+				names := make([]string, 0, len(pendingList))
+				for _, pf := range pendingList {
+					if pf.Name != "" {
+						names = append(names, pf.Name)
+					}
+				}
+				return names, true
+			}
+			return nil, false
+		}
+
+		cached := make([]CachedAttr, 0, len(entries))
+		names := make([]string, 0, len(entries)+len(pendingList))
+		for _, e := range entries {
+			name := e.Name()
+			if name == "" || name == "." || name == ".." {
+				continue
+			}
+			cached = append(cached, CachedAttr{
+				Name:         name,
+				IsDir:        e.IsDir(),
+				Size:         e.Size(),
+				ModifyTimeNs: e.ModTime().UnixNano(),
+			})
+			names = append(names, name)
+		}
+		fs.meta.PutDir(parentPath, cached)
+		for _, pf := range pendingList {
+			if pf.Name != "" {
+				names = append(names, pf.Name)
+			}
+		}
+		return names, true
+	}
+
+	return 0, resolveRealCasePath(cleaned, listDir)
 }
 
 func (fs *SMBUnionFS) Opendir(p string) (int, uint64) {

@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"path"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -52,6 +53,8 @@ func (lh *localHandle) invalidateVer() {
 	lh.ver.Valid = false
 	lh.verMu.Unlock()
 }
+
+var _ fuse.FileSystemGetpath = (*LanDriveFS)(nil)
 
 // LanDriveFS implements cgofuse/WinFsp FileSystemInterface with cross-handle 64KB chunk caching,
 // short-TTL metadata/negative caching, on-demand flush, and native Windows sharing locks.
@@ -526,6 +529,91 @@ func (fs *LanDriveFS) Getattr(path string, stat *fuse.Stat_t, fh uint64) int {
 	}
 	fillStat(stat, &resp.Attr, readOnlyShare)
 	return 0
+}
+
+func (fs *LanDriveFS) Getpath(p string, fh uint64) (int, string) {
+	cleaned := path.Clean("/" + strings.ReplaceAll(strings.TrimSpace(p), `\`, "/"))
+	if cleaned == "" || cleaned == "/" || cleaned == "." {
+		return 0, "/"
+	}
+
+	listDir := func(parentPath string) ([]string, bool) {
+		pendingList := fs.uploader.ListPendingInDir(fs.driveID, parentPath)
+
+		if cached, hit := fs.meta.GetDir(parentPath); hit {
+			names := make([]string, 0, len(cached)+len(pendingList))
+			for _, e := range cached {
+				if e.Name != "" {
+					names = append(names, e.Name)
+				}
+			}
+			for _, pf := range pendingList {
+				if pf.Name != "" {
+					names = append(names, pf.Name)
+				}
+			}
+			return names, true
+		}
+
+		sess := fs.getSession()
+		if sess == nil || sess.IsClosed() {
+			if len(pendingList) > 0 {
+				names := make([]string, 0, len(pendingList))
+				for _, pf := range pendingList {
+					if pf.Name != "" {
+						names = append(names, pf.Name)
+					}
+				}
+				return names, true
+			}
+			return nil, false
+		}
+
+		var allEntries []CachedAttr
+		var names []string
+		offset := 0
+		for {
+			var resp protocol.ReadDirResp
+			err := sess.CallJSON(protocol.OpReadDir, protocol.ReadDirReq{
+				RelPath: parentPath,
+				Offset:  offset,
+				Limit:   500,
+			}, &resp)
+			if err != nil || resp.Code != protocol.ErrOK {
+				if len(pendingList) > 0 {
+					pnames := make([]string, 0, len(pendingList))
+					for _, pf := range pendingList {
+						if pf.Name != "" {
+							pnames = append(pnames, pf.Name)
+						}
+					}
+					return pnames, true
+				}
+				return nil, false
+			}
+			for i := range resp.Entries {
+				e := &resp.Entries[i]
+				if e.Name == "" || e.Name == "." || e.Name == ".." {
+					continue
+				}
+				allEntries = append(allEntries, protoAttrToCached(e))
+				names = append(names, e.Name)
+			}
+			if !resp.HasMore || len(resp.Entries) == 0 {
+				break
+			}
+			offset = resp.NextOffset
+		}
+		fs.meta.PutDir(parentPath, allEntries)
+		for _, pf := range pendingList {
+			if pf.Name != "" {
+				names = append(names, pf.Name)
+			}
+		}
+		return names, true
+	}
+
+	return 0, resolveRealCasePath(cleaned, listDir)
 }
 
 func (fs *LanDriveFS) Opendir(path string) (int, uint64) {
