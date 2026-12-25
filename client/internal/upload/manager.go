@@ -59,6 +59,7 @@ type Task struct {
 	normRel            string
 	requeueAfterCancel bool
 	deferStartUntil    time.Time
+	doneCh             chan struct{}
 }
 
 // PendingFile represents a locally staged file currently queued or actively uploading to remote storage.
@@ -342,42 +343,70 @@ func isAtomicTempUploadName(relPath string) bool {
 	return ext == ".rfpart" || ext == ".filepart" || ext == ".download" || ext == ".tmp"
 }
 
-// CancelByPath cancels any pending/running background upload for (driveID, relPath) and removes its overlay & stage file.
+// CancelByPath cancels any pending/running background upload for (driveID, relPath) or any child path
+// under relPath when relPath is a directory. For already-running tasks, it waits briefly for their
+// upload goroutine to finish releasing remote handles before returning so Rmdir/Unlink won't race.
 func (m *Manager) CancelByPath(driveID, relPath string) bool {
 	if m == nil {
 		return false
 	}
-	key := pendingKey(driveID, relPath)
-	m.mu.Lock()
-	p, ok := m.pending[key]
-	var task *Task
-	if ok && p != nil {
-		delete(m.pending, key)
-		task = m.byID[p.TaskID]
+	normTarget := normalizeRel(relPath)
+	prefix := normTarget
+	if !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
 	}
-	if task != nil && task.cancel != nil && (task.Status == StatusRunning || task.Status == StatusQueued) {
-		task.cancel()
-		if task.Status == StatusQueued {
-			task.Status = StatusCanceled
-			task.Error = "文件已被删除，取消上传"
-			task.FinishedAt = time.Now().Format("15:04:05")
-			task.CanRetry = false
+
+	m.mu.Lock()
+	var matched bool
+	var stagesToRemove []string
+	var waitChs []chan struct{}
+	for k, p := range m.pending {
+		if p == nil || p.DriveID != driveID {
+			continue
+		}
+		if p.NormRel != normTarget && !strings.HasPrefix(p.NormRel, prefix) {
+			continue
+		}
+		matched = true
+		delete(m.pending, k)
+		task := m.byID[p.TaskID]
+		if task != nil && task.cancel != nil && (task.Status == StatusRunning || task.Status == StatusQueued) {
+			task.cancel()
+			if task.Status == StatusQueued {
+				task.Status = StatusCanceled
+				task.Error = "文件已被删除，取消上传"
+				task.FinishedAt = time.Now().Format("15:04:05")
+				task.CanRetry = false
+				if p.StagePath != "" {
+					stagesToRemove = append(stagesToRemove, p.StagePath)
+				}
+			} else if task.Status == StatusRunning && task.doneCh != nil {
+				waitChs = append(waitChs, task.doneCh)
+			}
+		} else if p.StagePath != "" {
+			stagesToRemove = append(stagesToRemove, p.StagePath)
 		}
 	}
-	stagePath := ""
-	if p != nil {
-		stagePath = p.StagePath
-	}
-	isRunning := task != nil && task.Status == StatusRunning
 	m.mu.Unlock()
 
-	if stagePath != "" && !isRunning {
-		removeStageEventually(stagePath)
+	for _, sp := range stagesToRemove {
+		removeStageEventually(sp)
 	}
-	if ok {
+	if len(waitChs) > 0 {
+		timer := time.NewTimer(3 * time.Second)
+		defer timer.Stop()
+		for _, ch := range waitChs {
+			select {
+			case <-ch:
+			case <-timer.C:
+				break
+			}
+		}
+	}
+	if matched {
 		m.notify()
 	}
-	return ok
+	return matched
 }
 
 // CancelAllForDrive cancels queued/running background uploads belonging to a drive being disconnected.
@@ -578,6 +607,16 @@ func (m *Manager) runStagedTask(t *Task) {
 	}
 	t.Status = StatusRunning
 	t.requeueAfterCancel = false
+	runDone := make(chan struct{})
+	t.doneCh = runDone
+	defer func() {
+		m.mu.Lock()
+		if t.doneCh == runDone {
+			t.doneCh = nil
+		}
+		m.mu.Unlock()
+		close(runDone)
+	}()
 	taskCtx := t.ctx
 	if taskCtx == nil {
 		taskCtx = context.Background()

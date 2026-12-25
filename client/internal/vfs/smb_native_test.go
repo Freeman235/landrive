@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/windows"
+	"landrive/client/internal/config"
 	"landrive/client/internal/upload"
 	"landrive/client/internal/winfspnative"
 )
@@ -179,10 +180,35 @@ func TestSMBFallbackEnvSwitches(t *testing.T) {
 	t.Setenv("LANDRIVE_LEGACY_FUSE", "")
 	t.Setenv("LANDRIVE_LEGACY_SMB_FUSE", "")
 	t.Setenv("LANDRIVE_SMB_FORCE_GOSMB2", "")
-	if useLegacyFuseForSMB() || forceGoSMB2() {
-		t.Fatal("expected native SMB + UNC by default")
+	t.Setenv("LANDRIVE_SMB_FORCE_UNC", "")
+
+	// 1. Default (no env, UseNativeUNC: false) -> go-smb2
+	cfgOff := &config.DriveConfig{UseNativeUNC: false}
+	if useLegacyFuseForSMB() || shouldUseSMBNativeUNC(cfgOff) {
+		t.Fatal("expected WinFsp Native + go-smb2 by default")
 	}
 
+	// 2. Per-drive opt-in (no env, UseNativeUNC: true) -> Native UNC
+	cfgOn := &config.DriveConfig{UseNativeUNC: true}
+	if !shouldUseSMBNativeUNC(cfgOn) {
+		t.Fatal("expected UseNativeUNC=true to enable Native UNC")
+	}
+
+	// 3. UseNativeUNC: true + LANDRIVE_SMB_FORCE_GOSMB2=1 -> force go-smb2
+	t.Setenv("LANDRIVE_SMB_FORCE_GOSMB2", "1")
+	if shouldUseSMBNativeUNC(cfgOn) {
+		t.Fatal("expected LANDRIVE_SMB_FORCE_GOSMB2=1 to override UseNativeUNC=true")
+	}
+	t.Setenv("LANDRIVE_SMB_FORCE_GOSMB2", "")
+
+	// 4. UseNativeUNC: false + LANDRIVE_SMB_FORCE_UNC=1 -> force Native UNC
+	t.Setenv("LANDRIVE_SMB_FORCE_UNC", "1")
+	if !shouldUseSMBNativeUNC(cfgOff) {
+		t.Fatal("expected LANDRIVE_SMB_FORCE_UNC=1 to enable Native UNC")
+	}
+	t.Setenv("LANDRIVE_SMB_FORCE_UNC", "")
+
+	// 5. Legacy cgofuse fallback switches
 	t.Setenv("LANDRIVE_LEGACY_FUSE", "1")
 	if !useLegacyFuseForSMB() {
 		t.Fatal("expected LANDRIVE_LEGACY_FUSE=1 to fall back SMB to cgofuse")
@@ -193,11 +219,52 @@ func TestSMBFallbackEnvSwitches(t *testing.T) {
 	if !useLegacyFuseForSMB() {
 		t.Fatal("expected LANDRIVE_LEGACY_SMB_FUSE=1 to fall back SMB to cgofuse")
 	}
-	t.Setenv("LANDRIVE_LEGACY_SMB_FUSE", "")
+}
 
-	t.Setenv("LANDRIVE_SMB_FORCE_GOSMB2", "1")
-	if !forceGoSMB2() {
-		t.Fatal("expected LANDRIVE_SMB_FORCE_GOSMB2=1 to force go-smb2 backend")
+func TestUploadCancelByPathDirectoryPrefixWaitsRunning(t *testing.T) {
+	um := upload.NewManager()
+	defer um.CancelAllForDrive("drv-cancel-wait")
+
+	dir := t.TempDir()
+	stageFile := filepath.Join(dir, "running.stage")
+	if err := os.WriteFile(stageFile, bytes.Repeat([]byte("Z"), 300*1024), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	startedCh := make(chan struct{})
+	releasedCh := make(chan struct{})
+	_, err := um.EnqueueStagedUpload(upload.StagedUploadReq{
+		DriveID:     "drv-cancel-wait",
+		DriveLetter: "Y:",
+		RelPath:     "/128G SSD/tempdir/big.bin",
+		StagePath:   stageFile,
+		TotalBytes:  300 * 1024,
+		ModTime:     time.Now(),
+		UploadFn: func(ctx context.Context, _, _ string, _ func(int64)) error {
+			close(startedCh)
+			<-ctx.Done()
+			time.Sleep(120 * time.Millisecond)
+			close(releasedCh)
+			return ctx.Err()
+		},
+	})
+	if err != nil {
+		t.Fatalf("EnqueueStagedUpload failed: %v", err)
+	}
+
+	select {
+	case <-startedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upload task did not start in time")
+	}
+
+	if !um.CancelByPath("drv-cancel-wait", "/128G SSD/tempdir") {
+		t.Fatal("expected CancelByPath on parent directory to cancel matching child upload")
+	}
+	select {
+	case <-releasedCh:
+	default:
+		t.Fatal("CancelByPath returned before running upload goroutine finished releasing handle")
 	}
 }
 

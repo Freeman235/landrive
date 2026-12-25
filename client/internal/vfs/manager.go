@@ -467,13 +467,13 @@ func (m *DriveManager) Connect(driveID string) error {
 			legacyFS, fsImpl, err = sfs, sfs, sErr
 			engineLabel = "cgofuse"
 		} else {
-			snfs, sErr := NewSMBNativeFS(drv, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache, uploader, asyncUpload, forceGoSMB2())
+			snfs, sErr := NewSMBNativeFS(drv, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache, uploader, asyncUpload, shouldUseSMBNativeUNC(drv))
 			err = sErr
 			if err == nil {
 				snfs.SetVolumeName(volName)
 				nativeFS = snfs
 				fsImpl = snfs
-				nativePosixDelete = snfs.UsesNativeUNC()
+				nativePosixDelete = true
 				if snfs.UsesNativeUNC() {
 					engineLabel = "WinFsp Native + Windows UNC"
 				} else {

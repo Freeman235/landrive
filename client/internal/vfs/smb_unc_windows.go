@@ -199,8 +199,14 @@ type smbUncBackend struct {
 	closeOnce    sync.Once
 }
 
-func forceGoSMB2() bool {
-	return strings.TrimSpace(os.Getenv("LANDRIVE_SMB_FORCE_GOSMB2")) == "1"
+func shouldUseSMBNativeUNC(cfg *config.DriveConfig) bool {
+	if strings.TrimSpace(os.Getenv("LANDRIVE_SMB_FORCE_GOSMB2")) == "1" {
+		return false
+	}
+	if strings.TrimSpace(os.Getenv("LANDRIVE_SMB_FORCE_UNC")) == "1" {
+		return true
+	}
+	return cfg != nil && cfg.UseNativeUNC
 }
 
 func formatUNCUsername(domain, user string) string {
@@ -249,10 +255,7 @@ func buildExtendedUNCPath(host, shareName, subPath, rel string) (string, bool) {
 	return base + `\` + strings.Join(parts, `\`), true
 }
 
-func newSMBUncBackend(cfg *config.DriveConfig, forceSMB2 bool) (*smbUncBackend, error) {
-	if forceSMB2 {
-		return nil, errSMBUncFallback
-	}
+func newSMBUncBackend(cfg *config.DriveConfig) (*smbUncBackend, error) {
 	port := cfg.Port
 	if port <= 0 {
 		port = 445

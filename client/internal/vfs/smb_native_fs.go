@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/winfsp/cgofuse/fuse"
 	"landrive/client/internal/applog"
 	"landrive/client/internal/config"
 	"landrive/client/internal/upload"
@@ -31,13 +32,14 @@ var (
 )
 
 // SMBNativeFS implements winfspnative.NativeFS for SMB drives.
-// On standard port 445 (unless forced via LANDRIVE_SMB_FORCE_GOSMB2=1 or credential conflict 1219),
-// it delegates directly to Windows kernel UNC passthrough (zero double-cache, SMB 3.1.1 multichannel/leases).
-// Otherwise it transparently runs over *SMBUnionFS (go-smb2) with lazy handle opening and full 9/9 semantics.
+// By default it runs over *SMBUnionFS (go-smb2) with lazy handle opening, local MetaCache/DiskCache,
+// async staging uploads, and full 9/9 semantics. When useNativeUNC is explicitly enabled (opt-in
+// per drive or LANDRIVE_SMB_FORCE_UNC=1) on standard port 445, it attempts Windows kernel UNC
+// passthrough and transparently falls back to go-smb2 on credential conflict (1219) or non-445 ports.
 type SMBNativeFS struct {
 	volName string
 	unc     *smbUncBackend // non-nil when using Windows native UNC passthrough
-	legacy  *SMBUnionFS    // non-nil when falling back to go-smb2
+	legacy  *SMBUnionFS    // non-nil when using go-smb2
 }
 
 type smbNativeHandle struct {
@@ -52,15 +54,16 @@ type smbNativeHandle struct {
 	deleteOnClose atomic.Bool
 }
 
-func NewSMBNativeFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cacheSizeMB int, disk *DiskCache, uploader *upload.Manager, asyncUpload bool, forceSMB2 bool) (*SMBNativeFS, error) {
-	unc, err := newSMBUncBackend(cfg, forceSMB2)
-	if err == nil {
-		return &SMBNativeFS{unc: unc}, nil
+func NewSMBNativeFS(cfg *config.DriveConfig, fileInfoTimeoutMs, readAheadKB, cacheSizeMB int, disk *DiskCache, uploader *upload.Manager, asyncUpload bool, useNativeUNC bool) (*SMBNativeFS, error) {
+	if useNativeUNC {
+		unc, err := newSMBUncBackend(cfg)
+		if err == nil {
+			return &SMBNativeFS{unc: unc}, nil
+		}
+		if !errors.Is(err, errSMBUncFallback) {
+			return nil, err
+		}
 	}
-	if !errors.Is(err, errSMBUncFallback) {
-		return nil, err
-	}
-	// Fallback to go-smb2 backend under winfspnative.
 	leg, lErr := NewSMBUnionFS(cfg, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, disk, uploader, asyncUpload)
 	if lErr != nil {
 		return nil, lErr
@@ -524,11 +527,37 @@ func (fs *SMBNativeFS) Cleanup(ctx interface{}, fileName string, flags uint32) {
 		if nh.isDir {
 			leg.closeHandlesUnderPrefix(nh.relPath, true)
 			leg.stageCommits.WaitPrefix(nh.relPath)
-			_ = leg.Rmdir(nh.relPath)
+			var rc int
+			for attempt := 0; attempt < 4; attempt++ {
+				rc = leg.Rmdir(nh.relPath)
+				if rc != -fuse.EBUSY && rc != -fuse.ENOTEMPTY && rc != -fuse.EACCES {
+					break
+				}
+				if attempt < 3 {
+					time.Sleep(50 * time.Millisecond)
+				}
+			}
+			if rc == 0 || rc == -fuse.ENOENT {
+				leg.meta.InvalidateTree(nh.relPath)
+				leg.meta.PutNotFound(nh.relPath)
+			}
 		} else {
 			leg.closeHandlesForPath(nh.relPath, true)
 			leg.stageCommits.Wait(nh.relPath)
-			_ = leg.Unlink(nh.relPath)
+			var rc int
+			for attempt := 0; attempt < 4; attempt++ {
+				rc = leg.Unlink(nh.relPath)
+				if rc != -fuse.EBUSY && rc != -fuse.EACCES {
+					break
+				}
+				if attempt < 3 {
+					time.Sleep(50 * time.Millisecond)
+				}
+			}
+			if rc == 0 || rc == -fuse.ENOENT {
+				leg.meta.Invalidate(nh.relPath)
+				leg.meta.PutNotFound(nh.relPath)
+			}
 		}
 		return
 	}

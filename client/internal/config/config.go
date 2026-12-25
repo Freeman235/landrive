@@ -83,6 +83,7 @@ type DriveConfig struct {
 	Domain              string          `yaml:"domain,omitempty" json:"domain,omitempty"`
 	SMBShares           []SMBShareMount `yaml:"smb_shares,omitempty" json:"smb_shares,omitempty"`
 	SingleShareRoot     bool            `yaml:"single_share_root,omitempty" json:"single_share_root,omitempty"`
+	UseNativeUNC        bool            `yaml:"use_native_unc,omitempty" json:"use_native_unc"`
 
 	// SFTP specific
 	PrivateKeyPath      string          `yaml:"private_key_path,omitempty" json:"private_key_path,omitempty"`

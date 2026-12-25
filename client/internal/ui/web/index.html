@@ -811,7 +811,7 @@
             <div class="proto-badge proto-landrive" style="width:56px;height:56px;border-radius:14px;font-size:15px;">LD</div>
             <div>
               <h2 style="font-size:18px;margin-bottom:2px;">LanDrive 多协议安全网络磁盘客户端</h2>
-              <div id="aboutVersionLine" style="color:#6b7280;font-size:13px;">版本 v2.2.2 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
+              <div id="aboutVersionLine" style="color:#6b7280;font-size:13px;">版本 v2.2.3 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
             </div>
           </div>
           <div style="font-size:13px;line-height:1.85;color:#374151;">
@@ -996,6 +996,10 @@
           <label class="check-line" style="margin-top:8px;">
             <input type="checkbox" id="fSmbSingleRoot" /> 仅勾选 1 条映射时直接作为该盘根目录（勾选多条时自动按映射文件夹名合并为一级目录）
           </label>
+          <label class="check-line" style="margin-top:8px;">
+            <input type="checkbox" id="fSmbUseNativeUNC" /> 启用局域网原生 UNC 直通（高速内网 445 端口可选）
+          </label>
+          <div style="font-size:11.5px;color:#6b7280;margin-top:3px;padding-left:20px;">默认使用 WinFsp Native + go-smb2（推荐：兼容跨公网/代理/多账号/非445端口，并支持本地缓存与异步上传）。仅当本机与 NAS 同处 2.5G/万兆局域网且使用标准 445 端口时可按需开启；若遇多账号凭据冲突 (1219) 将自动回退 go-smb2。</div>
         </div>
 
         <!-- WebDAV extra -->
@@ -1419,6 +1423,7 @@ async function openDriveModal(editId) {
   document.getElementById('fSmbPort').value = existing && existing.port ? existing.port : 445;
   document.getElementById('fSmbDomain').value = existing ? (existing.domain || '') : '';
   document.getElementById('fSmbSingleRoot').checked = existing ? !!existing.single_share_root : false;
+  document.getElementById('fSmbUseNativeUNC').checked = existing ? !!existing.use_native_unc : false;
 
   document.getElementById('fSftpHost').value = existing ? (existing.host || '') : '';
   document.getElementById('fSftpPort').value = existing && existing.port ? existing.port : 22;
@@ -1680,6 +1685,7 @@ async function saveDrive(connectNow) {
     drv.port = Number(document.getElementById('fSmbPort').value || 445);
     drv.domain = document.getElementById('fSmbDomain').value.trim();
     drv.single_share_root = document.getElementById('fSmbSingleRoot').checked;
+    drv.use_native_unc = document.getElementById('fSmbUseNativeUNC').checked;
     drv.smb_shares = state.modalSMBShares.filter(s => s.checked).map(s => {
       const sp = cleanSubPathInput(s.sub_path);
       return {
@@ -2168,7 +2174,7 @@ function renderUpdateSection() {
 
   const srcTitle = isOffline ? '离线目录最新' : 'GitHub 最新';
   const lines = [];
-  lines.push(`<div><strong>当前版本：</strong>v${esc(u.current_version || '2.2.2')} &nbsp;|&nbsp; <strong>${srcTitle}：</strong>${u.latest_version ? 'v' + esc(u.latest_version) : '-'} &nbsp;|&nbsp; <strong>上次检查：</strong>${esc(u.last_checked_at || '尚未检查')}</div>`);
+  lines.push(`<div><strong>当前版本：</strong>v${esc(u.current_version || '2.2.3')} &nbsp;|&nbsp; <strong>${srcTitle}：</strong>${u.latest_version ? 'v' + esc(u.latest_version) : '-'} &nbsp;|&nbsp; <strong>上次检查：</strong>${esc(u.last_checked_at || '尚未检查')}</div>`);
   if (isOffline && u.offline_source_path) {
     lines.push(`<div style="color:#4b5563;"><strong>离线源文件：</strong>${esc(u.offline_source_path)}</div>`);
   }

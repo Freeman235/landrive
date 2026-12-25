@@ -3,7 +3,7 @@
 
 #define MyAppName "LanDrive Client"
 #ifndef MyAppVersion
-#define MyAppVersion "2.2.2"
+#define MyAppVersion "2.2.3"
 #endif
 #define MyAppPublisher "LanDrive Project"
 #define MyAppExeName "landrive-client.exe"

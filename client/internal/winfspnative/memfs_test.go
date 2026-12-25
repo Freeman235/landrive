@@ -4,6 +4,7 @@ package winfspnative
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path"
 	"path/filepath"
@@ -363,10 +364,11 @@ func TestLiveWinFspMemFSMount(t *testing.T) {
 	}
 
 	h, err := NewHost(newMemFS(), HostOptions{
-		VolumeName:        "LDLiveTest",
-		FileSystemName:    "NTFS",
-		FileInfoTimeoutMs: 1000,
-		ThreadCount:       4,
+		VolumeName:          "LDLiveTest",
+		FileSystemName:      "NTFS",
+		FileInfoTimeoutMs:   1000,
+		ThreadCount:         4,
+		SupportsPosixDelete: true,
 	})
 	if err != nil {
 		t.Fatalf("NewHost failed: %v", err)
@@ -477,5 +479,23 @@ func TestLiveWinFspMemFSMount(t *testing.T) {
 	}
 	if err := os.Remove(subDir); err != nil {
 		t.Fatalf("os.Remove(%s) failed: %v", subDir, err)
+	}
+
+	// Regression test for transient STATUS_DELETE_PENDING (ERROR_ACCESS_DENIED) right after recursive delete.
+	for i := 0; i < 20; i++ {
+		loopDir := filepath.Join(root, fmt.Sprintf("del_loop_%d", i))
+		if err := os.Mkdir(loopDir, 0755); err != nil {
+			t.Fatalf("iter %d os.Mkdir failed: %v", i, err)
+		}
+		loopFile := filepath.Join(loopDir, "payload.bin")
+		if err := os.WriteFile(loopFile, []byte("delete-race-check"), 0644); err != nil {
+			t.Fatalf("iter %d os.WriteFile failed: %v", i, err)
+		}
+		if err := os.RemoveAll(loopDir); err != nil {
+			t.Fatalf("iter %d os.RemoveAll failed: %v", i, err)
+		}
+		if _, err := os.Stat(loopDir); !os.IsNotExist(err) {
+			t.Fatalf("iter %d expected os.IsNotExist immediately after RemoveAll, got: %v (isPermission=%v)", i, err, os.IsPermission(err))
+		}
 	}
 }

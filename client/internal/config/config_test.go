@@ -3,6 +3,7 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -150,5 +151,56 @@ func TestMachineDPAPIAndLegacyMigrationPayload(t *testing.T) {
 	}
 	if got := drives[0].GetPassword(); got != "s3cr3t-pass" {
 		t.Fatalf("expected decrypted machine password 's3cr3t-pass', got %q", got)
+	}
+}
+
+func TestUseNativeUNCDefaultAndRoundTrip(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "legacy_smb.yaml")
+	legacyYAML := `version: 6
+drives:
+  - id: smb-legacy-1
+    name: LegacyNAS
+    protocol: smb
+    drive_letter: "Y:"
+    host: 192.168.5.173
+    port: 445
+    username: alice
+`
+	if err := os.WriteFile(cfgPath, []byte(legacyYAML), 0600); err != nil {
+		t.Fatalf("write legacy yaml: %v", err)
+	}
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load legacy yaml: %v", err)
+	}
+	drives := cfg.ListDrives()
+	if len(drives) != 1 || drives[0].UseNativeUNC {
+		t.Fatalf("expected legacy UseNativeUNC default false, got %+v", drives)
+	}
+
+	updated := drives[0]
+	updated.UseNativeUNC = true
+	if _, err := cfg.UpsertDrive(updated, "", false, "", false); err != nil {
+		t.Fatalf("UpsertDrive UseNativeUNC=true failed: %v", err)
+	}
+	reloaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("reload after true: %v", err)
+	}
+	if !reloaded.ListDrives()[0].UseNativeUNC {
+		t.Fatal("expected UseNativeUNC=true after reload")
+	}
+
+	updated = reloaded.ListDrives()[0]
+	updated.UseNativeUNC = false
+	if _, err := reloaded.UpsertDrive(updated, "", false, "", false); err != nil {
+		t.Fatalf("UpsertDrive UseNativeUNC=false failed: %v", err)
+	}
+	reloaded2, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("reload after false: %v", err)
+	}
+	if reloaded2.ListDrives()[0].UseNativeUNC {
+		t.Fatal("expected UseNativeUNC=false after reload")
 	}
 }
