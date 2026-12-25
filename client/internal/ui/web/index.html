@@ -811,7 +811,7 @@
             <div class="proto-badge proto-landrive" style="width:56px;height:56px;border-radius:14px;font-size:15px;">LD</div>
             <div>
               <h2 style="font-size:18px;margin-bottom:2px;">LanDrive 多协议安全网络磁盘客户端</h2>
-              <div id="aboutVersionLine" style="color:#6b7280;font-size:13px;">版本 v2.2.1 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
+              <div id="aboutVersionLine" style="color:#6b7280;font-size:13px;">版本 v2.2.2 · 兼容 Windows 7 SP1 / Windows 10 / Windows 11</div>
             </div>
           </div>
           <div style="font-size:13px;line-height:1.85;color:#374151;">
@@ -2168,7 +2168,7 @@ function renderUpdateSection() {
 
   const srcTitle = isOffline ? '离线目录最新' : 'GitHub 最新';
   const lines = [];
-  lines.push(`<div><strong>当前版本：</strong>v${esc(u.current_version || '2.2.1')} &nbsp;|&nbsp; <strong>${srcTitle}：</strong>${u.latest_version ? 'v' + esc(u.latest_version) : '-'} &nbsp;|&nbsp; <strong>上次检查：</strong>${esc(u.last_checked_at || '尚未检查')}</div>`);
+  lines.push(`<div><strong>当前版本：</strong>v${esc(u.current_version || '2.2.2')} &nbsp;|&nbsp; <strong>${srcTitle}：</strong>${u.latest_version ? 'v' + esc(u.latest_version) : '-'} &nbsp;|&nbsp; <strong>上次检查：</strong>${esc(u.last_checked_at || '尚未检查')}</div>`);
   if (isOffline && u.offline_source_path) {
     lines.push(`<div style="color:#4b5563;"><strong>离线源文件：</strong>${esc(u.offline_source_path)}</div>`);
   }

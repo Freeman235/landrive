@@ -154,6 +154,7 @@ func (vp *VolumeParams) SetPostCleanupWhenModifiedOnly(v bool) { vp.SetFlag(vpPo
 func (vp *VolumeParams) SetPassQueryDirectoryPattern(v bool)   { vp.SetFlag(vpPassQueryDirectoryPattern, v) }
 func (vp *VolumeParams) SetPassQueryDirectoryFileName(v bool)  { vp.SetFlag(vpPassQueryDirectoryFileName, v) }
 func (vp *VolumeParams) SetFlushAndPurgeOnCleanup(v bool)      { vp.SetFlag(vpFlushAndPurgeOnCleanup, v) }
+func (vp *VolumeParams) SetUmFileContextIsUserContext2(v bool) { vp.SetFlag(vpUmFileContextIsUserContext2, v) }
 func (vp *VolumeParams) SetSupportsPosixUnlinkRename(v bool)   { vp.SetFlag(vpSupportsPosixUnlinkRename, v) }
 func (vp *VolumeParams) SetPostDispositionWhenNecessary(v bool) {
 	vp.SetFlag(vpPostDispositionWhenNecessary, v)

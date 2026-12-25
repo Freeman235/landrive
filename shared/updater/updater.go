@@ -520,37 +520,110 @@ func (m *Manager) CheckNow(ctx context.Context) (Status, error) {
 	return m.checkOnline(ctx)
 }
 
+func extractReleaseTagVersion(tag string) string {
+	s := strings.TrimSpace(tag)
+	low := strings.ToLower(s)
+	for _, prefix := range []string{"client-v", "client-", "server-v", "server-"} {
+		if strings.HasPrefix(low, prefix) {
+			s = s[len(prefix):]
+			break
+		}
+	}
+	return normalizeSemVer(s)
+}
+
+func (m *Manager) fetchComponentRelease(ctx context.Context) (*ghRelease, error) {
+	listURL := fmt.Sprintf("%s/repos/%s/releases?per_page=15", m.apiBaseURL, DefaultRepo)
+	req, err := m.newRequest(ctx, http.MethodGet, listURL, "application/vnd.github+json")
+	if err == nil {
+		resp, doErr := m.metaClient.Do(req)
+		if doErr != nil {
+			return nil, fmt.Errorf("连接 GitHub 失败: %w", doErr)
+		}
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			resp.Body.Close()
+			return nil, fmt.Errorf("GitHub API 拒绝访问 (HTTP %d)，请稍后重试", resp.StatusCode)
+		}
+		if resp.StatusCode == http.StatusOK {
+			var rels []ghRelease
+			decErr := json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(&rels)
+			resp.Body.Close()
+			if decErr == nil && len(rels) > 0 {
+				var best *ghRelease
+				var bestVer string
+				for i := range rels {
+					r := &rels[i]
+					if r.Draft || r.Prerelease {
+						continue
+					}
+					ver := extractReleaseTagVersion(r.TagName)
+					if ver == "" || !isValidSemVerTag(ver) {
+						continue
+					}
+					hasAsset := false
+					for j := range r.Assets {
+						if strings.EqualFold(r.Assets[j].Name, m.assetName) {
+							hasAsset = true
+							break
+						}
+					}
+					if !hasAsset {
+						continue
+					}
+					if best == nil || CompareVersions(ver, bestVer) > 0 {
+						best = r
+						bestVer = ver
+					}
+				}
+				if best != nil {
+					return best, nil
+				}
+			}
+		} else {
+			resp.Body.Close()
+		}
+	}
+
+	// Fallback to /releases/latest (also supports single-release mock servers).
+	apiURL := fmt.Sprintf("%s/repos/%s/releases/latest", m.apiBaseURL, DefaultRepo)
+	req2, err := m.newRequest(ctx, http.MethodGet, apiURL, "application/vnd.github+json")
+	if err != nil {
+		return nil, err
+	}
+	resp2, err := m.metaClient.Do(req2)
+	if err != nil {
+		return nil, fmt.Errorf("连接 GitHub 失败: %w", err)
+	}
+	defer resp2.Body.Close()
+
+	if resp2.StatusCode == http.StatusNotFound {
+		return nil, errors.New("未找到已发布的 Release")
+	}
+	if resp2.StatusCode == http.StatusUnauthorized || resp2.StatusCode == http.StatusForbidden {
+		return nil, fmt.Errorf("GitHub API 拒绝访问 (HTTP %d)，请稍后重试", resp2.StatusCode)
+	}
+	if resp2.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GitHub API 返回异常状态 HTTP %d", resp2.StatusCode)
+	}
+
+	var rel ghRelease
+	if err := json.NewDecoder(io.LimitReader(resp2.Body, 2*1024*1024)).Decode(&rel); err != nil {
+		return nil, fmt.Errorf("解析 GitHub Release JSON 失败: %w", err)
+	}
+	return &rel, nil
+}
+
 func (m *Manager) checkOnline(ctx context.Context) (Status, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	apiURL := fmt.Sprintf("%s/repos/%s/releases/latest", m.apiBaseURL, DefaultRepo)
-	req, err := m.newRequest(ctx, http.MethodGet, apiURL, "application/vnd.github+json")
+	relPtr, err := m.fetchComponentRelease(ctx)
 	if err != nil {
 		return m.recordCheckError(err)
 	}
-	resp, err := m.metaClient.Do(req)
-	if err != nil {
-		return m.recordCheckError(fmt.Errorf("连接 GitHub 失败: %w", err))
-	}
-	defer resp.Body.Close()
+	rel := *relPtr
 
-	if resp.StatusCode == http.StatusNotFound {
-		return m.recordCheckError(errors.New("未找到已发布的 Release"))
-	}
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return m.recordCheckError(fmt.Errorf("GitHub API 拒绝访问 (HTTP %d)，请稍后重试", resp.StatusCode))
-	}
-	if resp.StatusCode != http.StatusOK {
-		return m.recordCheckError(fmt.Errorf("GitHub API 返回异常状态 HTTP %d", resp.StatusCode))
-	}
-
-	var rel ghRelease
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2*1024*1024)).Decode(&rel); err != nil {
-		return m.recordCheckError(fmt.Errorf("解析 GitHub Release JSON 失败: %w", err))
-	}
-
-	latestVer := normalizeSemVer(rel.TagName)
+	latestVer := extractReleaseTagVersion(rel.TagName)
 	if latestVer == "" || !isValidSemVerTag(latestVer) {
 		return m.recordCheckError(errors.New("GitHub Release 缺少有效版本号标签"))
 	}
@@ -888,8 +961,16 @@ func extractFilenameVersion(lowName, lowStem, lowExt string) string {
 }
 
 func detectFlatVersion(dir, exePath string) (string, string) {
-	// Priority 1: VERSION or version.txt
-	for _, vf := range []string{"VERSION", "version.txt"} {
+	// Priority 1: Component-specific version file (CLIENT_VERSION / SERVER_VERSION), then VERSION / version.txt
+	baseLow := strings.ToLower(filepath.Base(exePath))
+	candidates := make([]string, 0, 3)
+	if strings.Contains(baseLow, "client") {
+		candidates = append(candidates, "CLIENT_VERSION")
+	} else if strings.Contains(baseLow, "server") {
+		candidates = append(candidates, "SERVER_VERSION")
+	}
+	candidates = append(candidates, "VERSION", "version.txt")
+	for _, vf := range candidates {
 		if raw := readCaseInsensitiveFile(dir, vf, 4096); raw != "" {
 			for _, line := range strings.Split(raw, "\n") {
 				line = strings.TrimSpace(strings.TrimPrefix(line, "\xef\xbb\xbf"))

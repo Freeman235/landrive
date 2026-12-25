@@ -106,11 +106,7 @@ func (m *memFS) Open(fileName string, createOptions, grantedAccess uint32, openI
 		return nil, StatusObjectNameNotFound
 	}
 	openInfo.FileInfo = m.toFileInfo(node)
-	if node.name == `\` {
-		openInfo.SetNormalizedName(`\`)
-	} else {
-		openInfo.SetNormalizedName(`\` + node.name)
-	}
+	openInfo.SetNormalizedName(fileName)
 	return key, StatusSuccess
 }
 
@@ -416,5 +412,70 @@ func TestLiveWinFspMemFSMount(t *testing.T) {
 	}
 	if err := os.Remove(testFile); err != nil {
 		t.Fatalf("os.Remove failed: %v", err)
+	}
+
+	// Regression test for Error 6 (ERROR_INVALID_HANDLE) when two handles open the same directory
+	// and the second handle closes while the first handle remains open.
+	assertDualOpen := func(dirPath string) {
+		h1, err := os.Open(dirPath)
+		if err != nil {
+			t.Fatalf("dual-open h1 os.Open(%s) failed: %v", dirPath, err)
+		}
+		defer h1.Close()
+
+		h2, err := os.Open(dirPath)
+		if err != nil {
+			t.Fatalf("dual-open h2 os.Open(%s) failed: %v", dirPath, err)
+		}
+		if _, err := h2.Stat(); err != nil {
+			_ = h2.Close()
+			t.Fatalf("dual-open h2.Stat(%s) failed: %v", dirPath, err)
+		}
+		if _, err := h2.Readdir(-1); err != nil {
+			_ = h2.Close()
+			t.Fatalf("dual-open h2.Readdir(%s) failed: %v", dirPath, err)
+		}
+		if err := h2.Close(); err != nil {
+			t.Fatalf("dual-open h2.Close(%s) failed: %v", dirPath, err)
+		}
+
+		// h1 is still open; Stat, ReadDir, and opening a 3rd handle MUST all succeed (never Error 6).
+		if _, err := h1.Stat(); err != nil {
+			t.Fatalf("dual-open h1.Stat(%s) after h2 close failed: %v", dirPath, err)
+		}
+		if _, err := os.ReadDir(dirPath); err != nil {
+			t.Fatalf("dual-open os.ReadDir(%s) after h2 close failed: %v", dirPath, err)
+		}
+		h3, err := os.Open(dirPath)
+		if err != nil {
+			t.Fatalf("dual-open h3 os.Open(%s) failed: %v", dirPath, err)
+		}
+		if _, err := h3.Stat(); err != nil {
+			_ = h3.Close()
+			t.Fatalf("dual-open h3.Stat(%s) failed: %v", dirPath, err)
+		}
+		if _, err := h3.Readdir(-1); err != nil {
+			_ = h3.Close()
+			t.Fatalf("dual-open h3.Readdir(%s) failed: %v", dirPath, err)
+		}
+		_ = h3.Close()
+	}
+
+	assertDualOpen(root)
+
+	subDir := filepath.Join(root, "sub")
+	if err := os.Mkdir(subDir, 0755); err != nil {
+		t.Fatalf("os.Mkdir(%s) failed: %v", subDir, err)
+	}
+	subFile := filepath.Join(subDir, "demo.txt")
+	if err := os.WriteFile(subFile, []byte("ok"), 0644); err != nil {
+		t.Fatalf("os.WriteFile(%s) failed: %v", subFile, err)
+	}
+	assertDualOpen(subDir)
+	if err := os.Remove(subFile); err != nil {
+		t.Fatalf("os.Remove(%s) failed: %v", subFile, err)
+	}
+	if err := os.Remove(subDir); err != nil {
+		t.Fatalf("os.Remove(%s) failed: %v", subDir, err)
 	}
 }

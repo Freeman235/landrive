@@ -183,6 +183,10 @@ func (h *Host) buildVolumeParams() VolumeParams {
 	vp.SetPassQueryDirectoryFileName(true)
 	vp.SetPostCleanupWhenModifiedOnly(true)
 	vp.SetFlushAndPurgeOnCleanup(true)
+	// Per-handle FileContext semantics (matches WinFsp passthrough.c): without this, WinFsp shares
+	// a single FileNode context across concurrent opens, so closing one handle deletes the ctxMap
+	// entry for all other still-open handles and causes permanent ERROR_INVALID_HANDLE (code 6).
+	vp.SetUmFileContextIsUserContext2(true)
 	vp.SetSupportsPosixUnlinkRename(h.opts.SupportsPosixDelete)
 	vp.SetFileSystemName(h.opts.FileSystemName)
 	if strings.TrimSpace(h.opts.VolumePrefix) != "" {

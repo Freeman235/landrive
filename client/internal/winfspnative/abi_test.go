@@ -116,6 +116,16 @@ func TestWinFspNativeABISizesAndOffsets(t *testing.T) {
 	if off := unsafe.Offsetof(fsh.UserContext); off != 8 {
 		t.Fatalf("offsetof(fileSystemHeader.UserContext) = %d, want 8", off)
 	}
+
+	// Ensure per-handle FileContext semantics are enabled to prevent Error 6 on concurrent opens.
+	h, err := NewHost(newMemFS(), HostOptions{VolumeName: "Test"})
+	if err != nil {
+		t.Fatalf("NewHost failed: %v", err)
+	}
+	builtVP := h.buildVolumeParams()
+	if (builtVP.Flags & vpUmFileContextIsUserContext2) == 0 {
+		t.Fatal("buildVolumeParams must set vpUmFileContextIsUserContext2")
+	}
 }
 
 func TestSecurityDescriptorsAndVolumeHelpers(t *testing.T) {

@@ -346,3 +346,83 @@ func TestOfflineVersionedFilenameAndMissingSumsRejected(t *testing.T) {
 		t.Fatalf("unexpected status: %+v", st)
 	}
 }
+
+func TestOnlineIndependentComponentReleases(t *testing.T) {
+	clientPayload := []byte("client-setup-v2.2.2")
+	clientSum := sha256.Sum256(clientPayload)
+	clientHex := hex.EncodeToString(clientSum[:])
+
+	serverPayload := []byte("server-setup-v2.2.1")
+	serverSum := sha256.Sum256(serverPayload)
+	serverHex := hex.EncodeToString(serverSum[:])
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/Freeman235/landrive/releases":
+			rels := []ghRelease{
+				{
+					TagName: "client-v2.2.2",
+					Name:    "LanDrive Client v2.2.2",
+					Assets: []ghAsset{
+						{Name: "LanDrive-Client-Setup.exe", Size: int64(len(clientPayload)), BrowserDownloadURL: srv.URL + "/dl/client-222.exe"},
+						{Name: "SHA256SUMS.txt", BrowserDownloadURL: srv.URL + "/dl/client-222-sums.txt"},
+					},
+				},
+				{
+					TagName: "v2.2.1",
+					Name:    "LanDrive v2.2.1",
+					Assets: []ghAsset{
+						{Name: "LanDrive-Client-Setup.exe", Size: 100, BrowserDownloadURL: srv.URL + "/dl/client-221.exe"},
+						{Name: "LanDrive-Server-Setup.exe", Size: int64(len(serverPayload)), BrowserDownloadURL: srv.URL + "/dl/server-221.exe"},
+						{Name: "SHA256SUMS.txt", BrowserDownloadURL: srv.URL + "/dl/v221-sums.txt"},
+					},
+				},
+			}
+			_ = json.NewEncoder(w).Encode(rels)
+		case "/dl/client-222-sums.txt":
+			_, _ = fmt.Fprintf(w, "%s  LanDrive-Client-Setup.exe\n", clientHex)
+		case "/dl/v221-sums.txt":
+			_, _ = fmt.Fprintf(w, "%s  LanDrive-Server-Setup.exe\n", serverHex)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	clientMgr := NewManager(Options{
+		CurrentVersion: "2.2.1",
+		AssetName:      "LanDrive-Client-Setup.exe",
+		DownloadDir:    t.TempDir(),
+		Mode:           ModeCheck,
+		APIBaseURL:     srv.URL,
+		HTTPClient:     srv.Client(),
+	})
+	defer clientMgr.Stop()
+
+	cst, err := clientMgr.CheckNow(context.Background())
+	if err != nil {
+		t.Fatalf("client CheckNow failed: %v", err)
+	}
+	if !cst.HasUpdate || cst.LatestVersion != "2.2.2" || cst.ExpectedSHA256 != clientHex {
+		t.Fatalf("expected client to discover client-v2.2.2, got: %+v", cst)
+	}
+
+	serverMgr := NewManager(Options{
+		CurrentVersion: "2.2.1",
+		AssetName:      "LanDrive-Server-Setup.exe",
+		DownloadDir:    t.TempDir(),
+		Mode:           ModeCheck,
+		APIBaseURL:     srv.URL,
+		HTTPClient:     srv.Client(),
+	})
+	defer serverMgr.Stop()
+
+	sst, err := serverMgr.CheckNow(context.Background())
+	if err != nil {
+		t.Fatalf("server CheckNow failed: %v", err)
+	}
+	if sst.HasUpdate || sst.LatestVersion != "2.2.1" || sst.State != StateUpToDate {
+		t.Fatalf("expected server to skip client-v2.2.2 and stay up_to_date at 2.2.1, got: %+v", sst)
+	}
+}
