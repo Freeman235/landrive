@@ -3,7 +3,7 @@
 
 #define MyAppName "LanDrive Server"
 #ifndef MyAppVersion
-#define MyAppVersion "2.2.0"
+#define MyAppVersion "2.2.1"
 #endif
 #define MyAppPublisher "LanDrive Project"
 #define MyAppExeName "landrive-server.exe"
@@ -22,6 +22,8 @@ ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 PrivilegesRequired=admin
 DisablePrecompiledFileVerifications=setupldr setupcustomstyle
+CloseApplications=yes
+CloseApplicationsFilter=*.exe
 SetupIconFile=landrive-server.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2
@@ -118,10 +120,55 @@ begin
   SaveStringToFile(CfgPath, Content, False);
 end;
 
-procedure SetupServicesAndFirewall(UseBundledPG: Boolean);
+procedure LogUpgrade(Msg: String);
+var
+  DataRoot, LogFile, Line: String;
+begin
+  DataRoot := ExpandConstant('{commonappdata}\LanDrive Server');
+  ForceDirectories(DataRoot);
+  LogFile := DataRoot + '\upgrade.log';
+  Line := '[' + GetDateTimeString('yyyy-mm-dd hh:nn:ss', '-', ':') + '] ' + Msg + Chr(13) + Chr(10);
+  SaveStringToFile(LogFile, Line, True);
+end;
+
+function ServiceExists(SvcName: String): Boolean;
 var
   ResultCode: Integer;
+begin
+  Result := Exec(ExpandConstant('{sys}\sc.exe'), 'query "' + SvcName + '"', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+end;
+
+function WaitForServiceState(SvcName, TargetState: String; MaxWaitMs: Integer): Boolean;
+var
+  Elapsed, ResultCode: Integer;
+  CmdArgs: String;
+begin
+  Result := False;
+  Elapsed := 0;
+  CmdArgs := '/C "' + ExpandConstant('{sys}\sc.exe') + ' query "' + SvcName + '" | findstr /I /C:"' + TargetState + '" >nul 2>&1"';
+  while Elapsed <= MaxWaitMs do
+  begin
+    if (TargetState = 'STOPPED') and (not ServiceExists(SvcName)) then
+    begin
+      Result := True;
+      Exit;
+    end;
+    if Exec(ExpandConstant('{cmd}'), CmdArgs, '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+    begin
+      Result := True;
+      Exit;
+    end;
+    Sleep(500);
+    Elapsed := Elapsed + 500;
+  end;
+end;
+
+procedure SetupServicesAndFirewall(UseBundledPG: Boolean);
+var
+  ResultCode, Attempt: Integer;
   AppDir, DataRoot, CfgPath, PgBin, PgData, PwFile, CmdFile, RandomPwd, DbUrl, BatContent, CRLF: String;
+  HasExistingCfg, HasExistingPgData, PgStarted, SrvStarted: Boolean;
+  BinPathArg, DependArg, PgBinPathArg: String;
 begin
   CRLF := Chr(13) + Chr(10);
   AppDir := ExpandConstant('{app}');
@@ -131,17 +178,21 @@ begin
   PgBin := AppDir + '\pgsql\bin';
   PgData := DataRoot + '\pgdata';
 
-  Exec(ExpandConstant('{sys}\net.exe'), 'stop LanDrive-Server', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\sc.exe'), 'delete LanDrive-Server', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+  HasExistingCfg := FileExists(CfgPath);
+  HasExistingPgData := FileExists(PgData + '\PG_VERSION');
+
+  if WizardSilent() and HasExistingCfg and (not HasExistingPgData) then
+  begin
+    LogUpgrade('Silent upgrade detected existing config.yaml without bundled pgdata; preserving external PostgreSQL mode.');
+    UseBundledPG := False;
+  end;
+
+  LogUpgrade('SetupServicesAndFirewall start (UseBundledPG=' + IntToStr(Ord(UseBundledPG)) + ', HasCfg=' + IntToStr(Ord(HasExistingCfg)) + ', HasPgData=' + IntToStr(Ord(HasExistingPgData)) + ')');
 
   if UseBundledPG then
   begin
-    Exec(ExpandConstant('{sys}\net.exe'), 'stop LanDrive-PG', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
-    Exec(ExpandConstant('{sys}\sc.exe'), 'delete LanDrive-PG', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
-    Sleep(500);
-
     RandomPwd := '';
-    if not FileExists(PgData + '\PG_VERSION') then
+    if not HasExistingPgData then
     begin
       RandomPwd := GenerateRandomPassword(24);
       PwFile := ExpandConstant('{tmp}\ld_pg_pw.txt');
@@ -150,23 +201,54 @@ begin
         '-D "' + PgData + '" -U postgres -E UTF8 --locale=C -A scram-sha-256 --pwfile="' + PwFile + '"',
         PgBin, SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
       DeleteFile(PwFile);
+      LogUpgrade('initdb exit code=' + IntToStr(ResultCode));
 
       if not FileExists(PgData + '\PG_VERSION') then
       begin
-        MsgBox('PostgreSQL 16 数据目录初始化失败 (initdb 退出码: ' + IntToStr(ResultCode) + ')，请检查杀毒软件是否拦截或磁盘空间是否充足。', mbError, MB_OK);
+        LogUpgrade('ERROR: initdb failed, PG_VERSION missing.');
+        if not WizardSilent() then
+          MsgBox('PostgreSQL 16 数据目录初始化失败 (initdb 退出码: ' + IntToStr(ResultCode) + ')，请检查杀毒软件是否拦截或磁盘空间是否充足。', mbError, MB_OK);
         Exit;
       end;
 
       SaveStringToFile(PgData + '\postgresql.conf',
         CRLF + 'listen_addresses = ''127.0.0.1''' + CRLF + 'port = 5432' + CRLF, True);
-      DbUrl := 'postgres://postgres:' + RandomPwd + '@127.0.0.1:5432/landrive?sslmode=disable';
-      WriteServerConfig(CfgPath, DbUrl);
+      if not HasExistingCfg then
+      begin
+        DbUrl := 'postgres://postgres:' + RandomPwd + '@127.0.0.1:5432/landrive?sslmode=disable';
+        WriteServerConfig(CfgPath, DbUrl);
+        HasExistingCfg := True;
+      end;
     end;
 
-    Exec(PgBin + '\pg_ctl.exe', 'register -N "LanDrive-PG" -D "' + PgData + '" -S auto', PgBin, SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+    { Update LanDrive-PG in place with sc config to avoid ERROR_SERVICE_MARKED_FOR_DELETE (1072) during upgrades }
+    if ServiceExists('LanDrive-PG') then
+    begin
+      PgBinPathArg := 'binPath= "\"' + PgBin + '\pg_ctl.exe\" runservice -N \"LanDrive-PG\" -D \"' + PgData + '\" -w"';
+      Exec(ExpandConstant('{sys}\sc.exe'), 'config LanDrive-PG ' + PgBinPathArg + ' start= auto', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+      LogUpgrade('sc config LanDrive-PG exit code=' + IntToStr(ResultCode));
+    end
+    else
+    begin
+      Exec(PgBin + '\pg_ctl.exe', 'register -N "LanDrive-PG" -D "' + PgData + '" -S auto', PgBin, SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+      LogUpgrade('pg_ctl register LanDrive-PG exit code=' + IntToStr(ResultCode));
+    end;
+
     Exec(ExpandConstant('{sys}\sc.exe'), 'failure LanDrive-PG reset= 86400 actions= restart/5000/restart/10000/restart/30000', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
-    Exec(ExpandConstant('{sys}\net.exe'), 'start LanDrive-PG', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
-    Sleep(2000);
+
+    PgStarted := False;
+    for Attempt := 1 to 3 do
+    begin
+      Exec(ExpandConstant('{sys}\net.exe'), 'start LanDrive-PG', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+      LogUpgrade('net start LanDrive-PG attempt ' + IntToStr(Attempt) + ' exit code=' + IntToStr(ResultCode));
+      if WaitForServiceState('LanDrive-PG', 'RUNNING', 15000) then
+      begin
+        PgStarted := True;
+        Break;
+      end;
+      Sleep(1500);
+    end;
+    LogUpgrade('LanDrive-PG running=' + IntToStr(Ord(PgStarted)));
 
     if RandomPwd <> '' then
     begin
@@ -178,35 +260,83 @@ begin
       SaveStringToFile(CmdFile, BatContent, False);
       Exec(ExpandConstant('{cmd}'), '/C "' + CmdFile + '"', PgBin, SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
       DeleteFile(CmdFile);
+      LogUpgrade('createdb exit code=' + IntToStr(ResultCode));
     end;
 
-    Exec(ExpandConstant('{sys}\sc.exe'),
-      'create LanDrive-Server binPath= "\"' + AppDir + '\landrive-server.exe\" -config \"' + CfgPath + '\"" start= auto depend= LanDrive-PG DisplayName= "LanDrive Secure LAN Storage Server"',
-      '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+    DependArg := ' depend= LanDrive-PG';
   end
   else
   begin
-    WriteServerConfig(CfgPath, ExtDBPage.Values[0]);
+    if (not HasExistingCfg) or (not WizardSilent()) then
+    begin
+      WriteServerConfig(CfgPath, ExtDBPage.Values[0]);
+      LogUpgrade('WriteServerConfig external DB mode applied.');
+    end
+    else
+    begin
+      LogUpgrade('Preserving existing external DB config.yaml during silent upgrade.');
+    end;
+    DependArg := ' depend= /';
+  end;
+
+  { Update LanDrive-Server in place with sc config to avoid ERROR_SERVICE_MARKED_FOR_DELETE (1072) during upgrades }
+  BinPathArg := 'binPath= "\"' + AppDir + '\landrive-server.exe\" -config \"' + CfgPath + '\""';
+  if ServiceExists('LanDrive-Server') then
+  begin
     Exec(ExpandConstant('{sys}\sc.exe'),
-      'create LanDrive-Server binPath= "\"' + AppDir + '\landrive-server.exe\" -config \"' + CfgPath + '\"" start= auto DisplayName= "LanDrive Secure LAN Storage Server"',
+      'config LanDrive-Server ' + BinPathArg + ' start= auto' + DependArg + ' DisplayName= "LanDrive Secure LAN Storage Server"',
       '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+    LogUpgrade('sc config LanDrive-Server exit code=' + IntToStr(ResultCode));
+  end
+  else
+  begin
+    Exec(ExpandConstant('{sys}\sc.exe'),
+      'create LanDrive-Server ' + BinPathArg + ' start= auto' + DependArg + ' DisplayName= "LanDrive Secure LAN Storage Server"',
+      '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+    LogUpgrade('sc create LanDrive-Server exit code=' + IntToStr(ResultCode));
   end;
 
   Exec(ExpandConstant('{sys}\sc.exe'), 'failure LanDrive-Server reset= 86400 actions= restart/5000/restart/10000/restart/30000', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\netsh.exe'), 'advfirewall firewall delete rule name="LanDrive TLS File Server"', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\netsh.exe'), 'advfirewall firewall add rule name="LanDrive TLS File Server" dir=in action=allow protocol=TCP localport=9443', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\net.exe'), 'start LanDrive-Server', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+
+  SrvStarted := False;
+  for Attempt := 1 to 3 do
+  begin
+    Exec(ExpandConstant('{sys}\net.exe'), 'start LanDrive-Server', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+    LogUpgrade('net start LanDrive-Server attempt ' + IntToStr(Attempt) + ' exit code=' + IntToStr(ResultCode));
+    if WaitForServiceState('LanDrive-Server', 'RUNNING', 15000) then
+    begin
+      SrvStarted := True;
+      Break;
+    end;
+    Sleep(1500);
+  end;
+  LogUpgrade('LanDrive-Server running=' + IntToStr(Ord(SrvStarted)));
 end;
 
 procedure StopExistingServices();
 var
   ResultCode: Integer;
 begin
+  LogUpgrade('StopExistingServices start.');
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM landrive-server-tray.exe', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+  Sleep(400);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM landrive-server-tray.exe', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+
   Exec(ExpandConstant('{sys}\net.exe'), 'stop LanDrive-Server', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
-  Sleep(600);
+  LogUpgrade('net stop LanDrive-Server exit code=' + IntToStr(ResultCode));
+  if not WaitForServiceState('LanDrive-Server', 'STOPPED', 10000) then
+  begin
+    LogUpgrade('LanDrive-Server did not reach STOPPED in 10s, forcing process kill.');
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM landrive-server.exe', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+    Sleep(800);
+  end;
+
   Exec(ExpandConstant('{sys}\net.exe'), 'stop LanDrive-PG', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
-  Sleep(1000);
+  LogUpgrade('net stop LanDrive-PG exit code=' + IntToStr(ResultCode));
+  WaitForServiceState('LanDrive-PG', 'STOPPED', 10000);
+  LogUpgrade('StopExistingServices finished.');
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

@@ -15,8 +15,6 @@ jobs:
   build-windows:
     name: Build Server (Go 1.22) + Win7 Client (Go 1.20) + Inno Setup 6
     runs-on: windows-latest
-    env:
-      GOTOOLCHAIN: local
 
     steps:
       - name: Checkout repository
@@ -72,6 +70,8 @@ jobs:
 
       - name: Run Unit Tests (Shared Protocol, Notify Debouncer & Server NTFS Path Guard)
         shell: pwsh
+        env:
+          GOTOOLCHAIN: local
         run: |
           Push-Location shared
           & $env:GO120_EXE test -v ./...
@@ -87,12 +87,14 @@ jobs:
           Push-Location client
           $env:CGO_ENABLED = "0"
           & $env:GO120_EXE mod tidy
-          & $env:GO120_EXE test -v ./internal/vfs/... ./internal/config/...
-          if ($LASTEXITCODE -ne 0) { throw "client vfs tests failed on Go 1.20" }
+          & $env:GO120_EXE test -v ./internal/winfspnative/... ./internal/vfs/... ./internal/config/...
+          if ($LASTEXITCODE -ne 0) { throw "client tests failed on Go 1.20" }
           Pop-Location
 
       - name: Build Binaries & Dual Installers (No UPX, Full PE Metadata)
         shell: pwsh
+        env:
+          GOTOOLCHAIN: local
         run: |
           $go122Path = (Get-Command go).Source
           & .\packaging\build.ps1 `
@@ -110,8 +112,8 @@ jobs:
             dist/landrive-server.exe
             dist/landrive-server-tray.exe
             dist/landrive-client.exe
-            dist/SHA256SUMS.txt
             dist/VERSION
+            dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
 
@@ -125,5 +127,5 @@ jobs:
             dist/landrive-server.exe
             dist/landrive-server-tray.exe
             dist/landrive-client.exe
-            dist/SHA256SUMS.txt
             dist/VERSION
+            dist/SHA256SUMS.txt

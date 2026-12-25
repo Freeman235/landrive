@@ -13,7 +13,8 @@ param(
   [string]$ClientGoExe = "go",
   [string]$GoversioninfoExe = "goversioninfo",
   [string]$IsccExe = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
-  [switch]$SkipInstallers
+  [switch]$SkipInstallers,
+  [switch]$ClientOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -22,6 +23,9 @@ $DistDir  = Join-Path $RepoRoot "dist"
 $CacheDir = Join-Path $RepoRoot "build_cache"
 
 $VersionFile = Join-Path $RepoRoot "VERSION"
+if ($ClientOnly -and (Test-Path (Join-Path $RepoRoot "CLIENT_VERSION"))) {
+  $VersionFile = Join-Path $RepoRoot "CLIENT_VERSION"
+}
 if (-not (Test-Path $VersionFile)) { throw "Missing single-source VERSION file: $VersionFile" }
 $AppVersion = (Get-Content $VersionFile -Raw).Trim()
 if ($AppVersion -notmatch '^(\d+)\.(\d+)\.(\d+)$') {
@@ -63,11 +67,15 @@ if ($cliVer -notmatch "go1\.20(\.|\s)") {
 
 Write-Host "=== [3/6] Updating versioninfo.json ($AppVersion) & Generating PE Metadata (.syso) ==="
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-foreach ($cmdDir in @(
+$cmdDirs = @(
   (Join-Path $RepoRoot "server\cmd\landrive-server"),
   (Join-Path $RepoRoot "server\cmd\landrive-server-tray"),
   (Join-Path $RepoRoot "client\cmd\landrive-client")
-)) {
+)
+if ($ClientOnly) {
+  $cmdDirs = @((Join-Path $RepoRoot "client\cmd\landrive-client"))
+}
+foreach ($cmdDir in $cmdDirs) {
   $viPath = Join-Path $cmdDir "versioninfo.json"
   $viObj = Get-Content $viPath -Raw -Encoding UTF8 | ConvertFrom-Json
   $viObj.FixedFileInfo.FileVersion.Major = $VerMajor
@@ -92,14 +100,16 @@ $env:GOOS = "windows"
 $env:GOARCH = "amd64"
 $env:CGO_ENABLED = "0"
 
-Push-Location (Join-Path $RepoRoot "server")
-try {
-  & $ServerGoExe mod tidy
-  & $ServerGoExe build -trimpath -ldflags="-X landrive/shared/updater.CurrentVersion=$AppVersion" -o (Join-Path $DistDir "landrive-server.exe") ./cmd/landrive-server
-  if ($LASTEXITCODE -ne 0) { throw "landrive-server.exe build failed" }
-  & $ServerGoExe build -trimpath -ldflags="-H=windowsgui -X landrive/shared/updater.CurrentVersion=$AppVersion" -o (Join-Path $DistDir "landrive-server-tray.exe") ./cmd/landrive-server-tray
-  if ($LASTEXITCODE -ne 0) { throw "landrive-server-tray.exe build failed" }
-} finally { Pop-Location }
+if (-not $ClientOnly) {
+  Push-Location (Join-Path $RepoRoot "server")
+  try {
+    & $ServerGoExe mod tidy
+    & $ServerGoExe build -trimpath -ldflags="-X landrive/shared/updater.CurrentVersion=$AppVersion" -o (Join-Path $DistDir "landrive-server.exe") ./cmd/landrive-server
+    if ($LASTEXITCODE -ne 0) { throw "landrive-server.exe build failed" }
+    & $ServerGoExe build -trimpath -ldflags="-H=windowsgui -X landrive/shared/updater.CurrentVersion=$AppVersion" -o (Join-Path $DistDir "landrive-server-tray.exe") ./cmd/landrive-server-tray
+    if ($LASTEXITCODE -ne 0) { throw "landrive-server-tray.exe build failed" }
+  } finally { Pop-Location }
+}
 
 Push-Location (Join-Path $RepoRoot "client")
 try {
@@ -132,7 +142,7 @@ if (-not $SkipInstallers) {
   }
 
   $pgDir = Join-Path $CacheDir "pgsql"
-  if (-not (Test-Path (Join-Path $pgDir "bin\postgres.exe"))) {
+  if (-not $ClientOnly -and -not (Test-Path (Join-Path $pgDir "bin\postgres.exe"))) {
     $pgZip = Join-Path $CacheDir "postgresql-16-win64.zip"
     $pgUrl = "https://get.enterprisedb.com/postgresql/postgresql-16.6-1-windows-x64-binaries.zip"
     Write-Host "Downloading portable PostgreSQL 16 x64 binaries from $pgUrl ..."
@@ -148,7 +158,9 @@ if (-not $SkipInstallers) {
 
   Write-Host "=== [6/6] Packaging Installers with Inno Setup 6 (requireAdministrator UAC manifest + UTF-8 BOM) ==="
   $utf8Bom = New-Object System.Text.UTF8Encoding($true)
-  foreach ($issFile in @("server.iss", "client.iss", "server_notice.txt")) {
+  $issFiles = @("server.iss", "client.iss", "server_notice.txt")
+  if ($ClientOnly) { $issFiles = @("client.iss") }
+  foreach ($issFile in $issFiles) {
     $fp = Join-Path $PSScriptRoot $issFile
     $txt = [System.IO.File]::ReadAllText($fp, [System.Text.Encoding]::UTF8)
     [System.IO.File]::WriteAllText($fp, $txt, $utf8Bom)
@@ -187,11 +199,15 @@ if (-not $SkipInstallers) {
   & $IsccExe "/DMyAppVersion=$AppVersion" (Join-Path $PSScriptRoot "client.iss")
   if ($LASTEXITCODE -ne 0) { throw "ISCC client.iss failed" }
 
-  & $IsccExe "/DMyAppVersion=$AppVersion" (Join-Path $PSScriptRoot "server.iss")
-  if ($LASTEXITCODE -ne 0) { throw "ISCC server.iss failed" }
+  if (-not $ClientOnly) {
+    & $IsccExe "/DMyAppVersion=$AppVersion" (Join-Path $PSScriptRoot "server.iss")
+    if ($LASTEXITCODE -ne 0) { throw "ISCC server.iss failed" }
+  }
 
-  # Verify both installers embed requireAdministrator manifest
-  foreach ($setupExe in @("LanDrive-Client-Setup.exe", "LanDrive-Server-Setup.exe")) {
+  # Verify installers embed requireAdministrator manifest
+  $setupList = @("LanDrive-Client-Setup.exe", "LanDrive-Server-Setup.exe")
+  if ($ClientOnly) { $setupList = @("LanDrive-Client-Setup.exe") }
+  foreach ($setupExe in $setupList) {
     $setupBytes = [System.IO.File]::ReadAllBytes((Join-Path $DistDir $setupExe))
     $setupStr = [System.Text.Encoding]::ASCII.GetString($setupBytes)
     if ($setupStr -notmatch 'level="requireAdministrator"') {
@@ -201,8 +217,12 @@ if (-not $SkipInstallers) {
   }
 }
 
-Write-Host "=== Generating SHA-256 Checksums & dist\VERSION ==="
-[System.IO.File]::WriteAllText((Join-Path $DistDir "VERSION"), "$AppVersion`n", $utf8NoBom)
+Write-Host "=== Generating SHA-256 Checksums ==="
+if ($ClientOnly) {
+  [System.IO.File]::WriteAllText((Join-Path $DistDir "CLIENT_VERSION"), "$AppVersion`n", $utf8NoBom)
+} else {
+  [System.IO.File]::WriteAllText((Join-Path $DistDir "VERSION"), "$AppVersion`n", $utf8NoBom)
+}
 $hashLines = Get-ChildItem $DistDir -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | ForEach-Object {
   $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
   "$h  $($_.Name)"

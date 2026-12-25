@@ -5,6 +5,7 @@ package admin
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
@@ -146,20 +147,36 @@ func (s *Server) Start() error {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	var ln net.Listener
+	var listenErr error
+	for attempt := 1; attempt <= 12; attempt++ {
+		ln, listenErr = net.Listen("tcp", s.cfg.AdminListen)
+		if listenErr == nil {
+			break
+		}
+		log.Printf("[WARN] Web Admin bind %s failed (%d/12): %v", s.cfg.AdminListen, attempt, listenErr)
+		time.Sleep(500 * time.Millisecond)
+	}
+	if listenErr != nil {
+		return listenErr
+	}
+
 	if s.upd != nil {
 		s.upd.Start()
 	}
 
+	serveLn := ln
+	if s.cfg.AdminTLS {
+		tlsCfg := s.certBundle.ServerTLSConfig()
+		s.httpSrv.TLSConfig = tlsCfg
+		serveLn = tls.NewListener(ln, tlsCfg)
+		log.Printf("[INFO] LanDrive Web Admin listening on https://%s", s.cfg.AdminListen)
+	} else {
+		log.Printf("[INFO] LanDrive Web Admin listening on http://%s", s.cfg.AdminListen)
+	}
+
 	go func() {
-		var serveErr error
-		if s.cfg.AdminTLS {
-			s.httpSrv.TLSConfig = s.certBundle.ServerTLSConfig()
-			log.Printf("[INFO] LanDrive Web Admin listening on https://%s", s.cfg.AdminListen)
-			serveErr = s.httpSrv.ListenAndServeTLS("", "")
-		} else {
-			log.Printf("[INFO] LanDrive Web Admin listening on http://%s", s.cfg.AdminListen)
-			serveErr = s.httpSrv.ListenAndServe()
-		}
+		serveErr := s.httpSrv.Serve(serveLn)
 		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			log.Printf("[ERROR] Web Admin stopped: %v", serveErr)
 		}
@@ -173,6 +190,7 @@ func (s *Server) Stop(ctx context.Context) {
 	}
 	if s.httpSrv != nil {
 		_ = s.httpSrv.Shutdown(ctx)
+		_ = s.httpSrv.Close()
 	}
 }
 
@@ -570,8 +588,17 @@ func (s *Server) handleUpdateInstall(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
 		return
 	}
+	dataDir := s.cfg.DataDir
+	if !filepath.IsAbs(dataDir) && s.cfg.Path != "" {
+		dataDir = filepath.Join(filepath.Dir(s.cfg.Path), dataDir)
+	}
+	if dataDir == "" {
+		dataDir = os.TempDir()
+	}
+	_ = os.MkdirAll(dataDir, 0755)
+	setupLog := filepath.Join(dataDir, "setup-upgrade.log")
 	const detachedProcess = 0x00000008
-	cmd := exec.Command(p, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")
+	cmd := exec.Command(p, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/FORCECLOSEAPPLICATIONS", "/LOG="+setupLog)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP | detachedProcess,
 		HideWindow:    true,

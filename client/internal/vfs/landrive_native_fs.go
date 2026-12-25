@@ -28,8 +28,11 @@ const (
 	winAttrInvalid   uint32 = 0xFFFFFFFF
 
 	winWriteAccessMask uint32 = 0x500D0116
+	ntStripNonACLMask  uint32 = 0x010C0000 // ACCESS_SYSTEM_SECURITY | WRITE_OWNER | WRITE_DAC
 
-	protocolCapCleanupDelete = protocol.ServerCapCleanupDelete
+	uploadPipelineChunkBytes = int(protocol.MaxChunkSize) // 1 MB aligned with server MaxChunkSize
+	uploadPipelineWorkers    = 4
+	readPrefetchBytes        = 1024 * 1024 // 1 MB async sequential lookahead
 )
 
 var (
@@ -59,6 +62,9 @@ type nativeHandle struct {
 	verMu  sync.RWMutex
 	ver    FileVersion
 	cursor ReadCursor
+
+	prefetching       atomic.Bool
+	lastPrefetchBlock atomic.Int64
 
 	attrMu   sync.RWMutex
 	lastAttr protocol.AttrEntry
@@ -95,6 +101,7 @@ func (nh *nativeHandle) getLastAttr() protocol.AttrEntry {
 type LanDriveNativeFS struct {
 	driveID     string
 	driveLetter string
+	volName     string
 	uploader    *upload.Manager
 	asyncUpload bool
 
@@ -126,6 +133,12 @@ func NewLanDriveNativeFS(driveKey, driveLetter string, sess *transport.Session, 
 		byFH:        make(map[uint64]*nativeHandle),
 		byRemote:    make(map[uint64]uint64),
 	}
+}
+
+func (fs *LanDriveNativeFS) SetVolumeName(name string) {
+	fs.spaceMu.Lock()
+	fs.volName = strings.TrimSpace(name)
+	fs.spaceMu.Unlock()
 }
 
 func (fs *LanDriveNativeFS) GetCacheStats() CacheStats {
@@ -677,11 +690,15 @@ func (fs *LanDriveNativeFS) GetVolumeInfo(vi *winfspnative.VolumeInfo) winfspnat
 	}
 	fs.spaceMu.Lock()
 	fs.space = SpaceInfo{TotalBytes: resp.TotalBytes, FreeBytes: resp.AvailBytes, UsedBytes: used}
+	label := fs.volName
 	fs.spaceMu.Unlock()
+	if label == "" {
+		label = "LanDrive"
+	}
 
 	vi.TotalSize = resp.TotalBytes
 	vi.FreeSize = resp.AvailBytes
-	vi.SetVolumeLabel("LanDrive")
+	vi.SetVolumeLabel(label)
 	return winfspnative.StatusSuccess
 }
 
@@ -750,10 +767,14 @@ func (fs *LanDriveNativeFS) Create(fileName string, createOptions, grantedAccess
 		fs.meta.Invalidate(rel)
 		var nh *nativeHandle
 		if sess.HasCap(protocol.ServerCapNativeOpenFlags) {
+			dirAccess := grantedAccess &^ ntStripNonACLMask
+			if dirAccess == 0 {
+				dirAccess = 0x00100001 // SYNCHRONIZE | FILE_LIST_DIRECTORY
+			}
 			var oResp protocol.OpenCreateResp
 			if err := sess.CallJSON(protocol.OpOpenCreate, protocol.OpenCreateReq{
 				RelPath:             rel,
-				DesiredAccess:       grantedAccess,
+				DesiredAccess:       dirAccess,
 				ShareMode:           protocol.ShareRead | protocol.ShareWrite | protocol.ShareDelete,
 				CreationDisposition: protocol.OpenExisting,
 				Attributes:          fileAttrs,
@@ -769,7 +790,7 @@ func (fs *LanDriveNativeFS) Create(fileName string, createOptions, grantedAccess
 					remoteID:      oResp.HandleID,
 					relPath:       rel,
 					isDir:         true,
-					desiredAccess: grantedAccess,
+					desiredAccess: dirAccess,
 					shareMode:     protocol.ShareRead | protocol.ShareWrite | protocol.ShareDelete,
 					lastAttr:      oResp.Attr,
 				}
@@ -791,7 +812,7 @@ func (fs *LanDriveNativeFS) Create(fileName string, createOptions, grantedAccess
 		return nh, winfspnative.StatusSuccess
 	}
 
-	desiredAccess := grantedAccess
+	desiredAccess := grantedAccess &^ ntStripNonACLMask
 	if desiredAccess == 0 {
 		desiredAccess = protocol.AccessGenericRead | protocol.AccessGenericWrite
 	}
@@ -916,12 +937,12 @@ func (fs *LanDriveNativeFS) Open(fileName string, createOptions, grantedAccess u
 		}
 	}
 
-	desiredAccess := grantedAccess
+	desiredAccess := grantedAccess &^ ntStripNonACLMask
 	if desiredAccess == 0 {
-		desiredAccess = protocol.AccessGenericRead
+		desiredAccess = 0x00020080 // READ_CONTROL | FILE_READ_ATTRIBUTES
 	}
 	shareMode := protocol.ShareRead | protocol.ShareWrite | protocol.ShareDelete
-	if (desiredAccess & 0x40000006) != 0 {
+	if !wantsDir && (desiredAccess&0x40000006) != 0 {
 		shareMode = protocol.ShareRead | protocol.ShareDelete
 	}
 
@@ -1052,6 +1073,11 @@ func (fs *LanDriveNativeFS) uploadStageToServer(ctx context.Context, relPath, st
 		return err
 	}
 	defer src.Close()
+	srcInfo, err := src.Stat()
+	if err != nil {
+		return err
+	}
+	totalSize := srcInfo.Size()
 
 	var resp protocol.OpenCreateResp
 	if err := sess.CallJSON(protocol.OpOpenCreate, protocol.OpenCreateReq{
@@ -1060,6 +1086,7 @@ func (fs *LanDriveNativeFS) uploadStageToServer(ctx context.Context, relPath, st
 		ShareMode:           protocol.ShareRead | protocol.ShareDelete,
 		CreationDisposition: protocol.CreateAlways,
 		Attributes:          protocol.FileAttrNormal,
+		AllocationSize:      totalSize,
 	}, &resp); err != nil {
 		return err
 	}
@@ -1072,10 +1099,15 @@ func (fs *LanDriveNativeFS) uploadStageToServer(ctx context.Context, relPath, st
 		_ = sess.CallJSON(protocol.OpClose, protocol.CloseReq{HandleID: remoteID}, &cr)
 	}
 
-	buf := make([]byte, 256*1024)
-	var offset int64
-	for {
-		if ctx != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	// Single-chunk fast path (<= 1 MB): zero extra goroutine overhead.
+	if totalSize <= int64(uploadPipelineChunkBytes) {
+		buf := make([]byte, uploadPipelineChunkBytes)
+		var offset int64
+		for {
 			select {
 			case <-ctx.Done():
 				closeRemote()
@@ -1084,33 +1116,125 @@ func (fs *LanDriveNativeFS) uploadStageToServer(ctx context.Context, relPath, st
 				return ctx.Err()
 			default:
 			}
-		}
-		nr, rErr := src.Read(buf)
-		if nr > 0 {
-			written := 0
-			for written < nr {
-				n, code, wErr := sess.WriteAt(remoteID, buf[written:nr], offset)
-				if wErr != nil {
-					closeRemote()
-					return wErr
-				}
-				if code != protocol.ErrOK {
-					closeRemote()
-					return fmt.Errorf("服务端写入失败 (code=%d)", code)
-				}
-				written += n
-				offset += int64(n)
-				if onProgress != nil {
-					onProgress(offset)
+			nr, rErr := src.Read(buf)
+			if nr > 0 {
+				written := 0
+				for written < nr {
+					n, code, wErr := sess.WriteAt(remoteID, buf[written:nr], offset)
+					if wErr != nil {
+						closeRemote()
+						return wErr
+					}
+					if code != protocol.ErrOK {
+						closeRemote()
+						return fmt.Errorf("服务端写入失败 (code=%d)", code)
+					}
+					written += n
+					offset += int64(n)
+					if onProgress != nil {
+						onProgress(offset)
+					}
 				}
 			}
-		}
-		if rErr != nil {
-			if rErr == io.EOF {
-				break
+			if rErr != nil {
+				if rErr == io.EOF {
+					break
+				}
+				closeRemote()
+				return rErr
 			}
+		}
+	} else {
+		// Large-file 4-worker concurrent 1 MB pipeline over yamux (OVERLAPPED offset writes on server).
+		type writeJob struct {
+			offset int64
+			length int
+		}
+		pipeCtx, cancelPipe := context.WithCancel(ctx)
+		defer cancelPipe()
+
+		jobs := make(chan writeJob, uploadPipelineWorkers*2)
+		var progress atomic.Int64
+		var errOnce sync.Once
+		var firstErr error
+		setErr := func(e error) {
+			if e == nil {
+				return
+			}
+			errOnce.Do(func() {
+				firstErr = e
+				cancelPipe()
+			})
+		}
+
+		var wg sync.WaitGroup
+		for w := 0; w < uploadPipelineWorkers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				buf := make([]byte, uploadPipelineChunkBytes)
+				for job := range jobs {
+					if pipeCtx.Err() != nil {
+						return
+					}
+					nr, rErr := src.ReadAt(buf[:job.length], job.offset)
+					if rErr != nil && rErr != io.EOF {
+						setErr(rErr)
+						return
+					}
+					written := 0
+					for written < nr {
+						if pipeCtx.Err() != nil {
+							return
+						}
+						n, code, wErr := sess.WriteAt(remoteID, buf[written:nr], job.offset+int64(written))
+						if wErr != nil {
+							setErr(wErr)
+							return
+						}
+						if code != protocol.ErrOK {
+							setErr(fmt.Errorf("服务端写入失败 (code=%d)", code))
+							return
+						}
+						written += n
+						curTotal := progress.Add(int64(n))
+						if onProgress != nil {
+							onProgress(curTotal)
+						}
+					}
+				}
+			}()
+		}
+
+	feedLoop:
+		for off := int64(0); off < totalSize; off += int64(uploadPipelineChunkBytes) {
+			chunkLen := uploadPipelineChunkBytes
+			rem := totalSize - off
+			if rem < int64(chunkLen) {
+				chunkLen = int(rem)
+			}
+			select {
+			case <-pipeCtx.Done():
+				break feedLoop
+			case jobs <- writeJob{offset: off, length: chunkLen}:
+			}
+		}
+		close(jobs)
+		wg.Wait()
+
+		if firstErr != nil {
 			closeRemote()
-			return rErr
+			if ctx.Err() != nil {
+				var ur protocol.UnlinkResp
+				_ = sess.CallJSON(protocol.OpUnlink, protocol.UnlinkReq{RelPath: relPath}, &ur)
+			}
+			return firstErr
+		}
+		if ctx.Err() != nil {
+			closeRemote()
+			var ur protocol.UnlinkResp
+			_ = sess.CallJSON(protocol.OpUnlink, protocol.UnlinkReq{RelPath: relPath}, &ur)
+			return ctx.Err()
 		}
 	}
 
@@ -1341,7 +1465,8 @@ func (fs *LanDriveNativeFS) Read(ctx interface{}, buf []byte, offset uint64) (ui
 		return 0, winfspnative.StatusInvalidHandle
 	}
 
-	rc := fs.chunks.Read(nh.relPath, nh.getVer(), buf, int64(offset), &nh.cursor, func(dst []byte, off int64) (int, int) {
+	ver := nh.getVer()
+	rc := fs.chunks.Read(nh.relPath, ver, buf, int64(offset), &nh.cursor, func(dst []byte, off int64) (int, int) {
 		n, code, err := sess.ReadAt(nh.remoteID, dst, off)
 		if err != nil {
 			return 0, -int(winfspnative.StatusInternalError)
@@ -1351,6 +1476,41 @@ func (fs *LanDriveNativeFS) Read(ctx interface{}, buf []byte, offset uint64) (ui
 		}
 		return n, 0
 	})
+	if rc > 0 && ver.Valid && nh.cursor.IsSequential() {
+		nextOff := int64(offset) + int64(rc)
+		if ver.Size <= 0 || nextOff < ver.Size {
+			nextBlock := nextOff / ChunkBlockSize
+			if nh.lastPrefetchBlock.Load() != nextBlock && nh.prefetching.CompareAndSwap(false, true) {
+				nh.lastPrefetchBlock.Store(nextBlock)
+				rid := nh.remoteID
+				rel := nh.relPath
+				go func() {
+					defer nh.prefetching.Store(false)
+					if nh.revoked.Load() || sess.IsClosed() {
+						return
+					}
+					// Prefetch two 512KB bursts (= 1 MB total lookahead) into ChunkCache.
+					half := readPrefetchBytes / 2
+					for step := 0; step < 2; step++ {
+						off := nextOff + int64(step*half)
+						if ver.Size > 0 && off >= ver.Size {
+							break
+						}
+						fs.chunks.PrefetchRange(rel, ver, off, half, func(dst []byte, o int64) (int, int) {
+							n, code, err := sess.ReadAt(rid, dst, o)
+							if err != nil {
+								return 0, -int(winfspnative.StatusInternalError)
+							}
+							if code != protocol.ErrOK {
+								return 0, -int(mapProtoToNTSTATUS(code))
+							}
+							return n, 0
+						})
+					}
+				}()
+			}
+		}
+	}
 	if rc < 0 {
 		return 0, winfspnative.NTSTATUS(-rc)
 	}
@@ -1787,8 +1947,12 @@ func (fs *LanDriveNativeFS) GetDirInfoByName(ctx interface{}, fileName string) (
 			return winfspnative.DirEntry{}, winfspnative.StatusObjectNameNotFound
 		}
 		pa := cachedToProtoAttr(&ca)
+		name := pa.Name
+		if name == "" || strings.ContainsAny(name, `/\`) {
+			name = path.Base(childRel)
+		}
 		return winfspnative.DirEntry{
-			Name: pa.Name,
+			Name: name,
 			Info: attrToWinFileInfo(&pa, readOnly),
 		}, winfspnative.StatusSuccess
 	}

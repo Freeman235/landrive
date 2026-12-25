@@ -35,6 +35,8 @@ const (
 	StatusDirectoryNotEmpty   NTSTATUS = 0xC0000101
 	StatusNotADirectory       NTSTATUS = 0xC0000103
 	StatusCannotDelete        NTSTATUS = 0xC0000121
+	StatusIoTimeout           NTSTATUS = 0xC00000B5
+	StatusNetworkUnreachable  NTSTATUS = 0xC000023C
 	StatusInternalError       NTSTATUS = 0xC00000E5
 )
 

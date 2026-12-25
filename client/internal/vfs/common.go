@@ -325,12 +325,10 @@ func mountFuseHost(fsImpl MountableFS, driveLetter, volName, volumePrefix string
 	return nil, false, err
 }
 
-func mountNativeHostOnce(fsImpl *LanDriveNativeFS, driveLetter, mountTarget, safeVol, volumePrefix string, fileInfoTimeoutMs int, readOnly bool, onUnexpectedExit func()) (*winfspnative.Host, bool, error) {
+func mountNativeHostOnce(fsImpl winfspnative.NativeFS, driveLetter, mountTarget, safeVol, volumePrefix string, fileInfoTimeoutMs int, readOnly bool, supportsPosixDelete bool, onUnexpectedExit func()) (*winfspnative.Host, bool, error) {
 	var handoffMu sync.Mutex
 	handedOff := false
 
-	sess := fsImpl.getSession()
-	supportsPosixDelete := sess != nil && sess.HasCap(protocolCapCleanupDelete)
 	host, err := winfspnative.NewHost(fsImpl, winfspnative.HostOptions{
 		VolumeName:          safeVol,
 		VolumePrefix:        volumePrefix,
@@ -362,6 +360,7 @@ func mountNativeHostOnce(fsImpl *LanDriveNativeFS, driveLetter, mountTarget, saf
 	rootPath := driveLetter + `\`
 	deadline := time.Now().Add(4 * time.Second)
 	statOK := false
+	var lastStatErr error
 	for time.Now().Before(deadline) {
 		select {
 		case <-host.Done():
@@ -370,7 +369,10 @@ func mountNativeHostOnce(fsImpl *LanDriveNativeFS, driveLetter, mountTarget, saf
 		}
 		if _, sErr := os.Stat(rootPath); sErr == nil {
 			statOK = true
+			lastStatErr = nil
 			break
+		} else {
+			lastStatErr = sErr
 		}
 		time.Sleep(80 * time.Millisecond)
 	}
@@ -379,8 +381,11 @@ func mountNativeHostOnce(fsImpl *LanDriveNativeFS, driveLetter, mountTarget, saf
 		return nil, true, fmt.Errorf("WinFsp 原生引擎挂载盘符 %s 启动后异常退出", driveLetter)
 	default:
 	}
-	if !statOK && !IsDriveLetterInUse(driveLetter) {
+	if !statOK {
 		_ = host.Unmount()
+		if lastStatErr != nil {
+			return nil, true, fmt.Errorf("WinFsp 原生引擎挂载盘符 %s 后根目录探测失败: %v", driveLetter, lastStatErr)
+		}
 		return nil, true, fmt.Errorf("WinFsp 原生引擎盘符 %s 未成功注册至系统卷表", driveLetter)
 	}
 
@@ -402,8 +407,8 @@ func mountNativeHostOnce(fsImpl *LanDriveNativeFS, driveLetter, mountTarget, saf
 	return host, false, nil
 }
 
-// mountNativeHost mounts LanDriveNativeFS directly onto winfsp-x64.dll without cgofuse.
-func mountNativeHost(fsImpl *LanDriveNativeFS, driveLetter, volName, volumePrefix string, fileInfoTimeoutMs int, readOnly bool, onUnexpectedExit func()) (MountHost, bool, error) {
+// mountNativeHost mounts any winfspnative.NativeFS directly onto winfsp-x64.dll without cgofuse.
+func mountNativeHost(fsImpl winfspnative.NativeFS, driveLetter, volName, volumePrefix string, fileInfoTimeoutMs int, readOnly bool, supportsPosixDelete bool, onUnexpectedExit func()) (MountHost, bool, error) {
 	st := EnsureWinFspEnv()
 	if !st.Installed {
 		return nil, false, fmt.Errorf("未检测到 WinFsp 驱动，请先安装或修复 WinFsp")
@@ -423,13 +428,13 @@ func mountNativeHost(fsImpl *LanDriveNativeFS, driveLetter, volName, volumePrefi
 	}
 
 	mountTarget, useMountMgr := buildMountTarget(driveLetter, volumePrefix, st.IsElevated)
-	host, earlyFail, err := mountNativeHostOnce(fsImpl, driveLetter, mountTarget, safeVol, volumePrefix, fileInfoTimeoutMs, readOnly, onUnexpectedExit)
+	host, earlyFail, err := mountNativeHostOnce(fsImpl, driveLetter, mountTarget, safeVol, volumePrefix, fileInfoTimeoutMs, readOnly, supportsPosixDelete, onUnexpectedExit)
 	if err == nil {
 		return host, useMountMgr, nil
 	}
 	if useMountMgr && earlyFail {
 		applog.Warn("WINFSP", "", "WinFsp 原生引擎通过 Mount Manager (%s) 挂载失败，自动回退普通盘符 %s：%v", mountTarget, driveLetter, err)
-		host2, _, err2 := mountNativeHostOnce(fsImpl, driveLetter, driveLetter, safeVol, volumePrefix, fileInfoTimeoutMs, readOnly, onUnexpectedExit)
+		host2, _, err2 := mountNativeHostOnce(fsImpl, driveLetter, driveLetter, safeVol, volumePrefix, fileInfoTimeoutMs, readOnly, supportsPosixDelete, onUnexpectedExit)
 		if err2 == nil {
 			return host2, false, nil
 		}

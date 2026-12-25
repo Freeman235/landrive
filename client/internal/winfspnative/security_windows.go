@@ -13,9 +13,11 @@ import (
 const (
 	sddlRevision1 = 1
 	// DefaultSDDLRW grants Full Access to SYSTEM (SY), Administrators (BA), and Authenticated Users (AU).
-	DefaultSDDLRW = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;AU)"
+	// WinFsp Native API passes the raw self-relative SD straight to kernel SeAccessCheck, so explicit
+	// Owner (O:BA) and Group (G:SY) SIDs are mandatory to avoid STATUS_INVALID_SECURITY_DESCR (Win32 1338).
+	DefaultSDDLRW = "O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;AU)"
 	// DefaultSDDLRO grants Read+Execute to SYSTEM (SY), Administrators (BA), and Authenticated Users (AU).
-	DefaultSDDLRO = "D:P(A;;FRFX;;;SY)(A;;FRFX;;;BA)(A;;FRFX;;;AU)"
+	DefaultSDDLRO = "O:BAG:SYD:P(A;;FRFX;;;SY)(A;;FRFX;;;BA)(A;;FRFX;;;AU)"
 )
 
 var (
@@ -90,12 +92,14 @@ func CopySecurityDescriptor(sd []byte, dst uintptr, pSize uintptr) NTSTATUS {
 		*sizePtr = 0
 		return StatusSuccess
 	}
-	if dst == 0 || *sizePtr < uintptr(len(sd)) {
+	if *sizePtr < uintptr(len(sd)) {
 		*sizePtr = uintptr(len(sd))
 		return StatusBufferOverflow
 	}
-	out := unsafe.Slice((*byte)(unsafe.Pointer(dst)), len(sd))
-	copy(out, sd)
 	*sizePtr = uintptr(len(sd))
+	if dst != 0 {
+		out := unsafe.Slice((*byte)(unsafe.Pointer(dst)), len(sd))
+		copy(out, sd)
+	}
 	return StatusSuccess
 }

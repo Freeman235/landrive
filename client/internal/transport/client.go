@@ -125,7 +125,7 @@ func Dial(opts DialOptions) (*Session, error) {
 	}
 
 	ymCfg := yamux.DefaultConfig()
-	ymCfg.MaxStreamWindowSize = 4 * 1024 * 1024
+	ymCfg.MaxStreamWindowSize = 16 * 1024 * 1024
 	ymCfg.EnableKeepAlive = true
 	ymCfg.KeepAliveInterval = 15 * time.Second
 	ymCfg.LogOutput = io.Discard

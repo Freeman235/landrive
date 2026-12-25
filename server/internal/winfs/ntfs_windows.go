@@ -302,6 +302,11 @@ func OpenFilePassthroughEx(fullPath string, desiredAccess, shareMode, creationDi
 		flagsAndAttrs |= windows.FILE_FLAG_BACKUP_SEMANTICS
 	}
 
+	// Strictly strip ACCESS_SYSTEM_SECURITY (0x01000000) so unprivileged clients cannot fail with ERROR_PRIVILEGE_NOT_HELD.
+	desiredAccess &^= 0x01000000
+	if desiredAccess == 0 {
+		desiredAccess = 0x00020080 // READ_CONTROL | FILE_READ_ATTRIBUTES
+	}
 	r1, _, e1 := procCreateFileW.Call(
 		uintptr(unsafe.Pointer(pathPtr)),
 		uintptr(desiredAccess),

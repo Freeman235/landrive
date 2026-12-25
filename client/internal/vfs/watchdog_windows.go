@@ -386,6 +386,9 @@ func (m *DriveManager) watchdogCheckDrive(dCopy config.DriveConfig, entryPtr *mo
 	// Case 1: Drive should be mounted (desiredConnected), currently NOT mounted -> probe & auto-remount once reachable.
 	if !connected {
 		serviceReady, hostAlive, endpoint := probeDriveReachable(&dCopy)
+		if dCopy.Protocol == config.ProtoSMB {
+			setSMBUncHostOffline(dCopy.Host, !serviceReady)
+		}
 		if serviceReady {
 			applog.Info("WATCHDOG", dCopy.ID, "守护程序检测到目标 %s 已恢复连通，正在自动重新挂载「%s」(%s)...", endpoint, dCopy.Name, dCopy.DriveLetter)
 			m.connectFromWatchdog(dCopy.ID, entryPtr)

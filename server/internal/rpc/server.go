@@ -490,7 +490,7 @@ func (s *Server) handleGetAttr(sess *authSession, stream net.Conn, f *protocol.F
 	if req.HandleID != 0 {
 		if entry, ok := s.handleTable.Get(req.HandleID); ok && entry.SessionID == sess.sessionID {
 			if oh, hOK := entry.AcquireHandle(); hOK {
-				attr, aCode := winfs.GetAttrByHandle(oh, entry.RelPath)
+				attr, aCode := winfs.GetAttrByHandle(oh, filepath.Base(entry.FullPath))
 				entry.ReleaseHandle()
 				return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.GetAttrResp{
 					BaseResp: protocol.BaseResp{Code: aCode},
@@ -533,7 +533,7 @@ func (s *Server) handleReadDir(sess *authSession, stream net.Conn, f *protocol.F
 				entries, hasMore, rCode := winfs.ReadDirByHandle(oh, req.Restart, req.Limit)
 				entry.ReleaseHandle()
 				entry.UnlockDirEnum()
-				if rCode != protocol.ErrNotSupported {
+				if rCode != protocol.ErrNotSupported && !(req.Restart && rCode == protocol.ErrPermissionDenied) {
 					return protocol.WriteJSONFrame(stream, f.OpCode, f.ReqID, protocol.ReadDirResp{
 						BaseResp:   protocol.BaseResp{Code: rCode},
 						Entries:    entries,

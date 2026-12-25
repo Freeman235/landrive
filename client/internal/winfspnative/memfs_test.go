@@ -4,7 +4,9 @@ package winfspnative
 
 import (
 	"bytes"
+	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -104,7 +106,11 @@ func (m *memFS) Open(fileName string, createOptions, grantedAccess uint32, openI
 		return nil, StatusObjectNameNotFound
 	}
 	openInfo.FileInfo = m.toFileInfo(node)
-	openInfo.SetNormalizedName(`\` + node.name)
+	if node.name == `\` {
+		openInfo.SetNormalizedName(`\`)
+	} else {
+		openInfo.SetNormalizedName(`\` + node.name)
+	}
 	return key, StatusSuccess
 }
 
@@ -333,5 +339,82 @@ func TestGlobalCallbacksSingletonAndHostRegistry(t *testing.T) {
 	h.deleteCtx(cid)
 	if _, ok := h.loadCtx(cid); ok {
 		t.Fatal("expected ctx deleted")
+	}
+}
+
+func TestLiveWinFspMemFSMount(t *testing.T) {
+	if strings.TrimSpace(os.Getenv("LANDRIVE_LIVE_WINFSP_TEST")) != "1" {
+		t.Skip("set LANDRIVE_LIVE_WINFSP_TEST=1 to run live WinFsp mount test")
+	}
+	if err := EnsureLoaded(); err != nil {
+		t.Skipf("WinFsp not available: %v", err)
+	}
+
+	var mountLetter string
+	for _, ch := range []byte{'W', 'V', 'U', 'T', 'S', 'R', 'Q'} {
+		cand := string(ch) + ":"
+		if _, err := os.Stat(cand + `\`); err != nil && os.IsNotExist(err) {
+			mountLetter = cand
+			break
+		} else if err != nil {
+			// Check if drive root simply does not exist (ERROR_PATH_NOT_FOUND / ERROR_INVALID_DRIVE)
+			mountLetter = cand
+			break
+		}
+	}
+	if mountLetter == "" {
+		t.Skip("no free drive letter found in Q:-W:")
+	}
+
+	h, err := NewHost(newMemFS(), HostOptions{
+		VolumeName:        "LDLiveTest",
+		FileSystemName:    "NTFS",
+		FileInfoTimeoutMs: 1000,
+		ThreadCount:       4,
+	})
+	if err != nil {
+		t.Fatalf("NewHost failed: %v", err)
+	}
+	if err := h.Mount(mountLetter); err != nil {
+		t.Fatalf("Mount(%s) failed: %v", mountLetter, err)
+	}
+	defer func() {
+		_ = h.Unmount()
+	}()
+
+	root := mountLetter + `\`
+	var statErr error
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, statErr = os.Stat(root); statErr == nil {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if statErr != nil {
+		t.Fatalf("os.Stat(%s) failed (Error 1338 check): %v", root, statErr)
+	}
+
+	if _, err := os.ReadDir(root); err != nil {
+		t.Fatalf("os.ReadDir(%s) failed: %v", root, err)
+	}
+
+	testFile := filepath.Join(root, "live_check.txt")
+	want := []byte("LanDrive v2.2.1 WinFsp Native OK")
+	if err := os.WriteFile(testFile, want, 0644); err != nil {
+		t.Fatalf("os.WriteFile failed: %v", err)
+	}
+	got, err := os.ReadFile(testFile)
+	if err != nil {
+		t.Fatalf("os.ReadFile failed: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("content mismatch: got %q want %q", string(got), string(want))
+	}
+	if fi, err := os.Stat(testFile); err != nil || fi.Size() != int64(len(want)) {
+		t.Fatalf("os.Stat(%s) failed: fi=%v err=%v", testFile, fi, err)
+	}
+	if err := os.Remove(testFile); err != nil {
+		t.Fatalf("os.Remove failed: %v", err)
 	}
 }

@@ -562,6 +562,105 @@ func (c *ChunkCache) Read(relPath string, ver FileVersion, dst []byte, offset in
 	return total
 }
 
+// IsSequential reports whether cursor is currently tracking a sequential read stream.
+func (c *ReadCursor) IsSequential() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	ok := c.seqCount >= 2
+	c.mu.Unlock()
+	return ok
+}
+
+// PrefetchRange fills up to length bytes starting at offset into ChunkCache in aligned blocks
+// (skipping blocks already cached or in flight via singleflight) to hide RTT during sequential streaming.
+func (c *ChunkCache) PrefetchRange(relPath string, ver FileVersion, offset int64, length int, fetchFn func(buf []byte, off int64) (int, int)) {
+	if !c.Enabled() || !ver.Valid || offset < 0 || length <= 0 || c.maxBytes <= 0 {
+		return
+	}
+	if ver.Size >= 0 && offset >= ver.Size {
+		return
+	}
+	norm := normalizeCachePath(relPath)
+	startBlock := offset / ChunkBlockSize
+	blockOff := startBlock * ChunkBlockSize
+
+	if _, _, hit := c.getBlock(norm, ver, startBlock); hit {
+		return
+	}
+
+	fetchLen := ((length + ChunkBlockSize - 1) / ChunkBlockSize) * ChunkBlockSize
+	maxPrefetch := MaxSeqFetchBlocks * ChunkBlockSize
+	if fetchLen > maxPrefetch {
+		fetchLen = maxPrefetch
+	}
+	if ver.Size > blockOff {
+		rem := ver.Size - blockOff
+		if rem < int64(fetchLen) {
+			fetchLen = int(rem)
+		}
+	}
+	if fetchLen <= 0 {
+		return
+	}
+	numBlocks := (fetchLen + ChunkBlockSize - 1) / ChunkBlockSize
+	c.flightMu.Lock()
+	flight := &chunkFlight{done: make(chan struct{})}
+	ownedKeys := make([]chunkKey, 0, numBlocks)
+	for i := 0; i < numBlocks; i++ {
+		k := chunkKey{path: norm, idx: startBlock + int64(i)}
+		if _, busy := c.inflight[k]; busy {
+			if len(ownedKeys) == 0 {
+				c.flightMu.Unlock()
+				return
+			}
+			break
+		}
+		c.inflight[k] = flight
+		ownedKeys = append(ownedKeys, k)
+	}
+	if len(ownedKeys) == 0 {
+		c.flightMu.Unlock()
+		return
+	}
+	actualFetchLen := len(ownedKeys) * ChunkBlockSize
+	if actualFetchLen > fetchLen {
+		actualFetchLen = fetchLen
+	}
+	c.flightMu.Unlock()
+
+	release := func(rc int) {
+		flight.rc = rc
+		c.flightMu.Lock()
+		for _, k := range ownedKeys {
+			if c.inflight[k] == flight {
+				delete(c.inflight, k)
+			}
+		}
+		c.flightMu.Unlock()
+		close(flight.done)
+	}
+
+	_, gen, _ := c.getBlock(norm, ver, startBlock)
+	bp := chunkFetchBufPool.Get().(*[]byte)
+	buf := (*bp)[:actualFetchLen]
+	n, rc := fetchFn(buf, blockOff)
+	if rc != 0 || n <= 0 {
+		chunkFetchBufPool.Put(bp)
+		release(rc)
+		return
+	}
+	parts := c.putBlocks(norm, ver, gen, startBlock, buf[:n])
+	if c.disk != nil && c.disk.Enabled() {
+		for i, part := range parts {
+			c.disk.PutAsyncShared(c.driveKey, norm, ver, startBlock+int64(i), part)
+		}
+	}
+	chunkFetchBufPool.Put(bp)
+	release(0)
+}
+
 // CachedAttr holds protocol-neutral file/dir metadata cached briefly in client RAM.
 type CachedAttr struct {
 	Name           string

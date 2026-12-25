@@ -14,6 +14,7 @@ import (
 	"landrive/client/internal/config"
 	"landrive/client/internal/transport"
 	"landrive/client/internal/upload"
+	"landrive/client/internal/winfspnative"
 	"landrive/shared/protocol"
 )
 
@@ -24,6 +25,11 @@ type lanDriveController interface {
 
 func useLegacyFuseForLanDrive() bool {
 	return strings.TrimSpace(os.Getenv("LANDRIVE_LEGACY_FUSE")) == "1"
+}
+
+func useLegacyFuseForSMB() bool {
+	return strings.TrimSpace(os.Getenv("LANDRIVE_LEGACY_FUSE")) == "1" ||
+		strings.TrimSpace(os.Getenv("LANDRIVE_LEGACY_SMB_FUSE")) == "1"
 }
 
 // DriveRuntimeView merges persistent DriveConfig with live mount state and capacity metrics for UI display.
@@ -381,7 +387,9 @@ func (m *DriveManager) Connect(driveID string) error {
 
 	var fsImpl MountBackend
 	var legacyFS MountableFS
-	var nativeFS *LanDriveNativeFS
+	var nativeFS winfspnative.NativeFS
+	var nativePosixDelete bool
+	var engineLabel string
 	var ldFS lanDriveController
 	var ldSess *transport.Session
 	var volName string
@@ -441,24 +449,48 @@ func (m *DriveManager) Connect(driveID string) error {
 				ldFS = leg
 				legacyFS = leg
 				fsImpl = leg
+				engineLabel = "cgofuse"
 			} else {
-				nativeFS = NewLanDriveNativeFS(driveID, entry.driveLetter, ldSess, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache, uploader, asyncUpload)
-				ldFS = nativeFS
-				fsImpl = nativeFS
+				lnfs := NewLanDriveNativeFS(driveID, entry.driveLetter, ldSess, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache, uploader, asyncUpload)
+				lnfs.SetVolumeName(volName)
+				ldFS = lnfs
+				nativeFS = lnfs
+				nativePosixDelete = ldSess != nil && ldSess.HasCap(protocol.ServerCapCleanupDelete)
+				fsImpl = lnfs
+				engineLabel = "WinFsp Native"
 			}
 		}
 
 	case config.ProtoSMB:
-		sfs, sErr := NewSMBUnionFS(drv, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache, uploader, asyncUpload)
-		legacyFS, fsImpl, err = sfs, sfs, sErr
+		if useLegacyFuseForSMB() {
+			sfs, sErr := NewSMBUnionFS(drv, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache, uploader, asyncUpload)
+			legacyFS, fsImpl, err = sfs, sfs, sErr
+			engineLabel = "cgofuse"
+		} else {
+			snfs, sErr := NewSMBNativeFS(drv, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache, uploader, asyncUpload, forceGoSMB2())
+			err = sErr
+			if err == nil {
+				snfs.SetVolumeName(volName)
+				nativeFS = snfs
+				fsImpl = snfs
+				nativePosixDelete = snfs.UsesNativeUNC()
+				if snfs.UsesNativeUNC() {
+					engineLabel = "WinFsp Native + Windows UNC"
+				} else {
+					engineLabel = "WinFsp Native + go-smb2"
+				}
+			}
+		}
 
 	case config.ProtoSFTP:
 		sfs, sErr := NewSFTPFS(drv, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache, uploader, asyncUpload)
 		legacyFS, fsImpl, err = sfs, sfs, sErr
+		engineLabel = "cgofuse"
 
 	case config.ProtoWebDAV:
 		wfs, wErr := NewWebDAVFS(drv, fileInfoTimeoutMs, readAheadKB, cacheSizeMB, m.diskCache, uploader, asyncUpload)
 		legacyFS, fsImpl, err = wfs, wfs, wErr
+		engineLabel = "cgofuse"
 
 	default:
 		err = fmt.Errorf("不支持的协议类型: %s", drv.Protocol)
@@ -514,7 +546,7 @@ func (m *DriveManager) Connect(driveID string) error {
 		m.handleUnexpectedMountExit(driveID, entry)
 	}
 	if nativeFS != nil {
-		host, usedMountMgr, mErr = mountNativeHost(nativeFS, entry.driveLetter, volName, volumePrefix, fileInfoTimeoutMs, drv.ReadOnly, onExit)
+		host, usedMountMgr, mErr = mountNativeHost(nativeFS, entry.driveLetter, volName, volumePrefix, fileInfoTimeoutMs, drv.ReadOnly, nativePosixDelete, onExit)
 	} else {
 		var fh *fuse.FileSystemHost
 		fh, usedMountMgr, mErr = mountFuseHost(legacyFS, entry.driveLetter, volName, volumePrefix, fileInfoTimeoutMs, drv.ReadOnly, onExit)
@@ -584,16 +616,19 @@ func (m *DriveManager) Connect(driveID string) error {
 	entry.space = space
 	m.mu.Unlock()
 
+	if engineLabel == "" {
+		engineLabel = "cgofuse"
+	}
 	if volumePrefix != "" {
 		if mirroredTarget != "" {
-			applog.Info(strings.ToUpper(drv.Protocol), driveID, "成功挂载网络磁盘「%s」至 %s (%s, NTFS, 已同步映射至桌面用户会话)", drv.Name, entry.driveLetter, volumePrefix)
+			applog.Info(strings.ToUpper(drv.Protocol), driveID, "成功挂载网络磁盘「%s」至 %s (%s, NTFS, %s, 已同步映射至桌面用户会话)", drv.Name, entry.driveLetter, volumePrefix, engineLabel)
 		} else {
-			applog.Info(strings.ToUpper(drv.Protocol), driveID, "成功挂载网络磁盘「%s」至 %s (%s, NTFS)", drv.Name, entry.driveLetter, volumePrefix)
+			applog.Info(strings.ToUpper(drv.Protocol), driveID, "成功挂载网络磁盘「%s」至 %s (%s, NTFS, %s)", drv.Name, entry.driveLetter, volumePrefix, engineLabel)
 		}
 	} else if usedMountMgr {
-		applog.Info(strings.ToUpper(drv.Protocol), driveID, "成功挂载本地磁盘「%s」至 %s (Windows Mount Manager 全局卷, NTFS)", drv.Name, entry.driveLetter)
+		applog.Info(strings.ToUpper(drv.Protocol), driveID, "成功挂载本地磁盘「%s」至 %s (Windows Mount Manager 全局卷, NTFS, %s)", drv.Name, entry.driveLetter, engineLabel)
 	} else {
-		applog.Info(strings.ToUpper(drv.Protocol), driveID, "成功挂载本地磁盘「%s」至 %s (会话级本地卷, NTFS；如需完整 Mount Manager 路径解析请以管理员身份运行)", drv.Name, entry.driveLetter)
+		applog.Info(strings.ToUpper(drv.Protocol), driveID, "成功挂载本地磁盘「%s」至 %s (会话级本地卷, NTFS, %s；如需完整 Mount Manager 路径解析请以管理员身份运行)", drv.Name, entry.driveLetter, engineLabel)
 	}
 	m.emitChanged()
 	return nil

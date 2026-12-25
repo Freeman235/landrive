@@ -54,14 +54,14 @@ func startRuntime(cfgPath string) (*appRuntime, error) {
 	log.Printf("[INFO] Server SHA-256 Fingerprint: %s", bundle.FingerprintPretty)
 
 	var store *db.Store
-	for attempt := 1; attempt <= 8; attempt++ {
+	for attempt := 1; attempt <= 20; attempt++ {
 		attemptCtx, attemptCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		store, err = db.NewStore(attemptCtx, cfg.DatabaseURL)
 		attemptCancel()
 		if err == nil {
 			break
 		}
-		log.Printf("[WARN] waiting for PostgreSQL (%d/8): %v", attempt, err)
+		log.Printf("[WARN] waiting for PostgreSQL (%d/20): %v", attempt, err)
 		time.Sleep(1500 * time.Millisecond)
 	}
 	if err != nil {
@@ -119,7 +119,7 @@ type winService struct {
 
 func (ws *winService) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
 	const cmdsAccepted = svc.AcceptStop | svc.AcceptShutdown
-	changes <- svc.Status{State: svc.StartPending}
+	changes <- svc.Status{State: svc.StartPending, WaitHint: 30000}
 
 	rt, err := startRuntime(ws.cfgPath)
 	if err != nil {

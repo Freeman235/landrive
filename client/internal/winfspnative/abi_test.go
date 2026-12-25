@@ -5,6 +5,8 @@ package winfspnative
 import (
 	"testing"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 func TestWinFspNativeABISizesAndOffsets(t *testing.T) {
@@ -127,7 +129,10 @@ func TestSecurityDescriptorsAndVolumeHelpers(t *testing.T) {
 	}
 	var sz uintptr
 	if st := CopySecurityDescriptor(rw, 0, uintptr(unsafe.Pointer(&sz))); st != StatusBufferOverflow || sz != uintptr(len(rw)) {
-		t.Fatalf("size query failed: st=0x%X sz=%d want=%d", st, sz, len(rw))
+		t.Fatalf("size query (sz=0) failed: st=0x%X sz=%d want=%d", st, sz, len(rw))
+	}
+	if st := CopySecurityDescriptor(rw, 0, uintptr(unsafe.Pointer(&sz))); st != StatusSuccess || sz != uintptr(len(rw)) {
+		t.Fatalf("size query (dst=0, sz=len) failed: st=0x%X sz=%d want=%d", st, sz, len(rw))
 	}
 	buf := make([]byte, len(rw))
 	if st := CopySecurityDescriptor(rw, uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&sz))); st != StatusSuccess {
@@ -138,6 +143,42 @@ func TestSecurityDescriptorsAndVolumeHelpers(t *testing.T) {
 	vi.SetVolumeLabel("LanDriveTest")
 	if vi.VolumeLabelLength != uint16(len("LanDriveTest")*2) {
 		t.Fatalf("unexpected VolumeLabelLength: %d", vi.VolumeLabelLength)
+	}
+}
+
+func TestSecurityDescriptorKernelValidity(t *testing.T) {
+	procIsValidSD := modAdvapi32.NewProc("IsValidSecurityDescriptor")
+	procGetOwner := modAdvapi32.NewProc("GetSecurityDescriptorOwner")
+	procGetGroup := modAdvapi32.NewProc("GetSecurityDescriptorGroup")
+	procGetDacl := modAdvapi32.NewProc("GetSecurityDescriptorDacl")
+
+	for _, tc := range []struct {
+		name     string
+		readOnly bool
+	}{
+		{"RW", false},
+		{"RO", true},
+	} {
+		sd, err := GetCachedSecurityDescriptor(tc.readOnly)
+		if err != nil || len(sd) == 0 {
+			t.Fatalf("%s SD load failed: len=%d err=%v", tc.name, len(sd), err)
+		}
+		ptr := uintptr(unsafe.Pointer(&sd[0]))
+		if r1, _, e1 := procIsValidSD.Call(ptr); r1 == 0 {
+			t.Fatalf("%s SD failed IsValidSecurityDescriptor: %v", tc.name, e1)
+		}
+		var owner, group, dacl uintptr
+		var ownerDefaulted, groupDefaulted, daclPresent, daclDefaulted uint32
+		if r1, _, e1 := procGetOwner.Call(ptr, uintptr(unsafe.Pointer(&owner)), uintptr(unsafe.Pointer(&ownerDefaulted))); r1 == 0 || owner == 0 {
+			t.Fatalf("%s SD missing Owner SID (r1=%d owner=0x%X err=%v)", tc.name, r1, owner, e1)
+		}
+		if r1, _, e1 := procGetGroup.Call(ptr, uintptr(unsafe.Pointer(&group)), uintptr(unsafe.Pointer(&groupDefaulted))); r1 == 0 || group == 0 {
+			t.Fatalf("%s SD missing Group SID (r1=%d group=0x%X err=%v)", tc.name, r1, group, e1)
+		}
+		if r1, _, e1 := procGetDacl.Call(ptr, uintptr(unsafe.Pointer(&daclPresent)), uintptr(unsafe.Pointer(&dacl)), uintptr(unsafe.Pointer(&daclDefaulted))); r1 == 0 || daclPresent == 0 || dacl == 0 {
+			t.Fatalf("%s SD missing DACL (r1=%d present=%d dacl=0x%X err=%v)", tc.name, r1, daclPresent, dacl, e1)
+		}
+		_ = windows.SID{}
 	}
 }
 
