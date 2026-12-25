@@ -30,7 +30,8 @@ var (
 )
 
 const (
-	watchdogInterval = 8 * time.Second
+	watchdogInterval         = 8 * time.Second
+	watchdogDriveStatTimeout = 12 * time.Second
 )
 
 // extractDriveEndpoint parses the target (host, port) for any supported protocol so the watchdog
@@ -414,7 +415,7 @@ func (m *DriveManager) watchdogCheckDrive(dCopy config.DriveConfig, entryPtr *mo
 	}
 
 	// Case 2: Drive is marked connected -> verify both Windows drive letter & protocol backend health.
-	driveState, driveExists, driveDetail := checkDriveLetterState(letter, 6*time.Second)
+	driveState, driveExists, driveDetail := checkDriveLetterState(letter, watchdogDriveStatTimeout)
 	var backendErr error
 	if (driveState == driveAccessOK || driveState == driveAccessTimeout) && fsImpl != nil {
 		backendErr = checkBackendHealth(fsImpl, 6*time.Second)
@@ -443,9 +444,7 @@ func (m *DriveManager) watchdogCheckDrive(dCopy config.DriveConfig, entryPtr *mo
 
 	threshold := watchdogFailureThreshold(driveState, driveExists, reconnecting)
 	if unhealthy < threshold {
-		if driveState == driveAccessTimeout {
-			applog.Info("WATCHDOG", dCopy.ID, "盘符 %s 单次访问超时（可能为 Windows MUP 缓存刷新或瞬时繁忙），将在下次巡检复核", letter)
-		}
+		// Silently wait for next tick so routine 15-minute Windows MUP prefix refreshes don't spam INFO logs.
 		return
 	}
 
